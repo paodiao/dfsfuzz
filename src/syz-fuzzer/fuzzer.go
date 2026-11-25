@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"sort"
@@ -207,6 +208,7 @@ func main() {
 
 	var (
 		flagName    = flag.String("name", "test", "unique name for manager")
+		flagWorkdir = flag.String("workdir", "", "manager workdir for diagnostic outputs")
 		flagOS      = flag.String("os", runtime.GOOS, "target OS")
 		flagArch    = flag.String("arch", runtime.GOARCH, "target arch")
 		flagManager = flag.String("manager", "", "manager rpc address")
@@ -240,6 +242,21 @@ func main() {
 		MetadataDelayMs      = flag.Int("MetadataDelayMs", -1, "metadata collection delay in ms; -1 = DFS profile default")
 	)
 	defer tool.Init()()
+	if *flagWorkdir != "" {
+		logDir := filepath.Join(*flagWorkdir, "logs")
+		bugDir := filepath.Join(*flagWorkdir, "hmdfs-bugs")
+		if err := os.MkdirAll(logDir, 0755); err != nil {
+			log.Fatalf("create log dir %v: %v", logDir, err)
+		}
+		if err := os.MkdirAll(bugDir, 0755); err != nil {
+			log.Fatalf("create csan dump dir %v: %v", bugDir, err)
+		}
+		dagDiagDir = logDir
+		csanBugDir = bugDir
+		ipc.SetDiagLogDir(logDir)
+		os.Setenv("GLUSTERFS_CSAN_LOG", filepath.Join(logDir, "glusterfs-csan.log"))
+		log.Logf(0, "diagnostic logs: %v; csan dumps: %v", logDir, bugDir)
+	}
 	outputType := parseOutputType(*flagOutput)
 	log.Logf(0, "fuzzer started")
 

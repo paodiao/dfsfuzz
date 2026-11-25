@@ -1709,19 +1709,23 @@ func (proc *Proc) executeRaw(opts *ipc.ExecOpts, ps []*prog.Prog, stat Stat) ([]
 	return infos, fsMds, testdirIno, nil
 }
 
-// Temporary DAG/triage-pipeline diagnostic log on the host (hardcoded path;
+// Temporary DAG/triage-pipeline diagnostic log on the host (manager workdir;
 // dctBoardLogInterval throttles the periodic coverage-board snapshot in dag.log.
 const dctBoardLogInterval = 5 * time.Minute
 
 // remove after the DAG feedback / corpus growth issues are diagnosed).
-var dagDiagLog *os.File
-var dagDiagMu sync.Mutex
+var (
+	dagDiagLog *os.File
+	dagDiagMu  sync.Mutex
+	dagDiagDir = "/home/user/dfsfuzz"
+	csanBugDir string
+)
 
 func appendDiagLog(format string, args ...interface{}) {
 	dagDiagMu.Lock()
 	defer dagDiagMu.Unlock()
 	if dagDiagLog == nil {
-		f, err := os.OpenFile("/home/user/dfsfuzz/dag.log",
+		f, err := os.OpenFile(filepath.Join(dagDiagDir, "dag.log"),
 			os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		if err != nil {
 			log.Logf(0, "dag log open failed: %v", err)
@@ -1891,15 +1895,18 @@ func (proc *Proc) saveCsanBug(ps []*prog.Prog, output []byte, diffs []string,
 		log.Logf(0, "diff: %s", d)
 	}
 
-	ex, err := os.Executable()
-	if err != nil {
-		log.Logf(0, "saveCsanBug: failed to get executable path: %v", err)
-		return
+	dirRoot := csanBugDir
+	if dirRoot == "" {
+		ex, err := os.Executable()
+		if err != nil {
+			log.Logf(0, "saveCsanBug: failed to get executable path: %v", err)
+			return
+		}
+		// exe = <deploy-root>/bin/linux_amd64/syz-fuzzer, so 3 levels up is the
+		// project root where the csan bug dumps are collected.
+		dirRoot = filepath.Join(filepath.Dir(ex), "../../../hmdfs-bugs")
 	}
-	// exe = <deploy-root>/bin/linux_amd64/syz-fuzzer, so 3 levels up is the
-	// project root where the csan bug dumps are collected.
-	dir := filepath.Join(filepath.Dir(ex), "../../../hmdfs-bugs",
-		"csan-"+time.Now().Format("20060102-150405.000"))
+	dir := filepath.Join(dirRoot, "csan-"+time.Now().Format("20060102-150405.000"))
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		log.Logf(0, "saveCsanBug: failed to create dir %v: %v", dir, err)
 		return

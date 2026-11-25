@@ -968,11 +968,30 @@ func (env *Env) parseFsMd(outp *[]byte) (map[string]prog.FileMetadata, error) {
 
 // appendParseDiag writes parser diagnostics to a host-side file (same style
 // as the fuzzer's dag.log). Temporary diagnostic aid.
-var parseDiagFile *os.File
+var (
+	parseDiagFile *os.File
+	parseDiagMu   sync.Mutex
+	diagLogDir    = "/home/user/dfsfuzz"
+)
+
+func SetDiagLogDir(dir string) {
+	if dir == "" {
+		return
+	}
+	parseDiagMu.Lock()
+	defer parseDiagMu.Unlock()
+	if parseDiagFile != nil {
+		parseDiagFile.Close()
+		parseDiagFile = nil
+	}
+	diagLogDir = dir
+}
 
 func appendParseDiag(format string, args ...interface{}) {
+	parseDiagMu.Lock()
+	defer parseDiagMu.Unlock()
 	if parseDiagFile == nil {
-		f, err := os.OpenFile("/home/user/dfsfuzz/parse-dbg.log",
+		f, err := os.OpenFile(filepath.Join(diagLogDir, "parse-dbg.log"),
 			os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		if err != nil {
 			log.Logf(0, "parse-dbg log open failed: %v", err)
@@ -1005,7 +1024,7 @@ var (
 )
 
 func newDiagWriter(idx int) io.Writer {
-	name := fmt.Sprintf("/home/user/dfsfuzz/executor-dbg-%d-%d.log", os.Getpid(), idx)
+	name := filepath.Join(diagLogDir, fmt.Sprintf("executor-dbg-%d-%d.log", os.Getpid(), idx))
 	diagWriterMu.Lock()
 	defer diagWriterMu.Unlock()
 	if w, ok := diagWriterCache[name]; ok {

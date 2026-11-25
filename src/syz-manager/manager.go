@@ -483,6 +483,9 @@ func (mgr *Manager) runFuzzer(instsInfo []InstanceInfo) (*report.Report, []byte,
 	cmd := instance.FuzzerCmd(mgr.cfg.FuzzerBin, executorBin, instanceName,
 		mgr.cfg.TargetOS, mgr.cfg.TargetArch, fwdAddr, mgr.cfg.Sandbox, procs, fuzzerV,
 		mgr.cfg.Cover, *flagDebug, false, false, true, mgr.cfg.Timeouts.Slowdown)
+	if mgr.cfg.Workdir != "" {
+		cmd += " -workdir=" + mgr.cfg.Workdir
+	}
 
 	/*
 	   var executorStr string = ""
