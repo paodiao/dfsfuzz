@@ -110,7 +110,7 @@ QEMU images, and Monarch source code.
 
 Now, pick up one of the configurations and run Monarch with it. For example,
 ```bash
-$ sudo ./src/bin/syz-manager -config fuzz-config/eval-config/non-fault-mode/nfs/nfs-c-normal.cfg
+$ sudo ./src/bin/syz-manager -config fuzz-config/eval-config/non-fault-mode/nfs/nfs-1-3-normal.cfg
 2024/05/08 21:35:51 loading corpus...
 2024/05/08 21:35:51 serving http on http://x.x.x.x:2552
 ...

@@ -11,11 +11,15 @@ func TestValidateV1(t *testing.T) {
 	}{
 		{"3 ''", 1, 4, false},
 		{`3 ""`, 1, 4, false},
+		{" 3   '' ", 1, 4, false},
 		{"3 'noac'", 1, 4, false},
+		{`3 "noac"`, 1, 4, false},
 		{"3 'noac,nocto'", 1, 4, true},
 		{"2 ''", 1, 4, true},
 		{"3 ''", 2, 4, true},
 		{"3 ''", 1, 3, true},
+		{"3 ''", 1, 5, true},
+		{"3 '' extra", 1, 4, true},
 	}
 	for _, tc := range tests {
 		servers, clients, err := ValidateV1(tc.params, tc.servNum, tc.fuzzingVMs)
