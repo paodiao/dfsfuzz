@@ -58,18 +58,37 @@ func TestLookupPathNFSLinkSymlink(t *testing.T) {
 	sym := mkSymlinkCall(t, target, "../target", "dir/sub/link")
 	ev := &HmdfsTraceEvent{ProgIdx: 0, FuncID: FuncLookup, Ino: 0x2C,
 		EntryTs: 110, Timestamp: 190}
-	if got, alt := lookupPath(ev, sym, maps, nil); got != "dir/sub/link" || alt != "" {
+	if got, alt := lookupPathFor(nfsProfile, nil, ev, sym, maps, nil); got != "dir/sub/link" || alt != "" {
 		t.Fatalf("symlink lookup = %q/%q, want dir/sub/link", got, alt)
 	}
 
 	link := mkLinkCall(t, target, "dirA/old", "dirB/new")
 	ev.Ino = 0x2B
-	if got, alt := lookupPath(ev, link, maps, nil); got != "dirB/new" || alt != "" {
+	if got, alt := lookupPathFor(nfsProfile, nil, ev, link, maps, nil); got != "dirB/new" || alt != "" {
 		t.Fatalf("link destination lookup = %q/%q, want dirB/new", got, alt)
 	}
 	ev.Ino = 0x2A
-	if got, alt := lookupPath(ev, link, maps, nil); got != "dirA/old" || alt != "" {
+	if got, alt := lookupPathFor(nfsProfile, nil, ev, link, maps, nil); got != "dirA/old" || alt != "" {
 		t.Fatalf("link source lookup = %q/%q, want dirA/old", got, alt)
+	}
+}
+
+// TestLookupPathNFSRenameCrossParentSource pins the positive source final of
+// a cross-parent rename: after a successful d_move the source inode already
+// lives at newP in the post-execution fsMd, but the LOOKUP event is still the
+// source and must resolve to oldP.
+func TestLookupPathNFSRenameCrossParentSource(t *testing.T) {
+	target := dagEventTestTarget(t)
+	call := mkRenameCall(t, target, "dirA/a", "dirB/b", 100, 200)
+	maps := map[int]map[uint64]string{0: {
+		0x2A: "dirA",
+		0x2B: "dirB",
+		0x2C: "dirB/b", // source inode after the rename
+	}}
+	ev := &HmdfsTraceEvent{ProgIdx: 0, FuncID: FuncLookup, Ino: 0x2A,
+		EntryIno: 0x2C, EntryTs: 110, Timestamp: 190}
+	if got, alt := lookupPathFor(nfsProfile, nil, ev, call, maps, nil); got != "dirA/a" || alt != "" {
+		t.Fatalf("NFS cross-parent positive source = %q/%q, want dirA/a", got, alt)
 	}
 }
 
