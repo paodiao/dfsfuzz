@@ -27,6 +27,12 @@
 #define TASK_COMM_LEN 16
 #endif
 
+/* Older libbpf versions (e.g. the Ubuntu build host) do not define
+ * PT_REGS_PARM6.  On x86_64 the sixth argument is in r9. */
+#ifndef NFS_PARM6
+#define NFS_PARM6(ctx) (((struct pt_regs *)(ctx))->r9)
+#endif
+
 #define NFS_SUPER_MAGIC 0x6969
 
 #ifndef ATTR_SIZE
@@ -743,7 +749,7 @@ DEFINE_NFS_KRET_INT_SYM(nfs4_xattr_get_nfs4_user, xattr_get_nfs4_user,
 DEFINE_NFS_ENTRY_SYM(nfs4_xattr_set_nfs4_user, xattr_set_nfs4_user,
 	FUNC_SETXATTR,
 	nfs_inode_ok((struct inode *)PT_REGS_PARM4(ctx)),
-	PT_REGS_PARM6(ctx) == 0,
+	NFS_PARM6(ctx) == 0,
 	nfs_ino_of((struct inode *)PT_REGS_PARM4(ctx)),
 	nfs_mode_of((struct inode *)PT_REGS_PARM4(ctx)),
 	0, 0, 0, 0, 0, 0)

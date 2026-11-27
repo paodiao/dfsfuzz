@@ -162,13 +162,13 @@ $(NFS_BPF_OBJ): $(NFS_BPF_SRC) $(NFS_VMLINUX_H) executor/nfs_trace.h
 	clang -g -O2 -target bpf -D__TARGET_ARCH_x86 $(NFS_BPF_INC) -c $< -o $@
 
 $(HMDFS_BPF_SKEL): $(HMDFS_BPF_OBJ)
-	bpftool gen skeleton $< > $@
+	bpftool gen skeleton $< > $@.tmp && mv $@.tmp $@
 
 $(GLUSTERFS_BPF_SKEL): $(GLUSTERFS_BPF_OBJ)
-	bpftool gen skeleton $< > $@
+	bpftool gen skeleton $< > $@.tmp && mv $@.tmp $@
 
 $(NFS_BPF_SKEL): $(NFS_BPF_OBJ)
-	bpftool gen skeleton $< > $@
+	bpftool gen skeleton $< > $@.tmp && mv $@.tmp $@
 
 executor: descriptions
 ifeq ($(TARGETOS),fuchsia)
@@ -453,7 +453,9 @@ clean:
 	rm -rf ./bin .descriptions executor/defs.h executor/syscalls.h \
 		executor/hmdfs_trace.skel.h executor/hmdfs_trace.bpf.o \
 		executor/glusterfs_trace.skel.h executor/glusterfs_trace.bpf.o \
-		executor/nfs_trace.skel.h executor/nfs_trace.bpf.o
+		executor/nfs_trace.skel.h executor/nfs_trace.bpf.o \
+		executor/hmdfs_trace.skel.h.tmp executor/glusterfs_trace.skel.h.tmp \
+		executor/nfs_trace.skel.h.tmp
 	find sys/*/gen -type f -not -name empty.go -delete
 
 # For a tupical Ubuntu/Debian distribution.
