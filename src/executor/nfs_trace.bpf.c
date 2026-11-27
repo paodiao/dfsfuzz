@@ -466,6 +466,10 @@ static __always_inline int nfs_emit_file_open(int ret,
 	SEC("kprobe/nfs_" #name)                                             \
 	int BPF_KPROBE(nfs_##name##_entry)                                   \
 	{                                                                    \
+		u64 a1 = PT_REGS_PARM1(ctx);                                 \
+		u64 a2 = PT_REGS_PARM2(ctx);                                 \
+		u64 a3 = PT_REGS_PARM3(ctx);                                 \
+		u64 a4 = PT_REGS_PARM4(ctx);                                 \
 		if (!nfs_comm_ok())                                          \
 			return 0;                                            \
 		if (skip_expr)                                               \
@@ -494,6 +498,11 @@ static __always_inline int nfs_emit_file_open(int ret,
 	SEC("kprobe/" #sym)                                                 \
 	int BPF_KPROBE(nfs_##name##_entry)                                  \
 	{                                                                   \
+		u64 a1 = PT_REGS_PARM1(ctx);                                \
+		u64 a2 = PT_REGS_PARM2(ctx);                                \
+		u64 a3 = PT_REGS_PARM3(ctx);                                \
+		u64 a4 = PT_REGS_PARM4(ctx);                                \
+		u64 a6 = NFS_PARM6(ctx);                                    \
 		if (!nfs_comm_ok())                                         \
 			return 0;                                           \
 		if (skip_expr)                                              \
@@ -548,73 +557,73 @@ static __always_inline int nfs_emit_file_open(int ret,
 /* mkdir: dir is PARM2 (PARM1 is mnt_userns); child inode appears in the
  * dentry during the call, so read it at return. */
 DEFINE_NFS_ENTRY(mkdir, FUNC_MKDIR,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM2(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM2(ctx)), 0, 0, 0,
-	(u64)(struct dentry *)PT_REGS_PARM3(ctx), 0, 0, 0)
+	nfs_inode_ok((struct inode *)a2), 0,
+	nfs_ino_of((struct inode *)a2), 0, 0, 0,
+	(u64)(struct dentry *)a3, 0, 0, 0)
 DEFINE_NFS_KRET_DENTRY(mkdir, FUNC_MKDIR, 0)
 
 /* rmdir/unlink: target inode lives at entry; after success the dentry may be
  * negative/sillyrenamed, so never read it at return. */
 DEFINE_NFS_ENTRY(rmdir, FUNC_RMDIR,
-	nfs_dentry_ok((struct dentry *)PT_REGS_PARM2(ctx)), 0,
-	nfs_ino_of(nfs_d_inode((struct dentry *)PT_REGS_PARM2(ctx))),
-	nfs_mode_of(nfs_d_inode((struct dentry *)PT_REGS_PARM2(ctx))),
+	nfs_dentry_ok((struct dentry *)a2), 0,
+	nfs_ino_of(nfs_d_inode((struct dentry *)a2)),
+	nfs_mode_of(nfs_d_inode((struct dentry *)a2)),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(rmdir, FUNC_RMDIR)
 
 DEFINE_NFS_ENTRY(unlink, FUNC_UNLINK,
-	nfs_dentry_ok((struct dentry *)PT_REGS_PARM2(ctx)), 0,
-	nfs_ino_of(nfs_d_inode((struct dentry *)PT_REGS_PARM2(ctx))),
-	nfs_mode_of(nfs_d_inode((struct dentry *)PT_REGS_PARM2(ctx))),
+	nfs_dentry_ok((struct dentry *)a2), 0,
+	nfs_ino_of(nfs_d_inode((struct dentry *)a2)),
+	nfs_mode_of(nfs_d_inode((struct dentry *)a2)),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(unlink, FUNC_UNLINK)
 
 /* rename: Ino = old parent, EntryIno = source inode, both stable at entry. */
 DEFINE_NFS_ENTRY(rename, FUNC_RENAME,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM2(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM2(ctx)),
-	nfs_mode_of(nfs_d_inode((struct dentry *)PT_REGS_PARM3(ctx))),
+	nfs_inode_ok((struct inode *)a2), 0,
+	nfs_ino_of((struct inode *)a2),
+	nfs_mode_of(nfs_d_inode((struct dentry *)a3)),
 	0, 0, 0, 0, 0,
-	nfs_ino_of(nfs_d_inode((struct dentry *)PT_REGS_PARM3(ctx))))
+	nfs_ino_of(nfs_d_inode((struct dentry *)a3)))
 DEFINE_NFS_KRET_INT(rename, FUNC_RENAME)
 
 /* write/read: position/size are START-time values. */
 DEFINE_NFS_ENTRY(file_write, FUNC_WRITE,
-	nfs_iocb_ok((struct kiocb *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of(BPF_CORE_READ((struct kiocb *)PT_REGS_PARM1(ctx),
+	nfs_iocb_ok((struct kiocb *)a1), 0,
+	nfs_ino_of(BPF_CORE_READ((struct kiocb *)a1,
 				 ki_filp, f_inode)),
-	nfs_mode_of(BPF_CORE_READ((struct kiocb *)PT_REGS_PARM1(ctx),
+	nfs_mode_of(BPF_CORE_READ((struct kiocb *)a1,
 				  ki_filp, f_inode)),
-	({ struct kiocb *io = (struct kiocb *)PT_REGS_PARM1(ctx);
+	({ struct kiocb *io = (struct kiocb *)a1;
 	   u64 pos = BPF_CORE_READ(io, ki_pos);
 	   u64 sz = BPF_CORE_READ(io, ki_filp, f_inode, i_size);
 	   if (BPF_CORE_READ(io, ki_filp, f_flags) & O_APPEND)
 		   pos = sz;
 	   pos; }),
-	BPF_CORE_READ((struct kiocb *)PT_REGS_PARM1(ctx),
+	BPF_CORE_READ((struct kiocb *)a1,
 		      ki_filp, f_inode, i_size),
 	0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(file_write, FUNC_WRITE)
 
 DEFINE_NFS_ENTRY(file_read, FUNC_READ,
-	nfs_iocb_ok((struct kiocb *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of(BPF_CORE_READ((struct kiocb *)PT_REGS_PARM1(ctx),
+	nfs_iocb_ok((struct kiocb *)a1), 0,
+	nfs_ino_of(BPF_CORE_READ((struct kiocb *)a1,
 				 ki_filp, f_inode)),
-	nfs_mode_of(BPF_CORE_READ((struct kiocb *)PT_REGS_PARM1(ctx),
+	nfs_mode_of(BPF_CORE_READ((struct kiocb *)a1,
 				  ki_filp, f_inode)),
-	BPF_CORE_READ((struct kiocb *)PT_REGS_PARM1(ctx), ki_pos),
-	BPF_CORE_READ((struct kiocb *)PT_REGS_PARM1(ctx),
+	BPF_CORE_READ((struct kiocb *)a1, ki_pos),
+	BPF_CORE_READ((struct kiocb *)a1,
 		      ki_filp, f_inode, i_size),
 	0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(file_read, FUNC_READ)
 
 /* positive-dentry open; O_TRUNC is still in filp->f_flags at entry. */
 DEFINE_NFS_ENTRY_SYM(nfs4_file_open, file_open, FUNC_FILE_OPEN,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM1(ctx)),
-	nfs_mode_of((struct inode *)PT_REGS_PARM1(ctx)),
+	nfs_inode_ok((struct inode *)a1), 0,
+	nfs_ino_of((struct inode *)a1),
+	nfs_mode_of((struct inode *)a1),
 	0, 0, 0, 0,
-	BPF_CORE_READ((struct file *)PT_REGS_PARM2(ctx), f_flags), 0)
+	BPF_CORE_READ((struct file *)a2, f_flags), 0)
 SEC("kretprobe/nfs4_file_open")
 int BPF_KRETPROBE(nfs_file_open_ret, int ret)
 {
@@ -626,64 +635,64 @@ int BPF_KRETPROBE(nfs_file_open_ret, int ret)
 }
 
 DEFINE_NFS_ENTRY(opendir, FUNC_DIR_OPEN,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM1(ctx)),
-	nfs_mode_of((struct inode *)PT_REGS_PARM1(ctx)),
+	nfs_inode_ok((struct inode *)a1), 0,
+	nfs_ino_of((struct inode *)a1),
+	nfs_mode_of((struct inode *)a1),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(opendir, FUNC_DIR_OPEN)
 
 /* getattr: path is PARM2 (PARM1 is mnt_userns). */
 DEFINE_NFS_ENTRY(getattr, FUNC_GETATTR,
-	nfs_path_ok((struct path *)PT_REGS_PARM2(ctx)), 0,
-	nfs_ino_of(BPF_CORE_READ((struct path *)PT_REGS_PARM2(ctx),
+	nfs_path_ok((struct path *)a2), 0,
+	nfs_ino_of(BPF_CORE_READ((struct path *)a2,
 				 dentry, d_inode)),
-	nfs_mode_of(BPF_CORE_READ((struct path *)PT_REGS_PARM2(ctx),
+	nfs_mode_of(BPF_CORE_READ((struct path *)a2,
 				  dentry, d_inode)),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(getattr, FUNC_GETATTR)
 
 /* setattr: skip the VFS handle_truncate(ATTR_OPEN) duplicate. */
-#define NFS_IA_OPEN(ctx)                                                     \
-	(BPF_CORE_READ((struct iattr *)PT_REGS_PARM3(ctx), ia_valid) &       \
+#define NFS_IA_OPEN(arg3)                                                    \
+	(BPF_CORE_READ((struct iattr *)(arg3), ia_valid) &                    \
 	 ATTR_OPEN)
 DEFINE_NFS_ENTRY(setattr, FUNC_SETATTR,
-	nfs_dentry_ok((struct dentry *)PT_REGS_PARM2(ctx)), NFS_IA_OPEN(ctx),
-	nfs_ino_of(nfs_d_inode((struct dentry *)PT_REGS_PARM2(ctx))),
-	nfs_mode_of(nfs_d_inode((struct dentry *)PT_REGS_PARM2(ctx))),
-	({ struct iattr *ia = (struct iattr *)PT_REGS_PARM3(ctx);
+	nfs_dentry_ok((struct dentry *)a2), NFS_IA_OPEN(a3),
+	nfs_ino_of(nfs_d_inode((struct dentry *)a2)),
+	nfs_mode_of(nfs_d_inode((struct dentry *)a2)),
+	({ struct iattr *ia = (struct iattr *)a3;
 	   u64 off = 0;
 	   if (BPF_CORE_READ(ia, ia_valid) & ATTR_SIZE)
 		   off = BPF_CORE_READ(ia, ia_size);
 	   off; }),
-	nfs_isize_of(nfs_d_inode((struct dentry *)PT_REGS_PARM2(ctx))),
+	nfs_isize_of(nfs_d_inode((struct dentry *)a2)),
 	0, 0,
-	BPF_CORE_READ((struct iattr *)PT_REGS_PARM3(ctx), ia_valid), 0)
+	BPF_CORE_READ((struct iattr *)a3, ia_valid), 0)
 DEFINE_NFS_KRET_INT(setattr, FUNC_SETATTR)
 
 /* file fsync / release. */
 DEFINE_NFS_ENTRY(file_fsync, FUNC_FSYNC,
-	nfs_file_ok((struct file *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of(BPF_CORE_READ((struct file *)PT_REGS_PARM1(ctx),
+	nfs_file_ok((struct file *)a1), 0,
+	nfs_ino_of(BPF_CORE_READ((struct file *)a1,
 				 f_inode)),
-	nfs_mode_of(BPF_CORE_READ((struct file *)PT_REGS_PARM1(ctx),
+	nfs_mode_of(BPF_CORE_READ((struct file *)a1,
 				  f_inode)),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(file_fsync, FUNC_FSYNC)
 
 DEFINE_NFS_ENTRY(file_release, FUNC_RELEASE,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM1(ctx)),
-	nfs_mode_of((struct inode *)PT_REGS_PARM1(ctx)),
+	nfs_inode_ok((struct inode *)a1), 0,
+	nfs_ino_of((struct inode *)a1),
+	nfs_mode_of((struct inode *)a1),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(file_release, FUNC_RELEASE)
 
 /* lookup: skip the no-RPC early return; child inode is read at return from
  * the alias return value or the entry dentry. */
 DEFINE_NFS_ENTRY(lookup, FUNC_LOOKUP,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM1(ctx)),
-	((u64)PT_REGS_PARM3(ctx) & (LOOKUP_EXCL | LOOKUP_RENAME_TARGET)),
-	nfs_ino_of((struct inode *)PT_REGS_PARM1(ctx)), 0, 0, 0,
-	(u64)(struct dentry *)PT_REGS_PARM2(ctx), 0, 0, 0)
+	nfs_inode_ok((struct inode *)a1),
+	((u64)a3 & (LOOKUP_EXCL | LOOKUP_RENAME_TARGET)),
+	nfs_ino_of((struct inode *)a1), 0, 0, 0,
+	(u64)(struct dentry *)a2, 0, 0, 0)
 SEC("kretprobe/nfs_lookup")
 int BPF_KRETPROBE(nfs_lookup_ret, unsigned long fret)
 {
@@ -696,34 +705,34 @@ int BPF_KRETPROBE(nfs_lookup_ret, unsigned long fret)
 
 /* readdir. */
 DEFINE_NFS_ENTRY(readdir, FUNC_ITERATE,
-	nfs_file_ok((struct file *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of(BPF_CORE_READ((struct file *)PT_REGS_PARM1(ctx),
+	nfs_file_ok((struct file *)a1), 0,
+	nfs_ino_of(BPF_CORE_READ((struct file *)a1,
 				 f_inode)),
-	nfs_mode_of(BPF_CORE_READ((struct file *)PT_REGS_PARM1(ctx),
+	nfs_mode_of(BPF_CORE_READ((struct file *)a1,
 				  f_inode)),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(readdir, FUNC_ITERATE)
 
 /* link: source is PARM1; Ino=source, no entry inode. */
 DEFINE_NFS_ENTRY(link, FUNC_LINK,
-	nfs_dentry_ok((struct dentry *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of(nfs_d_inode((struct dentry *)PT_REGS_PARM1(ctx))),
-	nfs_mode_of(nfs_d_inode((struct dentry *)PT_REGS_PARM1(ctx))),
+	nfs_dentry_ok((struct dentry *)a1), 0,
+	nfs_ino_of(nfs_d_inode((struct dentry *)a1)),
+	nfs_mode_of(nfs_d_inode((struct dentry *)a1)),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(link, FUNC_LINK)
 
 /* symlink: dir is PARM2; new symlink inode appears in the dentry at return. */
 DEFINE_NFS_ENTRY(symlink, FUNC_SYMLINK,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM2(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM2(ctx)), 0, 0, 0,
-	(u64)(struct dentry *)PT_REGS_PARM3(ctx), 0, 0, 0)
+	nfs_inode_ok((struct inode *)a2), 0,
+	nfs_ino_of((struct inode *)a2), 0, 0, 0,
+	(u64)(struct dentry *)a3, 0, 0, 0)
 DEFINE_NFS_KRET_DENTRY(symlink, FUNC_SYMLINK, 1)
 
 /* get_link: inode is PARM2; return is a kernel pointer. */
 DEFINE_NFS_ENTRY(get_link, FUNC_READLINK,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM2(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM2(ctx)),
-	nfs_mode_of((struct inode *)PT_REGS_PARM2(ctx)),
+	nfs_inode_ok((struct inode *)a2), 0,
+	nfs_ino_of((struct inode *)a2),
+	nfs_mode_of((struct inode *)a2),
 	0, 0, 0, 0, 0, 0)
 SEC("kretprobe/nfs_get_link")
 int BPF_KRETPROBE(nfs_get_link_ret, unsigned long fret)
@@ -738,9 +747,9 @@ int BPF_KRETPROBE(nfs_get_link_ret, unsigned long fret)
 /* xattr get: inode is PARM3; key is already the user.* suffix. */
 DEFINE_NFS_ENTRY_SYM(nfs4_xattr_get_nfs4_user, xattr_get_nfs4_user,
 	FUNC_GETXATTR,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM3(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM3(ctx)),
-	nfs_mode_of((struct inode *)PT_REGS_PARM3(ctx)),
+	nfs_inode_ok((struct inode *)a3), 0,
+	nfs_ino_of((struct inode *)a3),
+	nfs_mode_of((struct inode *)a3),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT_SYM(nfs4_xattr_get_nfs4_user, xattr_get_nfs4_user,
 	FUNC_GETXATTR)
@@ -748,21 +757,21 @@ DEFINE_NFS_KRET_INT_SYM(nfs4_xattr_get_nfs4_user, xattr_get_nfs4_user,
 /* xattr set: inode is PARM4; buf==NULL is removexattr (not in the 22 calls). */
 DEFINE_NFS_ENTRY_SYM(nfs4_xattr_set_nfs4_user, xattr_set_nfs4_user,
 	FUNC_SETXATTR,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM4(ctx)),
-	NFS_PARM6(ctx) == 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM4(ctx)),
-	nfs_mode_of((struct inode *)PT_REGS_PARM4(ctx)),
+	nfs_inode_ok((struct inode *)a4),
+	a6 == 0,
+	nfs_ino_of((struct inode *)a4),
+	nfs_mode_of((struct inode *)a4),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT_SYM(nfs4_xattr_set_nfs4_user, xattr_set_nfs4_user,
 	FUNC_SETXATTR)
 
 /* atomic_open: dir PARM1, dentry PARM2, file PARM3, flags PARM4. */
 DEFINE_NFS_ENTRY(atomic_open, FUNC_CREATE,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM1(ctx)), 0, 0, 0,
-	(u64)(struct dentry *)PT_REGS_PARM2(ctx),
-	(u64)(struct file *)PT_REGS_PARM3(ctx),
-	PT_REGS_PARM4(ctx), 0)
+	nfs_inode_ok((struct inode *)a1), 0,
+	nfs_ino_of((struct inode *)a1), 0, 0, 0,
+	(u64)(struct dentry *)a2,
+	(u64)(struct file *)a3,
+	a4, 0)
 SEC("kretprobe/nfs_atomic_open")
 int BPF_KRETPROBE(nfs_atomic_open_ret, int ret)
 {
@@ -775,18 +784,18 @@ int BPF_KRETPROBE(nfs_atomic_open_ret, int ret)
 
 /* directory fsync / close. */
 DEFINE_NFS_ENTRY(fsync_dir, FUNC_FSYNC,
-	nfs_file_ok((struct file *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of(BPF_CORE_READ((struct file *)PT_REGS_PARM1(ctx),
+	nfs_file_ok((struct file *)a1), 0,
+	nfs_ino_of(BPF_CORE_READ((struct file *)a1,
 				 f_inode)),
-	nfs_mode_of(BPF_CORE_READ((struct file *)PT_REGS_PARM1(ctx),
+	nfs_mode_of(BPF_CORE_READ((struct file *)a1,
 				  f_inode)),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(fsync_dir, FUNC_FSYNC)
 
 DEFINE_NFS_ENTRY(closedir, FUNC_RELEASE,
-	nfs_inode_ok((struct inode *)PT_REGS_PARM1(ctx)), 0,
-	nfs_ino_of((struct inode *)PT_REGS_PARM1(ctx)),
-	nfs_mode_of((struct inode *)PT_REGS_PARM1(ctx)),
+	nfs_inode_ok((struct inode *)a1), 0,
+	nfs_ino_of((struct inode *)a1),
+	nfs_mode_of((struct inode *)a1),
 	0, 0, 0, 0, 0, 0)
 DEFINE_NFS_KRET_INT(closedir, FUNC_RELEASE)
 
