@@ -295,7 +295,14 @@ func (target *Target) GenerateProgsForHmdfsFsops(rs rand.Source, sCalls *Special
 		case 7:
 			ps = r.generateProgsForFsyncTest(s, sCalls, hmcfg)
 		case 8:
-			ps = r.generateProgsForAppendTest(s, sCalls, hmcfg)
+			if hmcfg != nil && hmcfg.ProfileOrDefault().Feature.V1Planner {
+				// V1 profiles (GlusterFS/NFS) do not enable lseek.
+				// The append fallback would emit lseek and trip
+				// checkDisabledCalls; use the 22-call-safe fsync test.
+				ps = r.generateProgsForFsyncTest(s, sCalls, hmcfg)
+			} else {
+				ps = r.generateProgsForAppendTest(s, sCalls, hmcfg)
+			}
 		}
 	}
 
