@@ -2,10 +2,11 @@
 /*
  * nfs_trace.bpf.c - eBPF NFS client VFS function tracer.
  *
- * 22 entry kprobes + 22 return kretprobes.  All argument-derived state is
- * captured at FUNCTION ENTRY into the entry_state map; kretprobes use only
- * that state plus PT_REGS_RC.  The wire event is the HMDFS 112-byte layout so
- * the fuzzer can keep using parseHmdfsTraceEvents.
+ * 22 entry kprobes + 21 return kretprobes (nfs_fsync_dir is entry-only: it
+ * always returns 0, so it does not use entry_state).  All argument-derived
+ * state is captured at FUNCTION ENTRY into the entry_state map; kretprobes use
+ * only that state plus PT_REGS_RC.  The wire event is the HMDFS 112-byte layout
+ * so the fuzzer can keep using parseHmdfsTraceEvents.
  *
  * NFS-specific deviations from HMDFS:
  *   - sb magic filter (0x6969) everywhere;
@@ -782,15 +783,34 @@ int BPF_KRETPROBE(nfs_atomic_open_ret, int ret)
 	return nfs_emit_atomic_open(ret, &v);
 }
 
-/* directory fsync / close. */
-DEFINE_NFS_ENTRY(fsync_dir, FUNC_FSYNC,
-	nfs_file_ok((struct file *)a1), 0,
-	nfs_ino_of(BPF_CORE_READ((struct file *)a1,
-				 f_inode)),
-	nfs_mode_of(BPF_CORE_READ((struct file *)a1,
-				  f_inode)),
-	0, 0, 0, 0, 0, 0)
-DEFINE_NFS_KRET_INT(fsync_dir, FUNC_FSYNC)
+/* Directory fsync.  nfs_fsync_dir is a dummy (always returns 0), so emit at
+ * entry without touching entry_state.  This avoids taking the hash-map
+ * bucket lock from vfs_fsync_range's IRQ-disabled context, which trips
+ * lockdep's htab lock-class check. */
+SEC("kprobe/nfs_fsync_dir")
+int BPF_KPROBE(nfs_fsync_dir_entry)
+{
+	u64 a1 = PT_REGS_PARM1(ctx);
+	struct file *file;
+	struct inode *inode;
+	struct nfs_trace_event *e;
+
+	if (!nfs_comm_ok())
+		return 0;
+	file = (struct file *)a1;
+	if (!nfs_file_ok(file))
+		return 0;
+
+	inode = BPF_CORE_READ(file, f_inode);
+	e = nfs_reserve(FUNC_FSYNC, 0);
+	if (!e)
+		return 0;
+	e->ino = nfs_ino_of(inode);
+	e->i_mode = nfs_mode_of(inode);
+	e->entry_ts = e->timestamp;
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
 
 DEFINE_NFS_ENTRY(closedir, FUNC_RELEASE,
 	nfs_inode_ok((struct inode *)a1), 0,

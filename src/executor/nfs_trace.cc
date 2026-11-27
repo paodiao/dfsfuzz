@@ -2,7 +2,8 @@
 /*
  * nfs_trace.cc — Executor-side NFS BPF loading, control and collection.
  *
- * The client attaches 22 kprobes + 22 kretprobes; the server does not attach
+ * The client attaches 22 kprobes + 21 kretprobes (nfs_fsync_dir is
+ * entry-only because it is a dummy return-0 function); the server does not attach
  * and only serialises an empty 112-byte header.  Wire format matches HMDFS so
  * parseHmdfsTraceEvents can consume both.
  */
@@ -122,7 +123,9 @@ int init_nfs_trace(int is_client, const char *trace_root)
 		skel = NULL;
 		return 0;
 	}
-	fprintf(stderr, "nfs_trace: 22 kprobes + 22 kretprobes attached\n");
+	fprintf(stderr,
+		"nfs_trace: 22 kprobes + 21 kretprobes attached "
+		"(fsync_dir entry-only)\n");
 	return 1;
 }
 
