@@ -2,7 +2,7 @@
 
 > 状态：已实现；tracer 正常路径字段矩阵已在目标 VM 验证通过，待 D2 4-VM
 > 日期：2026-11-26（2026-11-27 更新验证结果）
-> 范围：NFSv4.2，1 server + 3 clients（4 VMs），GlusterFS v1 同级的 22-call / 21-func 功能集，CSAN on、C2SAN off、server/client feedback on，normal（non-fault）模式。
+> 范围：NFSv4.2，1 server + 3 clients（4 VMs），GlusterFS v1 同级的 22-call 功能集（FuncID 0–20 槽位，NFS 不发 15、实际 20 个），CSAN on、C2SAN off、server/client feedback on，normal（non-fault）模式。
 > 依据：`docs/glusterfs-adaptation-plan.md`、`docs/glusterfs-tracer-implementation-spec.md`、`docs/glusterfs-config-and-scripts.md`、`docs/executor-file-tree-restore.md`、`docs/glusterfs-nfs-adaptation-plan.md`，以及 2026-11-25/26 的 5.15 VM 实测结果。
 
 标记约定：
@@ -156,7 +156,7 @@ nfs4_xattr_set_nfs4_user
 
 补充实测：
 
-- **这些命中只证明函数入口被调用，不证明参数偏移读对**。尤其是 `nfs_mkdir`/`nfs_symlink`/`nfs_rename` 的 5.15 `mnt_userns` 首参；Phase 1 必须用 `stat` inode 对照验证 event 的 `Ino`/`EntryIno`/`i_mode`。
+- 函数入口命中的记录只证明 probe 能挂上；参数偏移读对需要用 `stat` inode 对照。2026-11-27 已用 `nfs-trace-test --all` 验证 `nfs_mkdir`/`nfs_symlink`/`nfs_rename` 的 `Ino`/`EntryIno`/`i_mode`，见 §13.2.1。
 - `nfs4_file_flush` 在 `touch` / `dd` 中多次命中，但 `nfs_file_release` 只一次；flush 不能映射成 RELEASE。
 - `nfs_readdir` 在一次 `ls` 中 2 次；`nfs_file_read` 在一次 `cat` 中可能 2 次（读数据 + 读 EOF）；`nfs_file_fsync` 在 `dd conv=fsync` 中 2 次。v1 接受这些重复，不做按 syscall 去重。
 - `nfs_get_link` 命中，`nfs4_proc_readlink` 未命中（读 RPC 层，不是 VFS readlink 入口）；READLINK 用 `nfs_get_link`。
@@ -185,9 +185,9 @@ nfs_atomic_open()
 - NFSv4.2 client-server xattr 端到端成功：`setxattr(user.test)=0`，`getxattr=1`。
 - `nfs4_xattr_get_nfs4_user` / `nfs4_xattr_set_nfs4_user` 均命中；handler probe 只覆盖 `user.*`，天然避开 `security.selinux` 和 server 端 ext4 查询。
 - `nfs42_proc_setxattr` / `nfs42_proc_getxattr` 也命中；但 `nfs42_proc_getxattr` 可能被 client xattr cache 跳过，不能作为唯一 syscall 级事件。
-- 手工用 `noac` 时，实测连续 `getxattr` 仍走 RPC：`nfs_refresh_inode` 在 `NFS_CAP_XATTR` 时会设置 `NFS_INO_INVALID_XATTR`，导致 xattr cache 被 invalidate。v1 **不再用 `noac`**，默认 mount 下连续 `getxattr` 可能命中 client xattr cache 而不走 RPC；Phase 1 必须在默认 mount 下重测 xattr 事件命中，必要时通过 setxattr/stat 制造 invalidate。
+- 手工用 `noac` 时，实测连续 `getxattr` 仍走 RPC：`nfs_refresh_inode` 在 `NFS_CAP_XATTR` 时会设置 `NFS_INO_INVALID_XATTR`，导致 xattr cache 被 invalidate。v1 **不再用 `noac`**；默认 mount 下连续 `getxattr` 仍可能命中 client xattr cache 而不走 RPC，必要时通过 setxattr/stat 制造 invalidate。默认 mount 下的 `setxattr`/`getxattr` 事件已于 2026-11-27 实测命中，见 §13.2.1。
 - `vfs_getxattr` 会命中：`stat` 的 SELinux `security.selinux`、server 端 `nfsd` 对 ext4 的查询都会出现；只适合作为诊断/兜底，需要 NFS magic + `user.` 前缀过滤。
-- `listxattr` / `llistxattr` **已实测（2026-11-27）**：`setxattr(user.eifuzz3)` 成功，`listxattr`/`llistxattr` 返回 `system.nfs4_acl user.eifuzz3`，`getxattr` 值正确。metadata 收集（`getmetadata.h:87/99` 的 `listxattr`/`llistxattr`）可用；但 **`system.nfs4_acl` 必须过滤**，否则 CSAN 会拿 NFS ACL 做客户端比较。关键不是“能不能调用”，而是 NFSv4.2 在 server 未宣称 `FATTR4_WORD2_XATTR_SUPPORT` 时 `nfs4_listxattr_nfs4_user()` **返回 0**（`fs/nfs/nfs4proc.c:7854-7855`），`file_xattr` 会静默得到空 xattr 集，CSAN 的 xattr 比较变成空集对空集。
+- `listxattr` / `llistxattr` **已实测（2026-11-27）**：`setxattr(user.eifuzz3)` 成功，`listxattr`/`llistxattr` 返回 `system.nfs4_acl user.eifuzz3`，`getxattr` 值正确。metadata 收集（`getmetadata.h:87/99` 的 `listxattr`/`llistxattr`）可用；`system.nfs4_acl` 已在 `getmetadata.h` 过滤（见 §10.1），否则 CSAN 会拿 NFS ACL 做客户端比较。关键不是“能不能调用”，而是 NFSv4.2 在 server 未宣称 `FATTR4_WORD2_XATTR_SUPPORT` 时 `nfs4_listxattr_nfs4_user()` **返回 0**（`fs/nfs/nfs4proc.c:7854-7855`），`file_xattr` 会静默得到空 xattr 集，CSAN 的 xattr 比较变成空集对空集。
 
 ### 2.4 mount / server
 
@@ -345,7 +345,7 @@ struct nfs_trace_event / merge_trace_event {
 
 ### 4.3 Probe 表与 5.15 参数位置
 
-所有 probe 都加 `NFS_SUPER_MAGIC=0x6969` 过滤；所有 entry 都记录 `entry_ts=bpf_ktime_get_ns()`；所有 kretprobe 都从 entry_state map 取状态，不从 `pt_regs` 读入口参数。
+所有 probe 都加 `NFS_SUPER_MAGIC=0x6969` 过滤；所有 entry 都记录 `entry_ts=bpf_ktime_get_ns()`；所有 kretprobe 都从 entry_state map 取状态，不从 `pt_regs` 读入口参数（`nfs_fsync_dir` 是 entry-only 特例，没有 kretprobe）。
 
 #### 4.3.0 参数位置审计（NFS 5.15，逐函数）
 
@@ -406,7 +406,8 @@ struct nfs_trace_event / merge_trace_event {
 | `nfs_get_link` | PARM2 inode | ret：`const char *`，ERR_PTR→errno，否则 0 |
 | `nfs_getattr` | PARM2 path->dentry->d_inode/i_ino/i_mode | ret；不要读 `kstat` 输出 |
 | `nfs_setattr` | PARM2 dentry inode；`ia_valid/ia_size`；`ATTR_OPEN` 过滤 | ret；调用中 `ia_valid` 可能被清，不能 return 再读 |
-| `nfs_opendir` / `nfs_closedir` / `nfs_fsync_dir` | inode/file | ret |
+| `nfs_opendir` / `nfs_closedir` | inode | ret |
+| `nfs_fsync_dir` | file->f_inode | **entry-only**：直接发事件、`Ret=0`；无 kretprobe |
 | `nfs_readdir` | file->f_inode | ret |
 | xattr get | PARM3 inode；key（**已是 user.* 的后缀**） | ret（长度/errno） |
 | xattr set | PARM4 inode；key；buf/buflen | ret |
@@ -442,8 +443,8 @@ struct nfs_trace_event / merge_trace_event {
 - xattr get/set：inode 位置正确（get PARM3 / set PARM4）；`buflen=0x80`；**key 是 `"eifuzz3"`，`user.` 前缀已被 VFS 剥离**。
 - `nfs_atomic_open`：`dir/dentry/file/flags/mode` 位置正确；新建文件时 `flags=0x8941`（O_WRONLY|O_CREAT|O_NOCTTY|O_NONBLOCK|O_LARGEFILE），`mode=0x81b6`（S_IFREG|0666）；**mode 参数不是纯权限位，不能直接作为事件 Mode**。
 - `nfs4_file_open`：positive dentry 下 `inode/filp` 位置正确；ret=0。
-- `nfs_lookup`：`dir/dentry/flags` 位置正确；negative lookup ret=0，实测 `flags=0x0`（`rm` 的 target）和 `0x1`（`LOOKUP_FOLLOW`，`mv` 的 lookup）。**ret=0 也可能是 positive（无 alias）**，不能据此判断 negative；positive/alias/ERR_PTR 的 `d_inode` 留给 BPF 字段测试。
-- 待测：`nfs4_file_open` 的 `O_TRUNC`/`EOPENSTALE` 边界、`nfs_atomic_open` 的**非 O_CREAT negative open**/`FMODE_CREATED`/`FMODE_OPENED`、`nfs_lookup` 的 early-return（0x400/0x800）/positive/alias/ERR_PTR。
+- `nfs_lookup`：`dir/dentry/flags` 位置正确；negative lookup ret=0，实测 `flags=0x0`（`rm` 的 target）和 `0x1`（`LOOKUP_FOLLOW`，`mv` 的 lookup）。**ret=0 也可能是 positive（无 alias）**，不能据此判断 negative；positive 已由 `--all` 实测，alias/ERR_PTR 的 `d_inode` 仍待 BPF 字段测试。
+- 已测（2026-11-27）：`nfs4_file_open` 的 `O_TRUNC`/`FMODE_CREATED`、`nfs_atomic_open` 的 `FMODE_OPENED` gate、`nfs_lookup` positive/negative/early-return 过滤。仍待构造：`-EOPENSTALE`、`nfs_atomic_open` 的非 O_CREAT negative open、`nfs_lookup` alias/ERR_PTR、`nfs_mkdir` 目录 alias、`nfs_get_link` 的 `-ECHILD`。
 
 #### 4.3.1 open / create
 
@@ -523,7 +524,7 @@ struct nfs_trace_event / merge_trace_event {
 - `nfs_readdir` 一次 `getdents64` 只进入一次；一次 `ls` 会多次 `getdents64`，因此有多个事件。v1 不合并。
 - `nfs_closedir` 映射 FuncRelease（目录）；不要过滤目录 close，否则 `open(O_DIRECTORY) + close` 的 RELEASE 顶点缺失。
 - `nfs_fsync_dir` 需要目录 fd + `fsync` 触发；它是 dummy（`return 0`，无 RPC），只补目录 fsync 事件，不是 FSYNC 主路径的必需项。
-- **`nfs_fsync_dir` 必须在 entry 发事件，不能用 entry_state/kretprobe**：实测在 `vfs_fsync_range` 的 IRQ-disabled 上下文更新 BPF hash map 会触发 `htab_map_update_elem` 的 lockdep `inconsistent {INITIAL USE} -> {IN-NMI}` warning；entry-only 不碰 hash map，warning 消失。事件窗口变为 `[now,now]`，仍落在 `fsync` syscall 的 call window 内。
+- **`nfs_fsync_dir` 必须在 entry 发事件，不能用 entry_state/kretprobe**：实测在 `vfs_fsync_range` 调用的目录 fsync 路径上，entry kprobe 更新 BPF hash map 会触发 `htab_map_update_elem` 的 lockdep `inconsistent {INITIAL USE} -> {IN-NMI}` warning；完整 splat 的 context 行未保留，具体触发上下文以 splat 为准。entry-only 不碰 hash map，warning 消失。事件窗口变为 `[now,now]`，仍落在 `fsync` syscall 的 call window 内。
 
 #### 4.3.5 xattr
 
@@ -547,7 +548,7 @@ nfs4_xattr_set_nfs4_user(const struct xattr_handler *handler,
 ```
 
 - GET：`PT_REGS_PARM3` 是 inode。
-- SET：`PT_REGS_PARM4` 是 inode；`PT_REGS_PARM6` 是 buf。
+- SET：`PT_REGS_PARM4` 是 inode；`PT_REGS_PARM6` 是 buf。x86_64 第 6 参在 `r9`；目标 libbpf 头若没有 `PT_REGS_PARM6`，用 `((struct pt_regs *)ctx)->r9`（代码中的 `NFS_PARM6` fallback）。
 - SET 若 `buf == NULL`（removexattr）跳过；22 个 call 里没有 removexattr。
 - 只处理 `user.*`：handler 本身已经是 user handler，不需要再比较前缀。**实测（2026-11-26）`key` 是 `"eifuzz3"`，不是 `"user.eifuzz3"`**；VFS 在调用 handler 前已剥离 `user.` 前缀。需要记录全名时自己拼 `"user."+key`，但不要用它做过滤。
 - `listxattr` 走 `nfs4_listxattr_nfs4_user`，不进入 DAG；metadata 收集需要它。**已实测（2026-11-27）**：返回 `system.nfs4_acl user.eifuzz3`，`getxattr` 值正确；`system.nfs4_acl` 需过滤。server 未宣称 xattr 时它返回 0（不是 EOPNOTSUPP），metadata 会静默为空，见 §10.1。
@@ -909,52 +910,16 @@ if !sizeFromTracer && isOffsetFunc(v.FuncID) && isOffsetCall(v.CallName) {
 
 ```go
 var nfsProfile = &DFSProfile{
-    Name: "nfs",
-    Calls: CallProfile{
-        SubCalls:          V1SubCalls,          // 与 GlusterfsSubCalls 相同 22 个
-        ChoiceCalls:       V1ChoiceCalls,
-        DirOnlyCalls:      []string{"mkdir", "rmdir", "getdents64"},
-        FileOnlyCalls:     []string{"creat", "truncate", "pread64", "pwrite64",
-                                    "read", "write", "fsync", "fdatasync",
-                                    "unlink", "link", "symlink", "readlink"},
-        FileOrDirCalls:    []string{"open", "stat", "chmod", "rename",
-                                    "getxattr", "setxattr"},
-        FdRequiredCalls:   []string{"read", "write", "pread64", "pwrite64",
-                                    "fsync", "fdatasync", "getdents64", "close"},
-        TargetFileCalls:   []string{"creat", "truncate", "read", "write",
-                                    "pread64", "pwrite64", "fsync", "fdatasync",
-                                    "unlink", "link"},
-        TargetDirCalls:    []string{"mkdir", "rmdir", "getdents64"},
-        NamespaceCalls:    []string{"mkdir", "rmdir", "creat", "unlink",
-                                    "rename", "link", "symlink"},
-        DataModCalls:      []string{"write", "pwrite64", "truncate", "fsync",
-                                    "fdatasync", "setxattr"},
-        DataObserverCalls: []string{"read", "pread64", "stat", "getdents64",
-                                    "chmod", "readlink", "getxattr"},
-        RootCalls:         V1RootCalls,
-        VariantCalls:      V1VariantCalls,
-        CausalRootCalls:   V1CausalRootCalls,
-    },
-    Events: EventProfile{
-        SupportsSameInode: false,
-        PathFromTracer:    false,
-        ExtendedFuncs:     true,
-        SizeFromTracer:    false, // offset bucket 用 FileTree baseline；event 仍记录 entry i_size
-    },
-    Paths: PathPolicy{RootPrefix: "", SameParentRename: false, MaxClientNum: 3},
-    Plan: PlanProfile{
-        DCTRootCalls:          V1RootCalls,
-        DCTVariantCalls:       V1VariantCalls,
-        CausalRootCalls:       V1CausalRootCalls,
-        DirectedRootCalls:     V1CausalRootCalls,
-        DirectedVariantCalls:  V1DirectedVariantCalls,
-        DualPathCausalEnabled: true,
-        PathStateTracking:     true,
-    },
+    Name:  "nfs",
+    Calls: glusterfsProfile.Calls,
+    Events: EventProfile{SupportsSameInode: false, PathFromTracer: false,
+        ExtendedFuncs: true, SizeFromTracer: false},
+    Paths: glusterfsProfile.Paths,
+    Plan:  glusterfsProfile.Plan,
     Tree:  TreeProfile{Prefix: ""},
     Gen:   GenProfile{Stash: false, Dcache: false, Fsops: true, ClientOnly: true},
     Check: CheckerProfile{SymlinkPath: true, FullType: true, WeakNlink: false,
-                          DiagnosticMtime: false, UserXattrsOnly: true},
+        DiagnosticMtime: false, UserXattrsOnly: true},
     Trace: TraceProfile{Name: "nfs"},
     Feature: FeatureProfile{
         Stash: false, Dcache: false, Persistence: false, C2san: false,
@@ -968,7 +933,7 @@ var nfsProfile = &DFSProfile{
 
 **注意**：
 
-- 实际实现没有新建 `V1SubCalls`；`nfsProfile` 直接复用 `glusterfsProfile.Calls`/`Paths`/`Plan`，避免复制列表漂移。
+- `nfsProfile` 直接复用 `glusterfsProfile.Calls`/`Paths`/`Plan`，避免复制列表漂移。
 - `MaxClientNum=3` 与 1-3 topology 一致。
 - `SupportsSameInode=false` 是 v1 保守决定；NFS 单 server 理论上 inode 稳定，但 `inoKey` 只保留 32-bit，先不启用。
 - `Feature.V1Planner` 是新增字段；如果不加，所有 `Name=="glusterfs"` 分支都要写 `|| nfs`，不建议。
@@ -1118,7 +1083,7 @@ NFS 是单 server，client 看到的是同一份元数据；建议比 GlusterFS 
   - `isGlusterfs || isNfs` -> `xattrCmpUser`；
   - NFS 的 nlink/mtime 仍走非 GlusterFS/非 HMDFS 的 strict 分支；
   - HMDFS 的 `!= hmdfs` 排除和单向 `xattrCmp` 保持不变；
-  - 注意：`CheckerProfile.WeakNlink/DiagnosticMtime` 目前未被 `compareFileMetaWithDiag` 读取，NFS profile 设 false 只是声明；strict 实际由 checker 的 `fsType=="nfs"` 分支执行。
+  - 注意：`CheckerProfile.WeakNlink/DiagnosticMtime` 目前未被 `compareFileMetaWithDiag` 读取，NFS profile 设 false 只是声明；strict 实际走 checker 的默认分支（非 GlusterFS，且 `fsType != "hmdfs"` 的 nlink/mode/mtime/size 比较）。
   - `glusterfsCSANDiag` 不需要 NFS；若以后 NFS 需要 B-class，改名 `dfsCSANDiag`、日志 `<dfs>-csan.log`。
 - **[已实现] `.nfs` 过滤**在 `ConcFSCheck` 入口做，早于 file count/missing；只改 checker，不改 executor/DAG/seed/mutation。
   - 依据 `fs/nfs/unlink.c:409-469`：`SILLYNAME_PREFIX=".nfs"` + 16 位十六进制 fileid + 8 位十六进制 counter，即 `.nfs` 前缀、总长 28。
@@ -1275,7 +1240,7 @@ if cfg.DFSName == "nfs" {
 
 ### 8.1 镜像构建参考（v1 使用默认镜像）
 
-**当前状态（repo 里没有 export 内容）**：`nfs-create-image.sh:182` 只 `apt-get install nfs-kernel-server`，不写 `/etc/exports`，也不建 `/root/nfs-server`/`/root/nfs-client`；`nfs-config.sh:16` 和 `nfs-node-up.sh:8` 只执行 `exportfs -a`，它读取的是镜像里**已有**的 `/etc/exports`。所以 `rw,sync,no_subtree_check,no_root_squash,fsid=0,insecure` 这些选项目前只存在于手工准备好的 `stretch.qcow2` 内，不在 repo 脚本里，不可复现。**v1/D2 使用默认 `stretch.qcow2`，不运行、不修改 `nfs-create-image.sh`；它只作为未来重建镜像的参考。** 下面补的是镜像构建目标。
+**当前状态（镜像构建脚本不写 export）**：`nfs-create-image.sh:182` 只 `apt-get install nfs-kernel-server`，不写 `/etc/exports`，也不建 `/root/nfs-server`/`/root/nfs-client`。运行时 `nfs-config.sh` 只在 `/etc/exports` 缺少 `/root/nfs-server` 行时补一行 `async,rw,fsid=0,no_root_squash`，不覆盖镜像已有选项；`sync/no_subtree_check/insecure` 仍是可选项。**v1/D2 使用默认 `stretch.qcow2`，不运行、不修改 `nfs-create-image.sh`；它只作为未来重建镜像的参考。** 下面补的是镜像构建目标。
 
 **D2 前默认镜像检查（不重建）**：在 server 上确认 `which rsync sshpass`、`ls /root/nfs-server /root/nfs-client /home/baseline/nfs`、`cat /etc/exports`；**`src/dfs-config/nfs/*.sh` 会在每台 VM 启动时由 syz-manager 自动 scp 到 `/root`（`manager.go` 遍历 `DFSConfigBins` 下的 `.sh`），所以不需要把脚本烘进镜像；只需确认 manager 的源码路径包含最新脚本**。在 host 确认 `<NFS_IMAGE_DIR>/stretch.qcow2`、`stretch.id_rsa`、`kernel-5.15-nfs-bzImage`，以及 legacy `ImageDevice` 路径需要的 `data.img`（`$(dirname(image))/../data.img`）。缺项一次性手工补到默认镜像/VM；只有未来重建才执行下面的构建清单。
 
@@ -1325,14 +1290,14 @@ if cfg.DFSName == "nfs" {
 
 ### 8.2 nfs-config.sh
 
-当前问题：
+原脚本问题（已修）：
 
 - `exportfs -a` + `systemctl restart nfs-kernel-server` 无条件执行。
 - client mount 后台 `sshpass ... &`，`wait` 不检查每个挂载是否成功。
 - 没有 `set -e` / 失败退出。
 - **没有显式启动 `rpc.statd`**；手工验证中缺少 statd 会让 `mount.nfs` 卡在 `start-statd`。不能只依赖 `nfs-kernel-server` 服务，它不保证 statd 已运行。
 
-已实现逻辑（保留现有 `nextip()`，下面只列需要改的部分）：
+已实现逻辑（保留现有 `nextip()`）：
 
 ```bash
 #!/bin/bash
@@ -1383,7 +1348,7 @@ done
 
 - 不要用 `systemctl restart`；如果 nfsd 已经 active 但 threads=0，用 `rpc.nfsd 8`。
 - `exportfs -ra` 刷新 export，不需要重启 nfsd。
-- **client loop 通过 SSH 执行 `bash /root/nfs-remount.sh`**，因此该脚本必须部署到每个 client 的 `/root`；`nfs-config.sh` 自身只负责 server 启动/export 和逐 client 调用。
+- **client loop 通过 SSH 执行 `bash /root/nfs-remount.sh`**；该脚本由 syz-manager 启动 VM 时自动 scp 到每个 client 的 `/root`（见 §8.4），`nfs-config.sh` 自身只负责 server 启动/export 和逐 client 调用。
 - **server 和每个 client 都必须确保 `rpc.statd` 在跑**；`nfs-kernel-server` 只负责 nfsd/mountd，不保证 statd。缺少 statd 时 `mount.nfs` 可能在 start-statd 卡住，这是手工验证实际踩到的坑。
 - 默认镜像已有 `/etc/exports`，**不要每次覆盖**；只在 `exportfs -ra` 前检查 `/root/nfs-server` 行是否存在，缺失时才补，且不要强行把 `async` 改成 `sync`（除非 D2 证实需要）。
 - `timeout` 避免 SSH/挂载挂死。
@@ -1692,7 +1657,7 @@ if (!strcmp(dfs_name, "nfs")) {
   - **mtime：strict**（close/writeback 在 `clt_finish` 前完成；默认 cto + 10s settle）。详见 §20。
   - **nlink：先过滤 `.nfs` sillyrename 残留，再 strict + metadata_delay=10s**。过滤发生在 file count/missing 之前；只有非 `.nfs` 路径仍有差异时才考虑 B-class 或进一步延长。不要无条件 B-class。
   - `system.nfs4_acl`/`security.selinux`：过滤。
-- `file_xattr` 依赖 `listxattr`/`llistxattr`/`lgetxattr`（`getmetadata.h:87/99/108`）。**已实测（2026-11-27）**：NFSv4.2 `listxattr` 返回 `system.nfs4_acl user.eifuzz3`，`getxattr` 值正确，metadata 可用；但 `getmetadata.h` 的 `should_filter` 目前只过滤 GlusterFS 名字，**必须补 `system.nfs4_acl`/`security.selinux`**，否则 CSAN 会拿 NFS ACL 做客户端比较。注意：server 未宣称 `FATTR4_WORD2_XATTR_SUPPORT` 时，`nfs4_listxattr_nfs4_user()` 返回 **0**，不是 `EOPNOTSUPP`（`fs/nfs/nfs4proc.c:7854-7855`）；`file_xattr` 会静默记录空 xattr，CSAN 的 xattr 比较变成空集对空集，不会误报但会漏检。`getxattr`/`setxattr` 在这种情况下返回 `-EOPNOTSUPP`（`nfs4proc.c:7786/7823`），fuzzer 也无法制造 xattr 差异。
+- `file_xattr` 依赖 `listxattr`/`llistxattr`/`lgetxattr`（`getmetadata.h:87/99/108`）。**已实测（2026-11-27）**：NFSv4.2 `listxattr` 返回 `system.nfs4_acl user.eifuzz3`，`getxattr` 值正确，metadata 可用；`getmetadata.h` 的 `should_filter` 已补 `system.nfs4_acl`/`security.selinux`（`getmetadata.h:60-61`），CSAN 不会拿 NFS ACL 做客户端比较。注意：server 未宣称 `FATTR4_WORD2_XATTR_SUPPORT` 时，`nfs4_listxattr_nfs4_user()` 返回 **0**，不是 `EOPNOTSUPP`（`fs/nfs/nfs4proc.c:7854-7855`）；`file_xattr` 会静默记录空 xattr，CSAN 的 xattr 比较变成空集对空集，不会误报但会漏检。`getxattr`/`setxattr` 在这种情况下返回 `-EOPNOTSUPP`（`nfs4proc.c:7786/7823`），fuzzer 也无法制造 xattr 差异。
 - `SymlinkPath` 由 `write_stat` 的 `readlink` 得到；NFS `readlink` 正常。
 - `testdirIno` 对 NFS 可能为 0；CSAN/symsc 的 `-n` 参数；确认是否影响。`testdirIno` 主要用于 ceph；NFS 可忽略，但需测试。
 
@@ -1777,7 +1742,7 @@ NFS_BPF_INC   = -Itools/glusterfs
 - `executor` 目标：
   - `$(MAKE) $(HMDFS_BPF_SKEL) $(GLUSTERFS_BPF_SKEL) $(NFS_BPF_SKEL)`
   - 链接 `$(HMDFS_TRACE_SRC) $(GLUSTERFS_TRACE_SRC) $(NFS_TRACE_SRC) $(DFS_RUNTIME_SRC)`。
-- `nfs-trace-test` 可选，类似 `glusterfs-trace-test`；包含 `nfs_trace.cc`，提供 `init/start/stop/dump` 命令。
+- `nfs-trace-test` 可选，类似 `glusterfs-trace-test`；包含 `nfs_trace.cc`，是交互式 smoke harness（`--all`/`--raw` 关闭 comm 过滤），没有子命令或自动断言。
 - clean 增加 `nfs_trace.bpf.o`、`nfs_trace.skel.h`、`nfs-trace-test`。
 
 ### 11.3 Go 构建 / 测试
@@ -1862,7 +1827,7 @@ NFS_BPF_INC   = -Itools/glusterfs
 - [ ] baseline/manifest 复制（默认镜像没有时，一次性放进 server 的 `/home/baseline/nfs/`）。
 - [x] `nfs-1-3-normal.cfg`（路径由实际 D2 配置替换）。
 - [x] `nfsconfig`/`mgrconfig` 接入；`NewProc` loader/generation/mutation/DAG gate。
-- [x] `make executor` 和 `make nfs-trace-test` 在 Ubuntu 上构建成功；`nfs-trace-test` 已在 VM 运行。
+- [x] `make executor` 和 `make nfs-trace-test` 在 Ubuntu 上构建成功；`syz-executor` 在 `c090f87`（fsync_dir entry-only）之后重新构建，内嵌 22 kprobes + 21 kretprobes skeleton；`nfs-trace-test` 已在 VM 运行。
 
 验收：executor 启动到 client cwd `/root/nfs-client/eifuzz_root`；config 脚本成功；4 VM 全部挂载；server nfsd 稳定；无 node-up panic。
 
@@ -1933,12 +1898,12 @@ mount -t nfs -o vers=4.2,timeo=1,retrans=1,soft 127.0.0.1:/ "$MNT"   # 按实际
 
 > tracefs 参数配方（已实测）：5.15 普通 kprobe 不支持 `$argN`；x86_64 PARM1–6 = `%di %si %dx %cx %r8 %r9`。`string` 只能接内存地址，写 `+0(%cx):string`/`+0(%r8):string`，不能写 `%cx:string`。返回探针写 `r:<event> <func> ret=$retval`。先 `echo '-:kprobes/<event>'` 删旧 event，否则报 `exact same probe event`。`trace` 是快照，`trace_pipe` 是消费流。生产 executor 用 skeleton 自动 attach，不用这套手工命令。
 
-probe 注册/触发按已验证命令执行；重点补：
+probe 注册/触发按已验证命令执行。以下清单已于 2026-11-27 覆盖正常路径（详见 §13.2.1）；仍需构造 `-EOPENSTALE`、lookup alias/ERR_PTR、mkdir 目录 alias、`-ECHILD`：
 
 - `nfs_fsync_dir`：目录 fd + fsync（C 小程序 / Perl syscall）。
 - `listxattr` / `llistxattr`：Perl syscall 194/195 或 `getfattr -d`。
 - `nfs_lookup` root 第一层、negative、fresh parent。
-- `mkdir` / `symlink` / `rename`：必须验证事件 `Ino`、`EntryIno`、`i_mode` 与 `stat` 的 inode 对应，专门回归 `mnt_userns` 参数偏移。
+- `mkdir` / `symlink` / `rename`：**已覆盖（2026-11-27）**，事件 `Ino`、`EntryIno`、`i_mode` 与 `stat` 的 inode 对应，`mnt_userns` 参数偏移正确。
 - `open(O_CREAT)` 新/旧文件、`creat` 新/旧文件；记录 CREATE/FILE_OPEN。
 - `link/symlink/readlink`；`getxattr/setxattr`。
 - `stat`/`truncate`/`chmod`；`getdents64`。
@@ -1955,19 +1920,19 @@ fsync_dir 命中
 FuncID 0–14 和 16–20 至少各出现一次（15 是 HMDFS WRITEPAGE_CB，NFS 不发出）
 ```
 
-#### 13.2.1 字段级验收（Phase 1 必过，不能留到 D2）
+#### 13.2.1 字段级验收（正常路径已通过 2026-11-27；边界仍需合成测试）
 
-新增 `nfs-trace-test`（参考 `glusterfs-trace-test`）：`--raw` dump 112B 原始字段，`--self-test` 对单条 syscall 的已知树做断言。每条 case 先用 `stat` 取父/目标/新 inode 与 mode，再执行一次 syscall，drain 后逐字段比对：
+新增 `nfs-trace-test`（参考 `glusterfs-trace-test`）：交互式 smoke harness，`--all`/`--raw` 都只是关闭 comm 过滤并打印解析后的字段；**没有 `--self-test`，也不 dump 原始 112B 字节**。字段比对由操作者在另一个 shell 执行 syscall，再用 `stat` 取父/目标/新 inode 与 mode 后逐字段核对：
 
-> **手工预验证（2026-11-27，B/5.15.0，raw kprobe，非最终 harness）**：
+> **早期 raw kprobe 预验证（2026-11-27，B/5.15.0；已被下方 `--all` 结果覆盖）**：
 > - `nfs_fsync_dir` / `nfs_file_fsync` 均实际命中；
 > - `nfs_getattr` 的 `Ino/i_mode` 与 `stat` 一致（如 20062 / 0x81a4）；
 > - `nfs4_file_open` 的 `ino/flags/f_mode` 读取正确（只读 open flags=0x8000，无 O_CREAT/O_TRUNC）；
 > - `nfs_atomic_open` 的 `open_flags=0x8241`（O_CREAT|O_TRUNC|O_WRONLY|O_LARGEFILE）；entry `f_mode=0x2`，`FMODE_CREATED/OPENED` 尚未置位，必须 return 读；
 > - `nfs_setattr` 的 `ia_valid=0xa068`，`ATTR_OPEN` 置位、`ia_size=0`；
 > - `nfs_rename` 的 `old_ino/old_mode`（20058/0x41ed）、`nfs_link` 的 source ino、`nfs_get_link` 的 symlink ino/mode（20059/0xa1ff）均与 `stat` 一致；
-> - `nfs_mkdir`/`nfs_symlink` 的 parent ino 正确；child `EntryIno` 仍由 harness 验证；
-> - **`nfs_lookup` 实测 `ret=0x0` 但 positive**：NFS 对已实例化 positive dentry 返回 NULL；raw kretprobe 用 `$retval` 读 child ino 会得到 NULL deref 垃圾。harness 必须在 entry 保存 dentry 指针，return 时用 entry/alias `d_inode`，不能只看 `ret`。
+> - `nfs_mkdir`/`nfs_symlink` 的 parent ino 正确；child `EntryIno` 已由下方 `--all` 结果验证；
+> - **`nfs_lookup` 实测 `ret=0x0` 但 positive**：NFS 对已实例化 positive dentry 返回 NULL；raw kretprobe 用 `$retval` 读 child ino 会得到 NULL deref 垃圾。tracer 在 entry 保存 dentry 指针，return 时用 entry/alias `d_inode`，不能只看 `ret`。
 
 > **源码分析（以 `linux-5.15.184` 为参考；B 的 5.15.0 函数结构相同，路径/行号可能略有差异）**：
 > - `nfs_lookup`（`fs/nfs/dir.c:1763-1829`）：`nfs_is_exclusive_create()` 或 `LOOKUP_RENAME_TARGET` 在 `:1783-1784` 直接返回 NULL；正常路径在 `:1814` 调 `d_splice_alias(inode,dentry)`，`:1815-1819` 的 `res` 为 alias 时用它、否则 entry dentry 已被实例化；返回 NULL 既可能是 negative（`inode=NULL`）也可能是 positive 无 alias。因此 **entry 保存 dentry 指针 + return 读 entry/alias `d_inode`** 是源码级正确做法，不依赖 `ret` 非空。
@@ -1992,6 +1957,7 @@ FuncID 0–14 和 16–20 至少各出现一次（15 是 HMDFS WRITEPAGE_CB，NF
 > - `setxattr(user.k,"v")` / `getxattr(user.k)`：`fid=20 ret=0` / `fid=19 ret=1`，`Ino` 为目标文件；
 > - `drop_caches` 后 `stat new3`：`fid=13 ret=0 ino=parent entry=<child> mode=0x81a4`，positive lookup 正确；
 > - 目录 `fsync`：`fid=8` OPENDIR、`fid=11` FSYNC、`fid=12` CLOSEDIR，`Ino=dir mode=0x41ff`；改成 entry-only 后 `dmesg` 不再出现 `htab_map_update_elem` 的 lockdep warning；
+> - **修复后完整矩阵重跑（2026-11-27）**：重新执行全部 22-call 正常路径操作，`dmesg` 无 `htab_map_update_elem`/lockdep warning；其它 probe 仍使用 `entry_state`，正常路径未再触发；
 > - `prog_events=0` 是 `nfs-trace-test` 的 `g_prog_end_raw=0` stub 现象，不是事件丢失。
 
 | FuncID / 场景 | 事件字段期望 |
@@ -2098,7 +2064,7 @@ server feedback coverage > 0
 - [ ] executor 0 server 空程序；1–3 client 程序；cwd 固定测试根。
 - [ ] NFS tracer 22 entry + 21 return probe 在 client attach；server 空头；无 verifier/attach 失败。
 - [ ] FuncID 0–14 和 16–20 可观测（15 是 HMDFS-only，NFS 不发出）。
-- [ ] `nfs_fsync_dir` / `nfs_file_fsync` 与 xattr get/set/list 已在独立 VM 手工验证；D2 仍回归。
+- [ ] NFS 正常路径字段矩阵（含 `nfs_fsync_dir`/`nfs_file_fsync`、xattr get/set/list）已在独立 VM 实测；D2 回归 remount / 多 client / server coverage。
 - [ ] DAG vertices/pairs > 0；coverage/directed 增长；无异常 matchFail。
 - [ ] CSAN client-client 通过；symsc NFS 通过；server feedback coverage > 0。
 - [ ] restore 每轮确定性；无 stale dentry/attr；无 nfsd panic。
@@ -2142,12 +2108,12 @@ server feedback coverage > 0
 | 18 | NFS server export 可复现 | 当前靠手工镜像状态 | v1/D2 直接用默认镜像并记录 `cat /etc/exports`；不重建；只有 D2 出问题才运行时改 `sync` |
 | 19 | `ConcFSCheck` symsc 即使 C2SAN off | CSAN 可能跑 symsc | D2 确认；不要误以为 `enable_c2san=false` 就跳过 |
 | 20 | `nfs4_file_open` O_CREAT | 源码只清本地 `openflags`，`filp->f_flags` 保留 O_CREAT/O_TRUNC | 按 O_TRUNC 判定：有 O_TRUNC → CREATE，否则 FILE_OPEN |
-| 21 | 5.15 namespace probe 参数偏移 | **写计划时发现**：`nfs_mkdir`/`nfs_symlink`/`nfs_rename` 有 `mnt_userns` 首参，`dir`/`old_dir` 在 PARM2；按 PARM1 会读错 | 已按源码修正 §4.3.3；Phase 1 smoke 必须校验 mkdir/symlink/rename 的 Ino/Mode/EntryIno |
+| 21 | 5.15 namespace probe 参数偏移 | **写计划时发现**：`nfs_mkdir`/`nfs_symlink`/`nfs_rename` 有 `mnt_userns` 首参，`dir`/`old_dir` 在 PARM2；按 PARM1 会读错 | 已按源码修正 §4.3.3；2026-11-27 已用 `nfs-trace-test --all` 校验 mkdir/symlink/rename 的 Ino/Mode/EntryIno |
 | 22 | `.nfs` sillyrename 残留 | unlink-open 的异步 REMOVE 未完成时，客户端 fsMd 可能多出 `.nfs` 路径，导致 count/missing/nlink 假差异 | NFS-only、basename `^\.nfs[0-9a-f]{24}$`、在 count/missing 前过滤；保留跳过计数日志；见 §6.4/§10.1/§20 |
 | 23 | 字段语义边界仍待合成测试 | 正常路径 22-call 字段矩阵已用 `nfs-trace-test --all` 在 VM 验证通过（§13.2.1）；`nfs_lookup` alias、`nfs_mkdir` 目录 alias、`-EOPENSTALE`、`-ECHILD` 仍难手工构造 | 边界项留 Phase 1 合成/字段测试；正常路径已不阻塞 D2 |
 | 24 | open(O_TRUNC) 的额外 SETATTR | VFS `handle_truncate` 在 `nfs4_file_open` 处理 O_TRUNC 后仍调 `do_truncate -> nfs_setattr`，`ia_valid` 带 `ATTR_OPEN`；不处理会多一条 SETATTR | `nfs_setattr` entry 检测 `ATTR_OPEN` 直接丢弃；真正 truncate/chmod 不受影响；字段测试验证 creat existing/open(O_TRUNC) 只有一条 CREATE |
 | 25 | getattr/setattr 内部调用被 call-window 误归因 | `nfs_getattr` 基本只由 `stat`/`fstatat` 的 VFS `i_op->getattr` 触发；NFS 内部 revalidate 走 `NFS_PROTO(inode)->getattr`，不经过 `nfs_getattr` probe。`nfs_setattr` 的内部来源包括 open(O_TRUNC) 的 `handle_truncate`（带 `ATTR_OPEN`，已过滤）和 write 触发 `file_remove_privs` 的 `ATTR_KILL_SUID/ATTR_KILL_SGID`（会命中 `nfs_setattr`，但 `FuncSetattr` 不匹配 write，通常成为未匹配事件）；其他 NFS SETATTR 走 `nfs4_proc_setattr`，不命中 `nfs_setattr`。剩余风险是 `matchEventToCall` 的 ~60us tolerance 把相邻同类型 call 误配 | v1 保留 `ATTR_OPEN` 过滤；D2 看 `MFTime`/`MFGap`；字段测试用 open(O_TRUNC) 旁边放 truncate/stat，确认 SETATTR 不被 `truncate` call 偷走 |
-| 26 | `nfs_lookup` 返回值/early-return | **已实测**：positive 且无 alias 时 `ret=0x0`，不是 negative；raw kretprobe 用 `$retval` 读 child ino 会得到 NULL deref 垃圾。`LOOKUP_EXCL`/`LOOKUP_RENAME_TARGET` 无 RPC 直接返回 NULL，若发事件会伪造 negative lookup；alias 时 ret 指向另一个 dentry | harness 在 entry 保存 dentry 指针；return 时 alias 读 `ret->d_inode`，否则读 entry `d_inode`；entry 按 flags 0x400/0x800 跳过；字段测试 positive/alias/ERR_PTR + mkdir/symlink/link/rename target 0 事件 |
+| 26 | `nfs_lookup` 返回值/early-return | **已实测**：positive 且无 alias 时 `ret=0x0`，不是 negative；raw kretprobe 用 `$retval` 读 child ino 会得到 NULL deref 垃圾。`LOOKUP_EXCL`/`LOOKUP_RENAME_TARGET` 无 RPC 直接返回 NULL，若发事件会伪造 negative lookup；alias 时 ret 指向另一个 dentry | harness 在 entry 保存 dentry 指针；return 时 alias 读 `ret->d_inode`，否则读 entry `d_inode`；entry 按 flags 0x400/0x800 跳过；positive/negative 已实测，alias/ERR_PTR 仍待合成测试 |
 | 27 | retry/异步返回被误判 | `nfs_get_link` 的 `-ECHILD` 是 RCU 重试；O_DIRECT+async read/write 的 `-EIOCBQUEUED` 是“进行中”，都不是最终失败 | `-ECHILD` 丢弃；`-EIOCBQUEUED` v1 不预期（生成器无 O_DIRECT/AIO），D2 若出现记录/丢弃；`bucketizeRet` 不改 |
 | 28 | xattr key 前缀语义差异 | GlusterFS FUSE probe 看到完整 `user.xxx`，`gf_user_xattr`/`user_xattr` 按前缀过滤；NFS handler 看到 VFS 剥离后的后缀（实测 `eifuzz3`）；照抄 GlusterFS 会把 NFS xattr 事件全部丢掉 | NFS 不做 `user.` 前缀过滤；需要全名时手动拼 `"user."`；`listxattr` 结果仍是全名；字段测试断言 key=suffix |
 | 29 | `timeo=1/retrans=1` 假超时 | Monarch 1-2 client 配置验证过，但我们是 3 clients + 默认 mount，负载不同；0.1s/1 retry 可能假 EIO | v1 先沿用 Monarch 值；D2 看 EIO/ETIMEDOUT 和 `ErrHist`；出现假超时再调大 `timeo/retrans`，不预先改 |
@@ -2155,10 +2121,11 @@ server feedback coverage > 0
 | 31 | 10s delay 吞吐成本 | v1 选择 10s；每轮多等 10s，若程序本身很短会主导吞吐 | 先按 10s 跑 D2；需要提速时用 `-MetadataDelayMs=0` 做对照；不影响正确性 |
 | 32 | server 本地 rsync 后 client 缓存陈旧 | server 直接改 export 树，client 的 dentry/attr cache 可能仍指向上一轮；默认 attr cache file max 60s，10s settle 不一定清掉 | restore 后每个 client 强制 remount（`post_restore`）；D2 校验第二轮 file count/hash 回到 baseline；失败则回退 client-side rsync 或加 `noac` |
 | 33 | NFS `data.img` 被 QEMU attach | legacy `ImageDevice` 分支对 index 0 仍 attach `$(dirname(image))/../data.img`（如 image=`/data/dimage-kernel/nfs/stretch.qcow2` → `/data/dimage-kernel/data.img`）；文件不存在会 QEMU 启动失败 | D2 前确认/创建 empty `data.img`，或移除 NFS data.img 分支；不要只因为“业务不使用”就假设不会 attach |
+| 34 | `nfs_fsync_dir` lockdep warning | 目录 fsync 的 entry kprobe 更新 `entry_state` 触发 `htab_map_update_elem` 的 lockdep `IN-NMI` 告警；完整 splat 未保留 | **已关闭（2026-11-27）**：`nfs_fsync_dir` 改为 entry-only；修复后完整 22-call 矩阵重跑 `dmesg` 干净。其它 probe 仍用 `entry_state`，正常路径未再触发；异步上下文 D2 观察 |
 
 ---
 
-## 16. 文件落点（预计）
+## 16. 文件落点（实际）
 
 ### 新增
 
@@ -2166,14 +2133,19 @@ server feedback coverage > 0
 src/executor/nfs_trace.bpf.c
 src/executor/nfs_trace.h
 src/executor/nfs_trace.cc
-src/executor/nfs_trace_test.cc            # 字段级验证 harness（Phase 1 必做）
+src/executor/nfs_trace_test.cc            # 字段级验证 harness（已使用）
 # 不新增 vmlinux.h；复用 src/tools/glusterfs/vmlinux.h
 src/pkg/nfsconfig/nfsconfig.go
 src/pkg/nfsconfig/nfsconfig_test.go
 fuzz-config/eval-config/non-fault-mode/nfs/nfs-1-3-normal.cfg
-src/dfs-config/nfs/nfs-node-down.sh       # failure 预留（v1 未创建）
 src/dfs-config/nfs/nfs-remount.sh         # 每轮 restore 后 client remount
 docs/nfs-full-support-plan.md             # 本文件入库版本
+```
+
+未创建（failure 预留）：
+
+```text
+src/dfs-config/nfs/nfs-node-down.sh
 ```
 
 ### 修改
@@ -2399,7 +2371,7 @@ executor.cc:3706/3719               wait all clients + metadata delay
 - `go test ./pkg/nfsconfig` 通过；`go test -c ./prog` 编译通过（Linux 测试二进制未在 Windows 上执行）。
 - `nfsconfig`/`nfsProfile` 单元测试已加入。
 - `syz-fuzzer`/`checker` 的测试二进制未跑：仓库已有 `vm/gce` 编译错误（与本改动无关）。
-- Ubuntu 上 `make executor`、`make nfs-trace-test` 构建成功；VM 里 skeleton load/attach 成功，client 挂 **22 kprobes + 21 kretprobes**（`nfs_fsync_dir` entry-only）。
+- Ubuntu 上 `make executor`、`make nfs-trace-test` 构建成功；`syz-executor` 在 `c090f87` 之后重新构建，内嵌 **22 kprobes + 21 kretprobes** skeleton；VM 里 skeleton load/attach 成功（`nfs_fsync_dir` entry-only）。
 
 已验证（目标 VM，5.15.0++ #5，单 VM loopback NFSv4.2，2026-11-27）：
 
@@ -2408,6 +2380,7 @@ executor.cc:3706/3719               wait all clients + metadata delay
 - `Ino`/`EntryIno`/`Mode`/`Off`/`Size` 与 `stat` 一致；raw syscall 证明 rename/link/symlink 没有目标 negative lookup（之前的 `fid=13 entry=0` 是 coreutils 预检查）。
 - xattr：`setxattr(user.k,"v")`/`getxattr` 返回正确，NFS handler 看到的是去掉 `user.` 前缀的 key。
 - `nfs_fsync_dir` 改成 entry-only 后 `dmesg` 无 `htab_map_update_elem` lockdep warning。
+- 修复后完整 22-call 正常路径矩阵重跑（2026-11-27）：`dmesg` 无 `htab_map_update_elem`/lockdep warning；其它 probe 仍使用 `entry_state`，未再触发。
 - `prog_events=0` 是 `nfs-trace-test` 的 `g_prog_end_raw=0` stub 现象，不是事件丢失。
 
 待验证：
@@ -2415,3 +2388,4 @@ executor.cc:3706/3719               wait all clients + metadata delay
 - Phase 1 边界：`nfs_lookup` alias dentry、`nfs_mkdir` 目录 alias、`nfs4_file_open`/`nfs_atomic_open` 的 `-EOPENSTALE`、`nfs_get_link` 的 `-ECHILD`；手工 shell 难稳定构造，留合成/字段测试。
 - symsc NFS 回归：已核对原版/当前 generic strict 覆盖 link/xattr/symlink，不需要 `is_nfs`；D2 只确认没有实际漏检。
 - D2 4-VM：首轮 restore、`umount -f` 无 EBUSY、server coverage >0、CSAN strict/`.nfs` 过滤。
+- D2 首轮 dmesg 检查：正常路径已干净；若出现新的 `htab_map_update_elem`/lockdep warning，按 §4.3.4 的 entry-only 或上下文策略处理。
