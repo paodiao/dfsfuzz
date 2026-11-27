@@ -266,13 +266,13 @@ func TestGlusterfsDagLinkSymlinkPaths(t *testing.T) {
 	}
 
 	link := mkLinkCall(t, target, "dir/a", "dir/newlink")
-	oldPath, newPath := glusterfsLinkVertexPaths(link)
+	oldPath, newPath := linkVertexPaths(link)
 	if oldPath != "dir/a" || newPath != "dir/newlink" {
 		t.Fatalf("link paths = %q/%q, want dir/a/dir/newlink", oldPath, newPath)
 	}
 
 	sym := mkSymlinkCall(t, target, "../a", "dir/sub/link")
-	linkPath, canonical := glusterfsSymlinkVertexPaths(sym)
+	linkPath, canonical := symlinkVertexPaths(sym)
 	if linkPath != "dir/sub/link" || canonical != "dir/a" {
 		t.Fatalf("symlink paths = %q/%q, want dir/sub/link/dir/a", linkPath, canonical)
 	}

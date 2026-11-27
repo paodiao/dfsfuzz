@@ -659,7 +659,7 @@ func modelFormsFor(profile *DFSProfile, call string) []cellForm {
 //     FreshSame;
 //   - HMDFS: the model table, preserving the pre-plannable D3 behavior.
 func plannableFormsFor(profile *DFSProfile, call string) []cellForm {
-	if profile != nil && profile.Name == "glusterfs" {
+	if profile != nil && profile.Feature.V1Planner {
 		kinds, ok := directedVariantKinds(call, profile)
 		if !ok {
 			return nil
@@ -697,7 +697,7 @@ func freshSameCellFormsFor(profile *DFSProfile, ck comboKey) []cellForm {
 // HMDFS keeps its legacy per-variant form model (ok=false): its plannable is
 // intentionally broad and must not change here.
 func plannableFreshSameFormsFor(profile *DFSProfile, ck comboKey) ([]cellForm, bool) {
-	if profile == nil || profile.Name != "glusterfs" {
+	if profile == nil || !profile.Feature.V1Planner {
 		return nil, false
 	}
 	if ck.Rel != PathSame || (ck.Root != "mkdir" && ck.Root != "creat") {
@@ -714,7 +714,7 @@ func plannableFreshSameFormsFor(profile *DFSProfile, ck comboKey) ([]cellForm, b
 func modelFormsForCombo(profile *DFSProfile, ck comboKey) ([]cellForm, []bool) {
 	base := modelFormsFor(profile, ck.Variant)
 	types := producibleTypesFor(profile, ck.Variant)
-	if profile == nil || profile.Name != "glusterfs" ||
+	if profile == nil || !profile.Feature.V1Planner ||
 		ck.Rel != PathSame || (ck.Root != "mkdir" && ck.Root != "creat") {
 		return base, types
 	}
@@ -768,7 +768,7 @@ func cellInForms(forms []cellForm, ck cellKey, typeList []bool) bool {
 // only applies pair-wide restrictions (dual-path/readlink); root eligibility
 // belongs to rootDirectedComboEnabled.
 func (b *coverageBoard) directedPairComboEnabled(ck comboKey) bool {
-	if b.profile == nil || b.profile.Name != "glusterfs" {
+	if b.profile == nil || !b.profile.Feature.V1Planner {
 		return true
 	}
 	if !b.dualPath &&
@@ -1102,7 +1102,7 @@ func (b *coverageBoard) cellInModel(ck cellKey) bool {
 // uses directedVariantKinds for standalone forms and the complete fresh-fresh
 // race matrix for creation-root Same combos. The caller must hold b.mu.
 func (b *coverageBoard) cellInPlannable(ck cellKey) bool {
-	if b.profile == nil || b.profile.Name != "glusterfs" {
+	if b.profile == nil || !b.profile.Feature.V1Planner {
 		return b.cellInModel(ck)
 	}
 	ckm := comboKey{Root: ck.Root, Variant: ck.Variant, Rel: ck.Rel}
@@ -1925,7 +1925,7 @@ func producibleRets(call string) []RetBucket {
 }
 
 func producibleRetsFor(profile *DFSProfile, call string) []RetBucket {
-	if profile != nil && profile.Name == "glusterfs" {
+	if profile != nil && profile.Feature.V1Planner {
 		switch call {
 		case "link", "symlink", "readlink":
 			return []RetBucket{RetSuccess}
@@ -2005,7 +2005,7 @@ func producibleTypesFor(profile *DFSProfile, call string) []bool {
 	if profile == nil {
 		profile = hmdfsProfile
 	}
-	if profile.Name == "glusterfs" {
+	if profile.Feature.V1Planner {
 		switch call {
 		case "readlink":
 			return []bool{false}

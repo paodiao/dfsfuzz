@@ -390,7 +390,7 @@ func normalizeGlusterfsClientProgs(ps []*Prog, want int, makeFallback func() *Pr
 }
 
 func (target *Target) GenerateProgsForDfsFsops(rs rand.Source, sCalls *SpecialCalls, hmcfg *Hmdfs_config) []*Prog {
-	if hmcfg != nil && hmcfg.ProfileOrDefault().Name == "glusterfs" {
+	if hmcfg != nil && hmcfg.ProfileOrDefault().Feature.V1Planner {
 		return target.GenerateProgsForGlusterfsFsops(rs, sCalls, hmcfg)
 	}
 	return target.GenerateProgsForHmdfsFsops(rs, sCalls, hmcfg)

@@ -44,6 +44,14 @@ type CallProfile struct {
 
 type EventProfile struct {
 	SupportsSameInode bool
+	// PathFromTracer: the wire event carries a resolved path (GlusterFS
+	// 1228-byte events). HMDFS/NFS use call/fd/fsMd path resolution.
+	PathFromTracer bool
+	// ExtendedFuncs: FuncIDs 16..20 (link/symlink/readlink/xattr) exist.
+	ExtendedFuncs bool
+	// SizeFromTracer: offset-function Size comes from ev.Size (HMDFS).
+	// GlusterFS/NFS must use the FileTree baseline instead.
+	SizeFromTracer bool
 }
 
 type PathPolicy struct {
@@ -101,6 +109,13 @@ type FeatureProfile struct {
 	NetFailure     bool
 	NodeCrash      bool
 	ServerPrograms bool
+	// V1Planner enables the GlusterFS-style DCT/coverage/directed planner
+	// table (NFS shares it). HMDFS keeps its legacy planner.
+	V1Planner bool
+	// DagFeedback / CoverageBoard gate the shared feedback pipeline
+	// (HMDFS/GlusterFS/NFS all true).
+	DagFeedback   bool
+	CoverageBoard bool
 }
 
 var GlusterfsSubCalls = []string{
@@ -160,8 +175,9 @@ var hmdfsProfile = &DFSProfile{
 		DataObserverCalls: []string{"read", "pread64", "stat", "getdents64", "chmod"},
 		CausalRootCalls:   causalRootCalls,
 	},
-	Events: EventProfile{SupportsSameInode: true},
-	Paths:  PathPolicy{RootPrefix: MergeViewPrefix, SameParentRename: true},
+	Events: EventProfile{SupportsSameInode: true, PathFromTracer: false,
+		ExtendedFuncs: false, SizeFromTracer: true},
+	Paths: PathPolicy{RootPrefix: MergeViewPrefix, SameParentRename: true},
 	Plan: PlanProfile{
 		DCTRootCalls: FsopsSubCalls, DCTVariantCalls: FsopsSubCalls,
 		CausalRootCalls:   causalRootCalls,
@@ -176,6 +192,7 @@ var hmdfsProfile = &DFSProfile{
 	Feature: FeatureProfile{
 		Stash: true, Dcache: true, Persistence: true, C2san: false,
 		NetFailure: true, NodeCrash: true, ServerPrograms: false,
+		DagFeedback: true, CoverageBoard: true,
 	},
 }
 
@@ -197,8 +214,9 @@ var glusterfsProfile = &DFSProfile{
 		VariantCalls:      GlusterfsVariantCalls,
 		CausalRootCalls:   GlusterfsCausalRootCalls,
 	},
-	Events: EventProfile{SupportsSameInode: false},
-	Paths:  PathPolicy{RootPrefix: "", SameParentRename: false, MaxClientNum: 3},
+	Events: EventProfile{SupportsSameInode: false, PathFromTracer: true,
+		ExtendedFuncs: true, SizeFromTracer: false},
+	Paths: PathPolicy{RootPrefix: "", SameParentRename: false, MaxClientNum: 3},
 	Plan: PlanProfile{
 		DCTRootCalls: GlusterfsRootCalls, DCTVariantCalls: GlusterfsVariantCalls,
 		CausalRootCalls:       GlusterfsCausalRootCalls,
@@ -214,12 +232,33 @@ var glusterfsProfile = &DFSProfile{
 	Feature: FeatureProfile{
 		Stash: false, Dcache: false, Persistence: false, C2san: false,
 		NetFailure: false, NodeCrash: false, ServerPrograms: true,
+		V1Planner: true, DagFeedback: true, CoverageBoard: true,
 	},
 }
 
 var dfsProfiles = map[string]*DFSProfile{
 	"hmdfs":     hmdfsProfile,
 	"glusterfs": glusterfsProfile,
+	"nfs":       nfsProfile,
+}
+
+var nfsProfile = &DFSProfile{
+	Name:  "nfs",
+	Calls: glusterfsProfile.Calls,
+	Events: EventProfile{SupportsSameInode: false, PathFromTracer: false,
+		ExtendedFuncs: true, SizeFromTracer: false},
+	Paths: glusterfsProfile.Paths,
+	Plan:  glusterfsProfile.Plan,
+	Tree:  TreeProfile{Prefix: ""},
+	Gen:   GenProfile{Stash: false, Dcache: false, Fsops: true, ClientOnly: true},
+	Check: CheckerProfile{SymlinkPath: true, FullType: true, WeakNlink: false,
+		DiagnosticMtime: false, UserXattrsOnly: true},
+	Trace: TraceProfile{Name: "nfs"},
+	Feature: FeatureProfile{
+		Stash: false, Dcache: false, Persistence: false, C2san: false,
+		NetFailure: false, NodeCrash: false, ServerPrograms: true,
+		V1Planner: true, DagFeedback: true, CoverageBoard: true,
+	},
 }
 
 func ProfileForName(name string) *DFSProfile {
@@ -246,7 +285,7 @@ func NewFileTreeForConfig(c *Hmdfs_config) *FileTree {
 	if c != nil {
 		if c.Profile != nil {
 			prefix = c.Profile.Tree.Prefix
-		} else if c.RootPrefix != "" || c.DfsName == "glusterfs" {
+		} else if c.RootPrefix != "" || c.DfsName == "glusterfs" || c.DfsName == "nfs" {
 			prefix = c.RootPrefix
 		}
 	}
@@ -263,7 +302,7 @@ func (c *Hmdfs_config) NamespacePrefix() string {
 	if c.Profile != nil {
 		return c.Profile.Tree.Prefix
 	}
-	if c.DfsName == "glusterfs" {
+	if c.DfsName == "glusterfs" || c.DfsName == "nfs" {
 		return ""
 	}
 	return MergeViewPrefix

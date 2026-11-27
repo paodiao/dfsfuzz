@@ -14,6 +14,7 @@ import (
 
 	"monarch/pkg/config"
 	"monarch/pkg/glusterfsconfig"
+	"monarch/pkg/nfsconfig"
 	"monarch/pkg/osutil"
 	"monarch/prog"
 	_ "monarch/sys" // most mgrconfig users want targets too
@@ -182,6 +183,11 @@ func Complete(cfg *Config) error {
 	}
 	if cfg.DFSName == "glusterfs" {
 		if _, _, err := glusterfsconfig.ValidateV1(cfg.DfsSetupParams, cfg.ServNum, cfg.FuzzingVMs); err != nil {
+			return err
+		}
+	}
+	if cfg.DFSName == "nfs" {
+		if _, _, err := nfsconfig.ValidateV1(cfg.DfsSetupParams, cfg.ServNum, cfg.FuzzingVMs); err != nil {
 			return err
 		}
 	}

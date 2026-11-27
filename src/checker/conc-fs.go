@@ -3,6 +3,7 @@ package checker
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"syscall"
 
@@ -15,6 +16,28 @@ import (
 	"os/exec"
 	"strings"
 )
+
+// NFS sillyrename names are ".nfs" + 16 hex fileid + 8 hex counter.
+var nfsSillyRenameRE = regexp.MustCompile(`^\.nfs[0-9a-f]{24}$`)
+
+func filterNfsSillyRename(md map[string]prog.FileMetadata) map[string]prog.FileMetadata {
+	if md == nil {
+		return nil
+	}
+	out := make(map[string]prog.FileMetadata, len(md))
+	skipped := 0
+	for path, meta := range md {
+		if nfsSillyRenameRE.MatchString(filepath.Base(path)) {
+			skipped++
+			continue
+		}
+		out[path] = meta
+	}
+	if skipped > 0 {
+		log.Logf(0, "nfs csan: filtered %d .nfs sillyrename entries", skipped)
+	}
+	return out
+}
 
 type Calls []*prog.Call
 
@@ -46,6 +69,15 @@ func ConcFSCheck(progs []*prog.Prog, infos []*ipc.ProgInfo,
 		fsMds = append([]map[string]prog.FileMetadata(nil), fsMds...)
 		for i := range fsMds {
 			fsMds[i] = prog.CanonicalizeFsMd(fsMds[i])
+		}
+	}
+	if fsType == "nfs" {
+		// Filter sillyrename residue before count/missing/field comparison;
+		// the REMOVE RPC is asynchronous and may still be in flight during
+		// metadata collection.
+		fsMds = append([]map[string]prog.FileMetadata(nil), fsMds...)
+		for i := range fsMds {
+			fsMds[i] = filterNfsSillyRename(fsMds[i])
 		}
 	}
 
@@ -368,10 +400,12 @@ func compareFileMeta(path string, m1 prog.FileMetadata, m2 prog.FileMetadata, fs
 func compareFileMetaWithDiag(path string, m1 prog.FileMetadata, m2 prog.FileMetadata,
 	fsType string, diag *glusterfsCSANDiag) []string {
 	isGlusterfs := fsType == "glusterfs"
+	isNfs := fsType == "nfs"
+	strictType := isGlusterfs || isNfs
 	// Type mismatch is the strongest cross-node inconsistency signal. HMDFS
 	// compares only the directory bit (its remote view intentionally maps
-	// symlinks to regular inodes); GlusterFS compares the complete S_IFMT.
-	if isGlusterfs {
+	// symlinks to regular inodes); GlusterFS/NFS compare the complete S_IFMT.
+	if strictType {
 		if m1.StatMd.Mode&syscall.S_IFMT != m2.StatMd.Mode&syscall.S_IFMT {
 			return []string{fmt.Sprintf("%s: type %o vs %o", path,
 				m1.StatMd.Mode&syscall.S_IFMT, m2.StatMd.Mode&syscall.S_IFMT)}
@@ -396,13 +430,6 @@ func compareFileMetaWithDiag(path string, m1 prog.FileMetadata, m2 prog.FileMeta
 		if isRegular && m1.StatMd.Size != m2.StatMd.Size {
 			ics = append(ics, fmt.Sprintf("%s: size %d vs %d", path,
 				m1.StatMd.Size, m2.StatMd.Size))
-		}
-		// SymlinkPath is the raw on-wire target payload. It is A-class for
-		// GlusterFS; the canonical path relation is resolved by DAG, but the
-		// checker compares the payload that userspace actually observed.
-		if m1.SymlinkPath != m2.SymlinkPath {
-			ics = append(ics, fmt.Sprintf("%s: symlink target %q vs %q", path,
-				m1.SymlinkPath, m2.SymlinkPath))
 		}
 		// B-class fields: keep diagnostics visible but do not fail CSAN.
 		// GlusterFS nlink/mtime can legitimately differ between clients due
@@ -465,7 +492,14 @@ func compareFileMetaWithDiag(path string, m1 prog.FileMetadata, m2 prog.FileMeta
 				m1.StatMd.Size, m2.StatMd.Size))
 		}
 	}
-	if isGlusterfs {
+	if isGlusterfs || isNfs {
+		// SymlinkPath is the raw on-wire target payload; the canonical path
+		// relation is resolved by DAG, but the checker compares what
+		// userspace actually observed.
+		if m1.SymlinkPath != m2.SymlinkPath {
+			ics = append(ics, fmt.Sprintf("%s: symlink target %q vs %q", path,
+				m1.SymlinkPath, m2.SymlinkPath))
+		}
 		if !xattrCmpUser(m1.Xattr, m2.Xattr) {
 			ics = append(ics, fmt.Sprintf("%s: xattr differ", path))
 		}

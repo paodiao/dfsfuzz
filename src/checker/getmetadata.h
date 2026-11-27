@@ -39,7 +39,7 @@ int file_stat(int file_type, char *fn, struct stat *stat_buf) {
 }
 
 // grep -rn "\#define .* \".*\..*\""|grep "_XATTR_"|awk '{print $3}'
-char glusterfs_xattrs[17][40] = {
+char glusterfs_xattrs[19][40] = {
     "trusted.gfid",
     "trusted.glusterfs",
     "trusted.cloudsync.",
@@ -57,10 +57,12 @@ char glusterfs_xattrs[17][40] = {
     "trusted.gfid2path.",
     "trusted.afr",
     "trusted.cloudsync.uuid",
+    "system.nfs4_acl",
+    "security.selinux",
 };
 
 bool should_filter(char *name) {
-  for (int i = 0; i < 17; i++) {
+  for (int i = 0; i < 19; i++) {
     if (strstr(name, glusterfs_xattrs[i]))
       return true;
   }

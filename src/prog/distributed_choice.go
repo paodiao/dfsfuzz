@@ -1648,7 +1648,7 @@ func (dct *DistributedChoiceTable) initConfig(rootCallNames, variantCallNames []
 			// GlusterFS v1: readlink is only a follower of a symlink root and
 			// only in the Same relation; it can never be a root or a
 			// standalone variant of another root.
-			if variantCall == "readlink" && dct.profileOrDefault().Name == "glusterfs" {
+			if variantCall == "readlink" && dct.profileOrDefault().Feature.V1Planner {
 				if rootCall != "symlink" {
 					continue
 				}
@@ -1814,7 +1814,7 @@ func (dct *DistributedChoiceTable) chooseVariant(rootCall string, r *rand.Rand, 
 		// builder already prunes other roots, but keep the gate local so a
 		// stale table or a test-built DCT cannot emit phantom readlink cells.
 		if cv.CallName == "readlink" {
-			if profile.Name == "glusterfs" &&
+			if profile.Feature.V1Planner &&
 				(rootCall != "symlink" || cv.PathRelation != PathSame) {
 				return false
 			}
@@ -2316,7 +2316,7 @@ func pickRenameDstPolicy(profile *DFSProfile, ft *FileTree, src string, rel Path
 	if r == nil {
 		return src + "._renamed_000000"
 	}
-	if profile == nil || profile.Name != "glusterfs" {
+	if profile == nil || !profile.Feature.V1Planner {
 		return pickRenameDstHmdfs(ft, src, r)
 	}
 	if ft == nil {

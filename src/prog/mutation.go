@@ -3734,7 +3734,7 @@ func pickRenameSrcDir(ft *FileTree, r *randGen, dstPath string, profiles ...*DFS
 		return ""
 	}
 	parent := parentDirOrRoot(dstPath)
-	glusterfs := profile.Name == "glusterfs"
+	glusterfs := profile.Feature.V1Planner
 	if !glusterfs && parent == "" && ft.Prefix != "" {
 		return ""
 	}
@@ -4086,7 +4086,7 @@ func updateCallPathInProg(p *Prog, callIdx int, newPath string, r *randGen, lcs 
 	// same-parent suffix 行为，不改变 HMDFS 的 legacy mutation。
 	renameDst := ""
 	if strings.Contains(call.Meta.Name, "rename") {
-		if lcs != nil && lcs.profileOrDefault().Name == "glusterfs" {
+		if lcs != nil && lcs.profileOrDefault().Feature.V1Planner {
 			renameDst = lcs.pickRenameDstFor(newPath, PathNoRel, r.Rand)
 		} else {
 			renameDst = newPath + "._renamed_" + randomSuffix(r.Rand)

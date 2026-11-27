@@ -129,6 +129,15 @@ GLUSTERFS_TRACE_TEST_SRC = executor/glusterfs_trace_test.cc
 GLUSTERFS_VMLINUX_H = tools/glusterfs/vmlinux.h
 GLUSTERFS_BPF_INC   = -Itools/glusterfs
 
+# === NFS eBPF kprobe Trace (same 5.15 vmlinux.h as GlusterFS) ===
+NFS_BPF_SRC   = executor/nfs_trace.bpf.c
+NFS_BPF_OBJ   = executor/nfs_trace.bpf.o
+NFS_BPF_SKEL  = executor/nfs_trace.skel.h
+NFS_TRACE_SRC = executor/nfs_trace.cc
+NFS_TRACE_TEST_SRC = executor/nfs_trace_test.cc
+NFS_VMLINUX_H = $(GLUSTERFS_VMLINUX_H)
+NFS_BPF_INC   = -Itools/glusterfs
+
 # Shared trace dispatch table.
 DFS_RUNTIME_SRC = executor/dfs_runtime.cc
 VMLINUX_H       = $(HMDFS_VMLINUX_H)
@@ -149,10 +158,16 @@ $(HMDFS_BPF_OBJ): $(HMDFS_BPF_SRC) $(HMDFS_VMLINUX_H)
 $(GLUSTERFS_BPF_OBJ): $(GLUSTERFS_BPF_SRC) $(GLUSTERFS_VMLINUX_H) executor/glusterfs_trace.h
 	clang -g -O2 -target bpf -D__TARGET_ARCH_x86 $(GLUSTERFS_BPF_INC) -c $< -o $@
 
+$(NFS_BPF_OBJ): $(NFS_BPF_SRC) $(NFS_VMLINUX_H) executor/nfs_trace.h
+	clang -g -O2 -target bpf -D__TARGET_ARCH_x86 $(NFS_BPF_INC) -c $< -o $@
+
 $(HMDFS_BPF_SKEL): $(HMDFS_BPF_OBJ)
 	bpftool gen skeleton $< > $@
 
 $(GLUSTERFS_BPF_SKEL): $(GLUSTERFS_BPF_OBJ)
+	bpftool gen skeleton $< > $@
+
+$(NFS_BPF_SKEL): $(NFS_BPF_OBJ)
 	bpftool gen skeleton $< > $@
 
 executor: descriptions
@@ -173,9 +188,9 @@ ifneq ("$(NO_CROSS_COMPILER)", "")
 	$(info ************************************************************************************)
 else
 	mkdir -p ./bin/$(TARGETOS)_$(TARGETARCH)
-	$(MAKE) $(HMDFS_BPF_SKEL) $(GLUSTERFS_BPF_SKEL)
+	$(MAKE) $(HMDFS_BPF_SKEL) $(GLUSTERFS_BPF_SKEL) $(NFS_BPF_SKEL)
 	$(CXX) -o ./bin/$(TARGETOS)_$(TARGETARCH)/syz-executor$(EXE) \
-		executor/executor.cc $(HMDFS_TRACE_SRC) $(GLUSTERFS_TRACE_SRC) $(DFS_RUNTIME_SRC) \
+		executor/executor.cc $(HMDFS_TRACE_SRC) $(GLUSTERFS_TRACE_SRC) $(NFS_TRACE_SRC) $(DFS_RUNTIME_SRC) \
 		$(ADDCFLAGS) $(CFLAGS) -L/usr/lib64 -lbpf -lz -lelf -g -O0 -DGOOS_$(TARGETOS)=1 -DGOARCH_$(TARGETARCH)=1 \
 		-DHOSTGOOS_$(HOSTOS)=1 -DGIT_REVISION=\"$(REV)\"
 endif
@@ -189,6 +204,16 @@ glusterfs-trace-test: $(GLUSTERFS_BPF_SKEL) $(GLUSTERFS_TRACE_SRC) $(GLUSTERFS_T
 	mkdir -p ./bin/$(TARGETOS)_$(TARGETARCH)
 	$(CXX) -o ./bin/$(TARGETOS)_$(TARGETARCH)/glusterfs-trace-test \
 		$(GLUSTERFS_TRACE_TEST_SRC) \
+		$(ADDCFLAGS) $(CFLAGS) -L/usr/lib64 -lbpf -lz -lelf -g -O0 \
+		-DGOOS_$(TARGETOS)=1 -DGOARCH_$(TARGETARCH)=1 \
+		-DHOSTGOOS_$(HOSTOS)=1 -DGIT_REVISION=\"$(REV)\"
+
+# Standalone NFS kprobe tracer harness. It includes nfs_trace.cc in its own
+# translation unit and provides the executor output/tsc stubs.
+nfs-trace-test: $(NFS_BPF_SKEL) $(NFS_TRACE_SRC) $(NFS_TRACE_TEST_SRC)
+	mkdir -p ./bin/$(TARGETOS)_$(TARGETARCH)
+	$(CXX) -o ./bin/$(TARGETOS)_$(TARGETARCH)/nfs-trace-test \
+		$(NFS_TRACE_TEST_SRC) \
 		$(ADDCFLAGS) $(CFLAGS) -L/usr/lib64 -lbpf -lz -lelf -g -O0 \
 		-DGOOS_$(TARGETOS)=1 -DGOARCH_$(TARGETARCH)=1 \
 		-DHOSTGOOS_$(HOSTOS)=1 -DGIT_REVISION=\"$(REV)\"
@@ -427,7 +452,8 @@ test: descriptions
 clean:
 	rm -rf ./bin .descriptions executor/defs.h executor/syscalls.h \
 		executor/hmdfs_trace.skel.h executor/hmdfs_trace.bpf.o \
-		executor/glusterfs_trace.skel.h executor/glusterfs_trace.bpf.o
+		executor/glusterfs_trace.skel.h executor/glusterfs_trace.bpf.o \
+		executor/nfs_trace.skel.h executor/nfs_trace.bpf.o
 	find sys/*/gen -type f -not -name empty.go -delete
 
 # For a tupical Ubuntu/Debian distribution.

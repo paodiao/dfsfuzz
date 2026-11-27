@@ -13,18 +13,18 @@ func offsetSizeTree() *Hmdfs_config {
 	return &Hmdfs_config{Profile: glusterfsProfile, FileTree: ft}
 }
 
-func TestGlusterfsOffsetSizeUsesBaselineTree(t *testing.T) {
+func TestFileTreeOffsetSizeUsesBaselineTree(t *testing.T) {
 	hmcfg := offsetSizeTree()
-	if got := glusterfsOffsetSize(hmcfg, "dirA/a"); got != 4096 {
+	if got := fileTreeOffsetSize(hmcfg, "dirA/a"); got != 4096 {
 		t.Fatalf("baseline size = %d, want 4096", got)
 	}
-	if got := glusterfsOffsetSize(hmcfg, "dirA/new"); got != 0 {
+	if got := fileTreeOffsetSize(hmcfg, "dirA/new"); got != 0 {
 		t.Fatalf("fresh path size = %d, want 0", got)
 	}
-	if got := glusterfsOffsetSize(nil, "dirA/a"); got != 0 {
+	if got := fileTreeOffsetSize(nil, "dirA/a"); got != 0 {
 		t.Fatalf("nil config size = %d, want 0", got)
 	}
-	if got := glusterfsOffsetSize(&Hmdfs_config{FileTree: hmcfg.FileTree}, ""); got != 0 {
+	if got := fileTreeOffsetSize(&Hmdfs_config{FileTree: hmcfg.FileTree}, ""); got != 0 {
 		t.Fatalf("empty path size = %d, want 0", got)
 	}
 }
@@ -32,7 +32,7 @@ func TestGlusterfsOffsetSizeUsesBaselineTree(t *testing.T) {
 func TestGlusterfsOffsetBucketUsesTreeSize(t *testing.T) {
 	hmcfg := offsetSizeTree()
 	v := &DAGVertex{FuncID: FuncWrite, CallName: "write", Off: 100}
-	v.Size = glusterfsOffsetSize(hmcfg, "dirA/a")
+	v.Size = fileTreeOffsetSize(hmcfg, "dirA/a")
 	if got := offsetBucketOf(v); got != offsetBucketMid {
 		t.Fatalf("baseline write bucket = %d, want Mid", got)
 	}
@@ -45,7 +45,7 @@ func TestGlusterfsOffsetBucketUsesTreeSize(t *testing.T) {
 func TestGlusterfsOffsetBucketNewFileZero(t *testing.T) {
 	hmcfg := offsetSizeTree()
 	v := &DAGVertex{FuncID: FuncWrite, CallName: "write", Off: 100}
-	v.Size = glusterfsOffsetSize(hmcfg, "dirA/new")
+	v.Size = fileTreeOffsetSize(hmcfg, "dirA/new")
 	if v.Size != 0 {
 		t.Fatalf("fresh path size = %d, want 0", v.Size)
 	}
@@ -57,7 +57,7 @@ func TestGlusterfsOffsetBucketNewFileZero(t *testing.T) {
 func TestGlusterfsOffsetBucketTruncateUsesTreeSize(t *testing.T) {
 	hmcfg := offsetSizeTree()
 	v := &DAGVertex{FuncID: FuncSetattr, CallName: "truncate", Off: 100}
-	v.Size = glusterfsOffsetSize(hmcfg, "dirA/a")
+	v.Size = fileTreeOffsetSize(hmcfg, "dirA/a")
 	if got := offsetBucketOf(v); got != offsetBucketMid {
 		t.Fatalf("baseline truncate bucket = %d, want Mid", got)
 	}

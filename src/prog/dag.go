@@ -240,7 +240,16 @@ func BuildVertices(events []HmdfsTraceEvent, ps []*Prog,
 	tscoffs []int64) ([]DAGVertex, *DagDiag) {
 
 	diag := &DagDiag{Events: len(events)}
-	glusterfs := hmcfg != nil && hmcfg.ProfileOrDefault().Name == "glusterfs"
+	var profile *DFSProfile
+	if hmcfg != nil {
+		profile = hmcfg.ProfileOrDefault()
+	} else {
+		profile = hmdfsProfile
+	}
+	pathFromTracer := profile.Events.PathFromTracer
+	extended := profile.Events.ExtendedFuncs
+	sizeFromTracer := profile.Events.SizeFromTracer
+	serverTrace := profile.Feature.ServerPrograms
 
 	// 1. per-node ino -> path (inos are node-local; cross-node the same file
 	// has a different ino, so lookups must use the event's own node first).
@@ -285,7 +294,8 @@ func BuildVertices(events []HmdfsTraceEvent, ps []*Prog,
 		if ev.ProgIdx < 0 || ev.ProgIdx >= len(ps) {
 			continue
 		}
-		if glusterfs && hmcfg.Serv_num > 0 && ev.ProgIdx < hmcfg.Serv_num {
+		if serverTrace && hmcfg != nil && hmcfg.Serv_num > 0 &&
+			ev.ProgIdx < hmcfg.Serv_num {
 			continue
 		}
 		p := ps[ev.ProgIdx]
@@ -332,12 +342,13 @@ func BuildVertices(events []HmdfsTraceEvent, ps []*Prog,
 			diag.ProgIdxBad++
 			continue
 		}
-		if glusterfs && hmcfg.Serv_num > 0 && ev.ProgIdx < hmcfg.Serv_num {
-			// GlusterFS server programs do not attach uprobes; any server
-			// ProgIdx in a malformed event is not a client observation.
+		if serverTrace && hmcfg != nil && hmcfg.Serv_num > 0 &&
+			ev.ProgIdx < hmcfg.Serv_num {
+			// Server programs do not attach the tracer; any server ProgIdx
+			// in a malformed event is not a client observation.
 			continue
 		}
-		if ev.Truncated&3 != 0 {
+		if pathFromTracer && ev.Truncated&3 != 0 {
 			// The tracer records the bitmap in the final GlusterFS wire event.
 			// bit0 is the path and bit1 is path2; either one makes the vertex
 			// path unsafe. bit2 only truncates the xattr name, which is not a
@@ -475,18 +486,18 @@ func BuildVertices(events []HmdfsTraceEvent, ps []*Prog,
 			case FuncRename:
 				v.OldPath, v.Path = extractRenamePaths(call)
 			case FuncLookup:
-				if glusterfs {
+				if pathFromTracer {
 					v.Path = ev.Path
 				} else {
 					v.Path, v.OldPath = lookupPath(ev, call, inoToPathByNode, inoToPath)
 				}
 			case FuncLink:
-				if glusterfs {
-					v.OldPath, v.Path = glusterfsLinkVertexPaths(call)
+				if extended {
+					v.OldPath, v.Path = linkVertexPaths(call)
 				}
 			case FuncSymlink:
-				if glusterfs {
-					v.Path, v.OldPath = glusterfsSymlinkVertexPaths(call)
+				if extended {
+					v.Path, v.OldPath = symlinkVertexPaths(call)
 				}
 			default:
 				v.Path = extractPathFromCall(call)
@@ -505,7 +516,7 @@ func BuildVertices(events []HmdfsTraceEvent, ps []*Prog,
 			continue
 		}
 		v.IsDir = eventIsDir(ev, nodeType[v.Path])
-		if glusterfs && ev.FuncID == FuncSymlink {
+		if extended && ev.FuncID == FuncSymlink {
 			// symlink's B-side type is the canonical target, not the
 			// linkpath. The tracer has no target inode, so resolve it from the
 			// producing program's call prefix plus a deterministic
@@ -525,14 +536,13 @@ func BuildVertices(events []HmdfsTraceEvent, ps []*Prog,
 		}
 		v.Off = ev.Off
 		v.Size = ev.Size
-		if glusterfs && isOffsetFunc(v.FuncID) && isOffsetCall(v.CallName) {
-			// GlusterFS FUSE events carry the request length in ev.Size, not
-			// the file size. Use the baseline FileTree size, the same source
-			// the planner's directedNode.size uses; a path absent from the
-			// tree (fresh, renamed, deleted) defaults to 0. Post-execution
-			// fsMd sizes are deliberately not used: they would give new files
-			// their final size and break observation/plan agreement.
-			v.Size = glusterfsOffsetSize(hmcfg, v.Path)
+		if !sizeFromTracer && isOffsetFunc(v.FuncID) && isOffsetCall(v.CallName) {
+			// Offset-call events carry request length / start-size in
+			// ev.Size. Use the baseline FileTree size, the same source the
+			// planner's directedNode.size uses; a path absent from the tree
+			// (fresh, renamed, deleted) defaults to 0. Post-execution fsMd
+			// sizes are deliberately not used.
+			v.Size = fileTreeOffsetSize(hmcfg, v.Path)
 		}
 		if int(v.FuncID) < len(diag.PerFuncVertices) {
 			diag.PerFuncVertices[v.FuncID]++
@@ -1336,17 +1346,17 @@ func nearestWindowOfFunc(ev *HmdfsTraceEvent, p *Prog, tscoffs []int64) (delta i
 // so root-parent lookups need this sentinel.
 const hmdfsRootMergeIno = 6
 
-// glusterfsLinkVertexPaths reads link(old, new): Path is the new linkpath and
+// linkVertexPaths reads link(old, new): Path is the new linkpath and
 // OldPath is the existing source. The hardlink alias itself is program-local
 // and never authoritative.
-func glusterfsLinkVertexPaths(call *Call) (oldPath, newPath string) {
+func linkVertexPaths(call *Call) (oldPath, newPath string) {
 	return extractPathFromCallByArgIdx(call, 0), extractPathFromCallByArgIdx(call, 1)
 }
 
-// glusterfsSymlinkVertexPaths reads symlink(target, linkpath): Path is the
+// symlinkVertexPaths reads symlink(target, linkpath): Path is the
 // linkpath and OldPath is the canonical test-root target. The on-wire payload
 // is relative to the linkpath parent.
-func glusterfsSymlinkVertexPaths(call *Call) (linkPath, canonicalTarget string) {
+func symlinkVertexPaths(call *Call) (linkPath, canonicalTarget string) {
 	linkPath = extractPathFromCallByArgIdx(call, 1)
 	return linkPath, symlinkCanonicalTarget(linkPath,
 		extractPathFromCallByArgIdx(call, 0))
@@ -1819,12 +1829,12 @@ func offsetBucketOf(v *DAGVertex) uint64 {
 	return offsetBucketMid
 }
 
-// glusterfsOffsetSize returns the baseline FileTree size for a GlusterFS
-// offset call. The planner's directedNode.size comes from the same tree, so
-// observations and plans agree; a path absent from the tree (fresh, renamed,
-// deleted) defaults to 0. Post-execution fsMd sizes are deliberately not used:
-// they would give new files their final size and break that agreement.
-func glusterfsOffsetSize(hmcfg *Hmdfs_config, path string) uint64 {
+// fileTreeOffsetSize returns the baseline FileTree size for an offset call.
+// The planner's directedNode.size comes from the same tree, so observations
+// and plans agree; an absent path defaults to 0. Post-execution fsMd sizes are
+// deliberately not used: they would give new files their final size and break
+// that agreement.
+func fileTreeOffsetSize(hmcfg *Hmdfs_config, path string) uint64 {
 	if hmcfg == nil || hmcfg.FileTree == nil || path == "" {
 		return 0
 	}

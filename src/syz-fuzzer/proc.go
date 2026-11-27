@@ -310,6 +310,11 @@ func newProc(fuzzer *Fuzzer, pid int) (*Proc, error) {
 			fuzzer.config.FuzzingVMs, fuzzer.config.ServNum, fuzzer.config.InitialDir); err != nil {
 			return nil, err
 		}
+	} else if hc.DfsName == "nfs" {
+		if err := loadNfsConfig(&hc, fuzzer.config.DfsSetupParams,
+			fuzzer.config.FuzzingVMs, fuzzer.config.ServNum, fuzzer.config.InitialDir); err != nil {
+			return nil, err
+		}
 	}
 
 	// The execution protocol is one program per executor; the manager builds
@@ -320,13 +325,13 @@ func newProc(fuzzer *Fuzzer, pid int) (*Proc, error) {
 		return nil, fmt.Errorf("executor count %d does not match Node_num %d",
 			len(fuzzer.config.Executor), hc.Node_num)
 	}
-	if hc.DfsName == "glusterfs" {
+	if hc.DfsName == "glusterfs" || hc.DfsName == "nfs" {
 		if len(fuzzer.config.Executor) != hc.TotalNum {
 			return nil, fmt.Errorf("executor count %d does not match TotalNum %d",
 				len(fuzzer.config.Executor), hc.TotalNum)
 		}
 		if hc.Serv_num <= 0 || hc.ClientNum <= 0 {
-			return nil, fmt.Errorf("glusterfs needs server and client programs")
+			return nil, fmt.Errorf("%s needs server and client programs", hc.DfsName)
 		}
 	}
 
@@ -337,7 +342,7 @@ func newProc(fuzzer *Fuzzer, pid int) (*Proc, error) {
 	// refreshed in place from this proc's own exec report (see executeRaw).
 	procTsc := append([]int64(nil), fuzzer.tscoffs...)
 	var lcsFsops *prog.LayeredChoiceStrategy
-	if hc.DfsName == "hmdfs" || hc.DfsName == "glusterfs" {
+	if hc.ProfileOrDefault().Feature.CoverageBoard {
 		lcsFsops = prog.NewLayeredChoiceStrategy(&hc, fuzzer.target)
 		plannerTsc := plannerTscOffsets(procTsc, hc.Serv_num)
 		lcsFsops.SetTscOffsets(plannerTsc)
@@ -407,7 +412,7 @@ func (proc *Proc) loop() {
 					ps = proc.fuzzer.target.GenerateProgsForHmdfsFsops(proc.rnd, proc.fuzzer.sCalls, &proc.hmcfg)
 				}
 				proc.execute(proc.execOpts, ps, ProgNormal, StatGenerate)
-			} else if proc.fuzzer.config.DFSName == "glusterfs" {
+			} else if proc.hmcfg.ProfileOrDefault().Feature.V1Planner {
 				for idx := 0; idx < proc.fuzzer.config.ServNum; idx++ {
 					p, _ := proc.fuzzer.target.Generate(proc.rnd, 0, nil, nil, true,
 						proc.fuzzer.sCalls, proc.fuzzer.config.EnableC2san, &proc.hmcfg)
@@ -453,7 +458,7 @@ func (proc *Proc) loop() {
 				proc.mutateHmdfs(ps, fuzzerSnapshot.corpus)
 				log.Logf(1, "#%v: mutated", proc.pid)
 				proc.execute(proc.execOpts, ps, ProgNormal, StatFuzz)
-			} else if proc.fuzzer.config.DFSName == "glusterfs" {
+			} else if proc.hmcfg.ProfileOrDefault().Feature.V1Planner {
 				seedPS := fuzzerSnapshot.chooseProgram(proc.rnd)
 				ps := prog.Clones(seedPS)
 				proc.mutateDfs(ps, fuzzerSnapshot.corpus)
@@ -861,7 +866,7 @@ func (proc *Proc) rootProg(ps []*prog.Prog) *prog.Prog {
 }
 
 func (proc *Proc) mutateDfs(ps []*prog.Prog, corpus [][]*prog.Prog) {
-	if proc.fuzzer.config.DFSName == "glusterfs" {
+	if proc.hmcfg.ProfileOrDefault().Feature.V1Planner {
 		// The planner here is intentionally client-only. DAG helpers such as
 		// pathTypeBefore require the full server+client batch and an absolute
 		// Serv_num; do not call them with cps unless servNum is 0 or the
@@ -1387,7 +1392,7 @@ func (proc *Proc) execute(execOpts *ipc.ExecOpts, ps []*prog.Prog, flags ProgTyp
 	//reset). The pipeline is DFS-agnostic; GlusterFS only contributes client
 	//events, with the first non-nil client as the owner.
 	if proc.fuzzer.config.EnableDagFb &&
-		(proc.fuzzer.config.DFSName == "hmdfs" || proc.fuzzer.config.DFSName == "glusterfs") {
+		proc.hmcfg.ProfileOrDefault().Feature.DagFeedback {
 		for idx, info := range infos {
 			if idx < servNum || info == nil {
 				continue
@@ -1487,18 +1492,18 @@ func (proc *Proc) executeRaw(opts *ipc.ExecOpts, ps []*prog.Prog, stat Stat) ([]
 			return nil, nil, 0, err
 		}
 	}
-	if proc.fuzzer.config.DFSName == "glusterfs" {
+	if proc.hmcfg.ProfileOrDefault().Feature.ServerPrograms {
 		want := len(proc.fuzzer.config.Executor)
 		if len(ps) != want {
-			return nil, nil, 0, fmt.Errorf("glusterfs batch has %d programs, want %d", len(ps), want)
+			return nil, nil, 0, fmt.Errorf("dfs batch has %d programs, want %d", len(ps), want)
 		}
 		for i := 0; i < proc.fuzzer.config.ServNum && i < len(ps); i++ {
 			if len(ps[i].Calls) != 0 {
-				return nil, nil, 0, fmt.Errorf("glusterfs server program %d is not empty", i)
+				return nil, nil, 0, fmt.Errorf("dfs server program %d is not empty", i)
 			}
 		}
 		if proc.fuzzer.config.ServNum >= len(ps) {
-			return nil, nil, 0, fmt.Errorf("glusterfs batch has no client programs")
+			return nil, nil, 0, fmt.Errorf("dfs batch has no client programs")
 		}
 	}
 
@@ -1627,7 +1632,7 @@ func (proc *Proc) executeRaw(opts *ipc.ExecOpts, ps []*prog.Prog, stat Stat) ([]
 		dcBreak.MissFreshSame, dcBreak.MissOther,
 		dcBreak.NoPlanNoCombo, dcBreak.NoPlanNoCell, dcBreak.NoPlanEnumEmpty, dcBreak.NoPlanTree,
 		prog.LastMutation())
-	if (proc.fuzzer.config.DFSName == "hmdfs" || proc.fuzzer.config.DFSName == "glusterfs") &&
+	if proc.hmcfg.ProfileOrDefault().Feature.CoverageBoard &&
 		proc.lcsFsops != nil {
 		if now := time.Now(); now.Sub(proc.lastDCTBoardLog) >= dctBoardLogInterval {
 			proc.lastDCTBoardLog = now
@@ -1640,7 +1645,7 @@ func (proc *Proc) executeRaw(opts *ipc.ExecOpts, ps []*prog.Prog, stat Stat) ([]
 		}
 	}
 	if stat != StatTriage && stat != StatMinimize && csanPassed &&
-		(proc.fuzzer.config.DFSName == "hmdfs" || proc.fuzzer.config.DFSName == "glusterfs") &&
+		proc.hmcfg.ProfileOrDefault().Feature.DagFeedback &&
 		len(hmdfsTraceEvents) > 0 && len(infos) > proc.fuzzer.config.ServNum {
 		// DAG vertices intentionally use RAW fsMds (no CanonicalizeFsMd):
 		// conflict/remote-directory suffixes are kernel-visible truth here,

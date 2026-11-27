@@ -29,6 +29,11 @@ struct DfsRuntimeOps {
 				bool is_reset_client);
 	bool (*needs_startup_barrier)();
 	bool (*needs_restore_barrier)();
+	/* Runs after restore_finish_barrier(), before the per-round chdir into
+	 * the client test root.  NFS uses it to remount clients; the server and
+	 * other DFSes are no-ops. */
+	bool (*post_restore)(bool is_client, const char *init_ip,
+			     const char *setup_params, uint64_t index);
 
 	const char *(*client_cwd)();
 	const char *(*server_cwd)();

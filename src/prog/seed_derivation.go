@@ -256,7 +256,7 @@ func deriveSeedRootPath(ft *FileTree, anchor seedAnchor, rootCall string, rel Pa
 			return seedRootDerivation{}, false
 		}
 		var dest string
-		if r.profile().Name == "glusterfs" {
+		if r.profile().Feature.V1Planner {
 			dest = pickRenameDstPolicy(r.profile(), ft, source, rel, r.Rand)
 		} else {
 			for attempt := 0; attempt < 8; attempt++ {
@@ -270,7 +270,7 @@ func deriveSeedRootPath(ft *FileTree, anchor seedAnchor, rootCall string, rel Pa
 		if dest == "" || dest == source {
 			return seedRootDerivation{}, false
 		}
-		if r.profile().Name != "glusterfs" &&
+		if !r.profile().Feature.V1Planner &&
 			GetParentDir(dest) != GetParentDir(source) {
 			return seedRootDerivation{}, false
 		}

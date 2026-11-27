@@ -110,12 +110,13 @@ static NORETURN PRINTF(2, 3) void failmsg(const char *err, const char *msg,
 static NORETURN PRINTF(1, 2) void exitf(const char *msg, ...);
 static NORETURN void doexit(int status);
 
-// GlusterFS config/node-up scripts report volume/mount failures via exit code.
-// HMDFS keeps its historical best-effort behavior.
-static void check_glusterfs_cmd(const char *dfs, int status, const char *what,
-                                const char *cmd)
+// GlusterFS/NFS config/node-up scripts report volume/mount failures via exit
+// code. HMDFS keeps its historical best-effort behavior.
+static void check_dfs_cmd(const char *dfs, int status, const char *what,
+                          const char *cmd)
 {
-  if (strcmp(dfs, "glusterfs") != 0 || status == 0)
+  if ((strcmp(dfs, "glusterfs") != 0 && strcmp(dfs, "nfs") != 0) ||
+      status == 0)
     return;
   int code = WIFEXITED(status) ? WEXITSTATUS(status) : status;
   failmsg(what, "exit=%d cmd=%s", code, cmd);
@@ -1461,6 +1462,10 @@ static bool restore_initial_file_tree() {
       restore_finish_barrier(restore_ok);
     else if (!restore_ok)
       fail("initial file tree restore failed");
+    if (dfs_rt->post_restore &&
+        !dfs_rt->post_restore(is_dfs_client != 0, init_ip, dfs_setup_params,
+                              executor_index))
+      fail("post restore failed");
     return true;
   }
 
@@ -1515,8 +1520,8 @@ void reconfigure_dfs() {
 #endif
       FILE *cmd = popen(cmdbuf, "r");
       if (cmd == NULL) {
-        if (!strcmp(dfs_name, "glusterfs"))
-          fail("glusterfs node-up popen failed");
+        if (!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs"))
+          fail("dfs node-up popen failed");
       } else {
 #if MDEBUG
         char result[1000] = {0x0};
@@ -1524,8 +1529,7 @@ void reconfigure_dfs() {
           fprintf(stderr, "---- executor %lld config DFS: %s\n", executor_index,
                   result);
 #endif
-        check_glusterfs_cmd(dfs_name, pclose(cmd), "glusterfs node-up failed",
-                            cmdbuf);
+        check_dfs_cmd(dfs_name, pclose(cmd), "dfs node-up failed", cmdbuf);
       }
     }
 
@@ -1733,8 +1737,8 @@ void receive_handshake() {
     }
     FILE *cmd = popen(cmdbuf, "r");
     if (cmd == NULL) {
-      if (!strcmp(dfs_name, "glusterfs"))
-        fail("glusterfs config popen failed");
+      if (!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs"))
+        fail("dfs config popen failed");
     } else {
 #if MDEBUG
       char result[1000] = {0x0};
@@ -1742,8 +1746,7 @@ void receive_handshake() {
         fprintf(stderr, "---- executor %lld config DFS: %s\n", executor_index,
                 result);
 #endif
-      check_glusterfs_cmd(dfs_name, pclose(cmd), "glusterfs config failed",
-                          cmdbuf);
+      check_dfs_cmd(dfs_name, pclose(cmd), "dfs config failed", cmdbuf);
     }
   }
 
@@ -1778,8 +1781,15 @@ void receive_handshake() {
   // change to work dir
   // server:/root, client:/root/dfs-client
   char cwdbuf[240] = "/root";
-  if (is_dfs_client) {
-    sprintf(cwdbuf, "/root/%s-client", dfs_name);
+  if (!strcmp(dfs_name, "nfs")) {
+    // The NFS client must NOT enter the mount here: do_sandbox_none()
+    // forks a loop child and the waiting parent keeps this cwd for the
+    // whole run, which would make the per-round `umount -f` fail EBUSY.
+    // receive_execute() chdirs into /root/nfs-client/eifuzz_root after
+    // the restore/remount barrier instead.
+    snprintf(cwdbuf, sizeof(cwdbuf), "/root");
+  } else if (is_dfs_client) {
+    snprintf(cwdbuf, sizeof(cwdbuf), "/root/%s-client", dfs_name);
   }
   if (!strcmp(dfs_name, "hmdfs")) {
     sprintf(cwdbuf, "/mnt/hmdfs/100/non_account");
@@ -3742,15 +3752,16 @@ void write_metadata(int iter) {
     if(!strcmp(dfs_name, "hmdfs"))
         snprintf(cwdbuf, 239, "/mnt/hmdfs/100/non_account/merge_view");
 
-    // The GlusterFS fixed test root must exist after restore; a missing root
-    // is a restore/config error, not an empty metadata snapshot.
+    // The fixed test root must exist after restore; a missing root is a
+    // restore/config error, not an empty metadata snapshot.
     struct stat tmp;
     errno = 0;
-    if (!strcmp(dfs_name, "glusterfs") && stat(cwdbuf, &tmp) < 0) {
+    if ((!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs")) &&
+        stat(cwdbuf, &tmp) < 0) {
       fprintf(stderr,
               "executor %lld write_metadata stat %s failed: %s\n",
               executor_index, cwdbuf, strerror(errno));
-      fail("glusterfs metadata root missing");
+      fail("dfs metadata root missing");
     }
 
     stat_cnt = 0;

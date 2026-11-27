@@ -830,7 +830,7 @@ func directedVariantKinds(call string, profiles ...*DFSProfile) (kinds []directe
 			{offsetBucketNA, RetSuccess}, {offsetBucketNA, RetEEXIST},
 		}, true
 	case "rmdir":
-		if profile.Name == "glusterfs" {
+		if profile.Feature.V1Planner {
 			return []directedKind{
 				{offsetBucketNA, RetSuccess}, {offsetBucketNA, RetFailure},
 			}, true
@@ -840,14 +840,14 @@ func directedVariantKinds(call string, profiles ...*DFSProfile) (kinds []directe
 			{offsetBucketNA, RetENOENT},
 		}, true
 	case "unlink":
-		if profile.Name == "glusterfs" {
+		if profile.Feature.V1Planner {
 			return []directedKind{{offsetBucketNA, RetSuccess}}, true
 		}
 		return []directedKind{
 			{offsetBucketNA, RetSuccess}, {offsetBucketNA, RetENOENT},
 		}, true
 	case "mkdir":
-		if profile.Name == "glusterfs" {
+		if profile.Feature.V1Planner {
 			// FailurePolicy does not construct mkdir EEXIST.
 			return []directedKind{{offsetBucketNA, RetSuccess}}, true
 		}
@@ -857,7 +857,7 @@ func directedVariantKinds(call string, profiles ...*DFSProfile) (kinds []directe
 	case "creat":
 		return []directedKind{{offsetBucketNA, RetSuccess}}, true
 	case "rename":
-		if profile.Name == "glusterfs" {
+		if profile.Feature.V1Planner {
 			return []directedKind{
 				{offsetBucketNA, RetSuccess}, {offsetBucketNA, RetFailure},
 			}, true
@@ -983,7 +983,7 @@ func variantKindsFor(variant, root string, rel PathRelation, freshA2, isDir bool
 	if !ok {
 		return nil, false
 	}
-	if profile.Name != "glusterfs" && destructiveSameRoot(root, rel, freshA2) && !isDir {
+	if !profile.Feature.V1Planner && destructiveSameRoot(root, rel, freshA2) && !isDir {
 		switch variant {
 		case "stat", "open", "chmod", "truncate", "rename":
 			kinds = append(kinds, directedKind{offsetBucketNA, RetENOENT})
@@ -1714,34 +1714,33 @@ func callFuncClass(profile *DFSProfile, call string, isDir bool) (uint32, bool) 
 		}
 		return FuncFileOpen, true
 	case "link":
-		if profileIncludesGlusterfsFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) {
 			return FuncLink, true
 		}
 	case "symlink":
-		if profileIncludesGlusterfsFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) {
 			return FuncSymlink, true
 		}
 	case "readlink":
-		if profileIncludesGlusterfsFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) {
 			return FuncReadlink, true
 		}
 	case "getxattr":
-		if profileIncludesGlusterfsFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) {
 			return FuncGetxattr, true
 		}
 	case "setxattr":
-		if profileIncludesGlusterfsFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) {
 			return FuncSetxattr, true
 		}
 	}
 	return 0, false
 }
 
-// profileIncludesGlusterfsFuncs reports whether the profile can emit the
-// GlusterFS-only FuncIDs 16..20. HMDFS has no tracepoints for link/symlink/
-// readlink/xattr, so it must keep returning ok=false for them.
-func profileIncludesGlusterfsFuncs(profile *DFSProfile) bool {
-	return profile != nil && profile.Name == "glusterfs"
+// profileIncludesExtendedFuncs reports whether the profile can emit FuncIDs
+// 16..20 (link/symlink/readlink/xattr). HMDFS has no tracepoints for them.
+func profileIncludesExtendedFuncs(profile *DFSProfile) bool {
+	return profile != nil && profile.Events.ExtendedFuncs
 }
 
 // callFuncClasses mirrors funcMatchesCall for the shape guards: creat() runs
@@ -1889,7 +1888,7 @@ func planDirectedCellsScan(ps []*Prog, lcs *LayeredChoiceStrategy, hmcfg *Hmdfs_
 	// planner is not allowed to construct (e.g. mkdir/mkdir EEXIST). Keep the
 	// check at the single plan-admission point so every pass is covered.
 	// HMDFS keeps its legacy per-combo-only behavior.
-	filterPlannable := profile.Name == "glusterfs" && covBoard.isReady()
+	filterPlannable := profile.Feature.V1Planner && covBoard.isReady()
 	add := func(plan directedPlan) {
 		ck := plan.Cell.toKey()
 		if filterPlannable {

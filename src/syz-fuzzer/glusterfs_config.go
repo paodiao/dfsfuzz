@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"monarch/pkg/glusterfsconfig"
+	"monarch/pkg/nfsconfig"
 	"monarch/prog"
 )
 
@@ -14,7 +15,20 @@ import (
 // share one manifest/namespace; Cids is repeated only for length-compatible
 // APIs and never identifies a client.
 func loadGlusterfsConfig(hc *prog.Hmdfs_config, setupParams string, fuzzingVMs, servNum int, initDir string) error {
-	serverCnt, clientCnt, err := glusterfsconfig.ValidateV1(setupParams, servNum, fuzzingVMs)
+	return loadSharedClientConfig(hc, setupParams, fuzzingVMs, servNum, initDir,
+		glusterfsconfig.ValidateV1)
+}
+
+// loadNfsConfig uses the same client-only manifest loader with the NFS v1
+// shape validator (1 server, 3 clients, "3 ”").
+func loadNfsConfig(hc *prog.Hmdfs_config, setupParams string, fuzzingVMs, servNum int, initDir string) error {
+	return loadSharedClientConfig(hc, setupParams, fuzzingVMs, servNum, initDir,
+		nfsconfig.ValidateV1)
+}
+
+func loadSharedClientConfig(hc *prog.Hmdfs_config, setupParams string, fuzzingVMs, servNum int, initDir string,
+	validate func(string, int, int) (int, int, error)) error {
+	serverCnt, clientCnt, err := validate(setupParams, servNum, fuzzingVMs)
 	if err != nil {
 		return err
 	}
