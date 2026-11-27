@@ -4,8 +4,9 @@
  *
  * The client attaches 22 kprobes + 21 kretprobes (nfs_fsync_dir is
  * entry-only because it is a dummy return-0 function); the server does not attach
- * and only serialises an empty 112-byte header.  Wire format matches HMDFS so
- * parseHmdfsTraceEvents can consume both.
+ * and only serialises an empty trace header.  The 108-byte wire record matches
+ * HMDFS so parseHmdfsTraceEvents can consume both; the in-memory C event is
+ * 112 bytes because of trailing struct padding.
  */
 
 #include <algorithm>
@@ -36,7 +37,7 @@ struct nfs_event {
 };
 
 static_assert(sizeof(struct nfs_event) == 112,
-	      "NFS wire event must stay 112 bytes");
+	      "NFS ring event struct must stay 112 bytes");
 
 typedef unsigned int uint32;
 typedef unsigned long long uint64;

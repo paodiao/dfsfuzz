@@ -194,12 +194,15 @@ func TestParseHmdfsTraceEventsUnchanged(t *testing.T) {
 	ev = append(ev, glusterfsU64(0)...)  // entry ino
 	ev = append(ev, glusterfsU32(1)...)  // mode
 	ev = append(ev, glusterfsU64(99)...) // entry ts
-	if len(ev) != 112 {
-		t.Fatalf("HMDFS test event = %d bytes, want 112", len(ev))
+	if len(ev) != 108 {
+		t.Fatalf("HMDFS test event = %d bytes, want 108", len(ev))
 	}
 	data := append(glusterfsTraceHeader(1), ev...)
 	out := data
 	events, ratio, tscOffset := parseHmdfsTraceEvents(&out)
+	if len(out) != 0 {
+		t.Fatalf("HMDFS parser left %d trailing bytes", len(out))
+	}
 	if len(events) != 1 || ratio != 1.0 || tscOffset != 0x1234 {
 		t.Fatalf("HMDFS parser: events=%d ratio=%v off=%#x", len(events), ratio, tscOffset)
 	}

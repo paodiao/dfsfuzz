@@ -1573,8 +1573,13 @@ void reconfigure_dfs() {
   // change to work dir
   // server:/root, client:/root/dfs-client
   char cwdbuf[240] = "/root";
-  if (is_dfs_client) {
-    sprintf(cwdbuf, "/root/%s-client", dfs_name);
+  if (!strcmp(dfs_name, "nfs")) {
+    // Same reason as receive_handshake(): the long-lived parent forked by
+    // do_sandbox_none() must not pin /root/nfs-client, or the per-round
+    // umount -f in nfs-remount.sh fails with EBUSY after a restart.
+    snprintf(cwdbuf, sizeof(cwdbuf), "/root");
+  } else if (is_dfs_client) {
+    snprintf(cwdbuf, sizeof(cwdbuf), "/root/%s-client", dfs_name);
   }
   if (!strcmp(dfs_name, "hmdfs")) {
     sprintf(cwdbuf, "/mnt/hmdfs/100/non_account");

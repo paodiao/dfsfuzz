@@ -1651,6 +1651,9 @@ func (proc *Proc) executeRaw(opts *ipc.ExecOpts, ps []*prog.Prog, stat Stat) ([]
 		// conflict/remote-directory suffixes are kernel-visible truth here,
 		// and DAG paths never flow back into generation. The checker
 		// canonicalizes fsMd, while FileTree stays at the restored baseline.
+		if proc.hmcfg.ProfileOrDefault().Name == "nfs" {
+			proc.hmcfg.TestDirIno = testdirIno
+		}
 		vertices, dagDiag := prog.BuildVertices(hmdfsTraceEvents, ps, fsMds, &proc.hmcfg, proc.tscoffs)
 		hbPairs, ccPairs := prog.ExtractPairsFor(proc.hmcfg.ProfileOrDefault(), vertices, dagDiag)
 		allPairs := append(hbPairs, ccPairs...)

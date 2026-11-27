@@ -20,6 +20,10 @@ type DFSConfig struct {
 	File_in_persistence_dir map[string][]string
 	FileSize                map[string]map[string]uint64
 	FileTree                *FileTree
+	// TestDirIno is the per-client test-root inode reported by the executor.
+	// NFS uses it to seed the root in the DAG ino->path map because the root
+	// itself is intentionally absent from the fsMd snapshot.
+	TestDirIno uint64
 }
 
 type Hmdfs_config = DFSConfig

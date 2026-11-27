@@ -284,6 +284,18 @@ func BuildVertices(events []HmdfsTraceEvent, ps []*Prog,
 		}
 		inoToPathByNode[nodeIdx] = m
 	}
+	// NFS test roots are not part of the fsMd snapshot (write_dir_info skips
+	// the root entry), so a top-level lookup's parent inode would otherwise
+	// be unresolved and lookupPath would fall back to the whole syscall path.
+	// Seed the per-client root as "." for the NFS path resolver.
+	if profile.Name == "nfs" && hmcfg != nil && hmcfg.TestDirIno != 0 {
+		rootIno := inoKey(hmcfg.TestDirIno)
+		for idx := range inoToPathByNode {
+			inoToPathByNode[idx][rootIno] = "."
+		}
+		inoToPath[rootIno] = "."
+		nodeType["."] = true
+	}
 
 	// 2. Rename timeline keyed by the old path (paths are global across
 	// nodes, unlike inos) and delete timeline keyed by node+ino.
@@ -1382,6 +1394,32 @@ func lookupPath(ev *HmdfsTraceEvent, call *Call,
 		parentPath, ok = inoToPath[ino]
 	}
 	rootParent := ino == hmdfsRootMergeIno && !ok
+	// link/symlink contain a second path argument: symlink(target, linkpath)
+	// resolves linkpath, and link(old, new) resolves both; extractPathFromCall
+	// (arg 0) would use the payload/source for the linkpath lookup.
+	if call != nil && call.Meta != nil {
+		switch call.Meta.Name {
+		case "symlink":
+			full = extractPathFromCallByArgIdx(call, 1)
+		case "link":
+			oldP := extractPathFromCallByArgIdx(call, 0)
+			newP := extractPathFromCallByArgIdx(call, 1)
+			if oldP != "" && newP != "" {
+				oldPar, newPar := GetParentDir(oldP), GetParentDir(newP)
+				switch {
+				case parentPath == newPar && parentPath != oldPar:
+					full = newP
+				case parentPath == oldPar:
+					full = oldP
+				default:
+					full = oldP
+				}
+			}
+		}
+		if full == "" {
+			return "", ""
+		}
+	}
 	// Positive lookup: the child inode resolves the exact component. Only
 	// accept the reverse lookup when it is a component of the call's own path
 	// (a later rename would otherwise relabel the destination here).

@@ -2,9 +2,9 @@
 /*
  * nfs_trace.h — Public API for NFS client function tracing.
  *
- * NFS reuses the HMDFS 112-byte wire event so the fuzzer can keep using
- * parseHmdfsTraceEvents; only the probe set and entry-state extraction are
- * NFS-specific.
+ * NFS reuses the HMDFS wire event (108 bytes on the wire; the in-memory C
+ * event is 112 bytes) so the fuzzer can keep using parseHmdfsTraceEvents; only
+ * the probe set and entry-state extraction are NFS-specific.
  */
 
 #ifndef NFS_TRACE_H

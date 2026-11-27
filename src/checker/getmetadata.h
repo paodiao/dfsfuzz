@@ -7,6 +7,21 @@
 #include <zlib.h>
 
 extern uint64 is_dfs_client, executor_index;
+extern char *dfs_name;
+
+/* Linux NFS sillyrename names: ".nfs" + 16 hex fileid + 8 hex counter. */
+static int is_nfs_silly_name(const char *name) {
+  size_t len = strlen(name);
+  if (len != 28 || strncmp(name, ".nfs", 4) != 0)
+    return 0;
+  for (size_t i = 4; i < len; i++) {
+    char c = name[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+          (c >= 'A' && c <= 'F')))
+      return 0;
+  }
+  return 1;
+}
 
 int file_stat(int file_type, char *fn, struct stat *stat_buf) {
   int ret;
@@ -201,6 +216,12 @@ void write_dir_info(char *dn, struct dirent *dent) {
         !strcmp(sub_ent->d_name, "cgroup.cpu") ||
         !strcmp(sub_ent->d_name, "cgroup.net") ||
         !strcmp(sub_ent->d_name, "binderfs"))
+      continue;
+
+    /* The asynchronous sillydelete REMOVE can delete a .nfs file between
+     * readdir and stat/open; skip the reserved name before file_stat(). */
+    if (dfs_name && !strcmp(dfs_name, "nfs") &&
+        is_nfs_silly_name(sub_ent->d_name))
       continue;
 
     fprintf(stderr, "subfile: %s\n", sub_ent->d_name);

@@ -5,8 +5,9 @@
  * 22 entry kprobes + 21 return kretprobes (nfs_fsync_dir is entry-only: it
  * always returns 0, so it does not use entry_state).  All argument-derived
  * state is captured at FUNCTION ENTRY into the entry_state map; kretprobes use
- * only that state plus PT_REGS_RC.  The wire event is the HMDFS 112-byte layout
- * so the fuzzer can keep using parseHmdfsTraceEvents.
+ * only that state plus PT_REGS_RC.  The wire event is the HMDFS 108-byte
+ * layout (the in-memory event struct is 112 bytes) so the fuzzer can keep
+ * using parseHmdfsTraceEvents.
  *
  * NFS-specific deviations from HMDFS:
  *   - sb magic filter (0x6969) everywhere;
@@ -86,7 +87,7 @@
 #define FUNC_GETXATTR 19
 #define FUNC_SETXATTR 20
 
-/* -- Event structure (112 bytes, same as HMDFS) ------------------- */
+/* -- Event structure (112-byte in-memory ring record; 108-byte wire) -- */
 struct nfs_trace_event {
 	u64 timestamp;
 	u32 func_id;
@@ -158,6 +159,26 @@ static __always_inline int nfs_comm_ok(void)
 	    comm[9] != 't' || comm[10] != 'o' || comm[11] != 'r')
 		return 0;
 	return 1;
+}
+
+/* nfs_sillyrename() calls lookup_one_len(".nfs<fileid><counter>", ...).
+ * That is a kernel-internal lookup with flags=0 and no child inode for the
+ * first negative probe, so it would otherwise be emitted as a user LOOKUP and
+ * misattributed to the enclosing unlink/rename. */
+static __always_inline int nfs_lookup_is_silly(struct dentry *d)
+{
+	char name[4];
+	const unsigned char *p;
+
+	if (!d)
+		return 0;
+	p = BPF_CORE_READ(d, d_name.name);
+	if (!p)
+		return 0;
+	if (bpf_probe_read(name, sizeof(name), p) != 0)
+		return 0;
+	return name[0] == '.' && name[1] == 'n' &&
+	       name[2] == 'f' && name[3] == 's';
 }
 
 static __always_inline int nfs_inode_ok(struct inode *in)
@@ -691,7 +712,8 @@ DEFINE_NFS_KRET_INT(file_release, FUNC_RELEASE)
  * the alias return value or the entry dentry. */
 DEFINE_NFS_ENTRY(lookup, FUNC_LOOKUP,
 	nfs_inode_ok((struct inode *)a1),
-	((u64)a3 & (LOOKUP_EXCL | LOOKUP_RENAME_TARGET)),
+	((u64)a3 & (LOOKUP_EXCL | LOOKUP_RENAME_TARGET)) ||
+		nfs_lookup_is_silly((struct dentry *)a2),
 	nfs_ino_of((struct inode *)a1), 0, 0, 0,
 	(u64)(struct dentry *)a2, 0, 0, 0)
 SEC("kretprobe/nfs_lookup")

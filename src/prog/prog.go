@@ -54,9 +54,10 @@ type FileMetadata struct {
 }
 
 // HmdfsTraceEvent is a per-operation trace event with two wire layouts:
-// HMDFS writes the 112-byte kretprobe event (fields through EntryTs), while
-// GlusterFS writes the 1228-byte FUSE uprobe event and fills the trailing
-// GlusterFS-only fields; HMDFS leaves those zero.
+// HMDFS/NFS write the 108-byte kretprobe wire record (fields through EntryTs;
+// the in-memory C event is 112 bytes due to padding), while GlusterFS writes
+// the 1228-byte FUSE uprobe event and fills the trailing GlusterFS-only fields;
+// HMDFS leaves those zero.
 //
 // HMDFS argument-derived state is captured at function entry (a kretprobe's
 // pt_regs hold the function body's leftovers, not the arguments):

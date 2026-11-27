@@ -22,7 +22,7 @@
 4. **[已确认]** O_CREAT 的 negative-dentry 路径不走 `nfs4_file_open`，而走 `nfs_atomic_open -> nfs_finish_open -> do_open`；`nfs4_file_open` 的源码注释明确只处理 cached positive dentry。create/open 需要按路径分别依赖 `nfs_atomic_open`（新文件/race）和 `nfs4_file_open`（positive dentry）。
 5. **[已确认]** `nfs4_file_flush` 不是 release，且一次 close 可能多次命中；不纳入 DAG，RELEASE 用 `nfs_file_release`（目录用 `nfs_closedir`）。
 6. **[已确认]** `nfs_readdir`、`nfs_file_read`、`nfs_file_fsync` 都会一次用户操作命中多次；v1 不做按 syscall 去重，保持与 GlusterFS “每个底层请求一个事件”一致，只保留诊断计数。
-7. **[已确认]** NFS 事件可以复用 HMDFS 的 112-byte inode 事件和 `parseHmdfsTraceEvents`；不需要 GlusterFS 1228-byte path 事件，也不需要在 BPF 里做 dentry 路径遍历。路径由 DAG 从调用参数 / fd provenance / inode→fsMd 反查得到。
+7. **[已确认]** NFS 事件可以复用 HMDFS 的 108-byte wire inode 事件（C/ring 结构 112 bytes）和 `parseHmdfsTraceEvents`；不需要 GlusterFS 1228-byte path 事件，也不需要在 BPF 里做 dentry 路径遍历。路径由 DAG 从调用参数 / fd provenance / inode→fsMd 反查得到。
 8. **[已决]** `nfs_atomic_open`/`nfs4_file_open` 的 CREATE/FILE_OPEN 映射：按 `FMODE_CREATED` + `O_TRUNC` 区分 create / truncate / pure open，`FuncCreate` 表示“创建或截断型 open”；`creat` existing O_TRUNC 也映射 CREATE。**v1 不修改 `callFuncClass` / `callFuncClasses`，不碰 seed/mutation**；GlusterFS 已有的 flags-ambiguous open 门控（`cellInModel`/`shapeDrainedLocked`/`TestCoverageFoundTemporalGate`）直接复用。
 9. **[风险]** 现有 Go 代码有大量 `Profile.Name == "glusterfs"` 硬编码，覆盖 planner、coverage、DCT、generation、mutation、seed、checker、CSAN。NFS 不能简单再加 `|| nfs`；必须先加 profile 能力位，否则会散落分支、行为不一致。
 10. **[已修] 现有 NFS 镜像构建脚本不足以支撑可复现的 1-3 全功能**：`nfs-create-image.sh` 默认 minimal，未安装 `rsync`、`sshpass`、`attr`；未创建 `/root/nfs-server`、`/root/nfs-client`、`/etc/exports`。v1/D2 使用已手工准备、验证过的默认 `stretch.qcow2`，不重建；`nfs-config.sh` / `nfs-node-up.sh` 已改为幂等 start、失败退出、`ensure_statd`，并新增 `nfs-remount.sh` 承担每轮 client remount。**运行脚本不需要烘进镜像**：syz-manager 每次启动 VM 会自动把 `src/dfs-config/nfs/*.sh` scp 到 `/root`。
@@ -36,7 +36,7 @@
 5. **[已知近似，不纳入 v1] `callFuncClass` 没有 flags**：`open(O_CREAT)` 的 CREATE 事件可能超出 `callFuncClass("open")=FILE_OPEN` 的预测。GlusterFS 已在 coverage 层用 flags-ambiguous open 门控处理（`cellInModel`/`shapeDrainedLocked`/`TestCoverageFoundTemporalGate`），NFS 复用同一门控；不在 v1 改 `callFuncClass`，避免动 seed/mutation。
 6. **[实现缺口] `glusterfs` 硬编码**：`BuildVertices`、coverage、directed、DCT、generation、mutation、seed、checker 都有 `Name=="glusterfs"`；NFS 需要能力位，不能逐处加 `|| nfs`。
 7. **[已修] NFS 镜像/脚本**：构建脚本 minimal 缺 rsync/sshpass/attr/exports/目录/密码；v1 默认镜像依赖手工补齐，D2 前必须检查；运行时脚本已改为幂等 start、失败退出、`ensure_statd`；每轮 client remount 由新增的 `nfs-remount.sh` 负责。运行时 `.sh` 由 manager 每次启动 VM 自动 scp，不需要预先放进镜像。
-8. **[简化] NFS 不需要新 parser**：`parseTraceEvents` 的 default 就是 112-byte HMDFS parser；NFS 事件格式复用即可。
+8. **[简化] NFS 不需要新 parser**：`parseTraceEvents` 的 default 就是 HMDFS/NFS 的 108-byte wire parser；NFS 事件格式复用即可。
 9. **[已决] 返回值语义**：`int`/`ssize_t` 的 0/正数=成功、负数=失败；指针用有效指针/NULL=成功、`ERR_PTR`=失败；`-EOPENSTALE`/`-ECHILD` 是重试信号，tracer 丢弃；`-ESTALE` v1 保留为 `RetFailure`（与 GlusterFS 一致），D2 观察重复；不改 `bucketizeRet`。详见 §4.5.1。
 
 ### 0.2 v1 运行参数冻结
@@ -241,13 +241,13 @@ client VMs (index 1..3)
   executor: syz-executor cwd /root/nfs-client/eifuzz_root
   mount: server:/ -> /root/nfs-client (vers=4.2,timeo=1,retrans=1,soft)
   nfs_trace: kprobe/kretprobe on NFS client VFS functions
-  output: [program][trace 112B events][fsMd]
+  output: [program][trace 108B wire events][fsMd]
   restore: barrier only；restore 完成后 remount 清 dentry/attr cache
   feedback: client coverage + DAG pairs
 
 manager / fuzzer (host)
   config 1-3, profile nfs
-  IPC parseHmdfsTraceEvents (112B)
+  IPC parseHmdfsTraceEvents (108B wire)
   BuildVertices -> ExtractPairsFor -> coverage/DAG feedback
   ConcFSCheck client-client (CSAN)
 ```
@@ -269,11 +269,11 @@ clients                executor_index 1..3（barrier + post_restore remount）
 
 ## 4. NFS tracer 设计
 
-### 4.1 事件格式：复用 HMDFS 112-byte
+### 4.1 事件格式：复用 HMDFS 事件（112-byte C struct / 108-byte wire）
 
-**[已确认] 推荐方案：NFS 使用与 HMDFS 相同的 112-byte 事件布局，不新建 1228-byte path 事件。**
+**[已确认] 推荐方案：NFS 使用与 HMDFS 相同的 wire 事件布局（108 bytes；内存中的 C 结构是 112 bytes），不新建 1228-byte path 事件。**
 
-> 112 bytes 只是 **wire format**。NFS 的 BPF/CC 必须单独实现自己的 probe 集合、entry_state、5.15 参数位置和过滤规则；不能直接编译/复用 `hmdfs_trace.bpf.c`。共用的只有事件结构布局、`nfs_trace.cc` 的收集/排序/头部写法和 `parseHmdfsTraceEvents`。
+> 108 bytes 是 **wire format**；C 结构因为 `i_mode` 后的 4-byte 对齐 padding 是 112 bytes，但序列化时不写 padding。NFS 的 BPF/CC 必须单独实现自己的 probe 集合、entry_state、5.15 参数位置和过滤规则；不能直接编译/复用 `hmdfs_trace.bpf.c`。共用的只有事件结构布局、`nfs_trace.cc` 的收集/排序/头部写法和 `parseHmdfsTraceEvents`。
 
 ```c
 struct nfs_trace_event / merge_trace_event {
@@ -291,17 +291,17 @@ struct nfs_trace_event / merge_trace_event {
 };
 ```
 
-实现时在 `nfs_trace.bpf.c`/`nfs_trace.h` 加 `_Static_assert(sizeof(struct nfs_trace_event) == 112, ...)`，在 `nfs_trace.cc` 加 `static_assert(sizeof(nfs_event) == 112, ...)`；任何字段增删/对齐变化都必须立刻编译失败，不能悄悄改变 wire format。
+实现时在 `nfs_trace.bpf.c`/`nfs_trace.h` 加 `_Static_assert(sizeof(struct nfs_trace_event) == 112, ...)`，在 `nfs_trace.cc` 加 `static_assert(sizeof(nfs_event) == 112, ...)`；这是内存/ringbuf 结构的大小。wire 序列化按字段写出，不写 4-byte padding，因此记录是 108 bytes；任何字段增删/对齐变化都必须同时检查 parser 和 112-byte static assert。
 
 理由：
 
 - NFS 没有 FUSE 那样的用户态 path 结构；在 BPF 里走 `dentry->d_parent` 路径遍历会引入竞争、截断和 verifier 复杂度。
 - Go 侧已经有 “调用参数优先、fd provenance 兜底、inode→fsMd 反查” 的 DAG 路径机制；NFS 正好复用。
-- `pkg/ipc/parseHmdfsTraceEvents` 已经按 112-byte 解析；NFS 不需要新增 wire parser，只需要让 executor 输出同样的 112-byte 记录。
-- **注意**：Go 侧 `HmdfsTraceEvent` 结构里的 `Path/Path2/NodeID/XattrName/Truncated` 是 GlusterFS 1228-byte parser 用的扩展字段；**112-byte HMDFS wire event 没有这些字段**。NFS 走 `parseHmdfsTraceEvents`，这些字段保持空/0，不序列化。
-- 因此 112 bytes 足够，但前提是路径/xattr name/symlink target 都从 **syscall call 参数**或 **fsMd** 取，不在事件里：
+- `pkg/ipc/parseHmdfsTraceEvents` 已经按 108-byte wire 解析；NFS 不需要新增 wire parser，只需要让 executor 输出同样的 108-byte 记录。
+- **注意**：Go 侧 `HmdfsTraceEvent` 结构里的 `Path/Path2/NodeID/XattrName/Truncated` 是 GlusterFS 1228-byte parser 用的扩展字段；**108-byte HMDFS wire event 没有这些字段**。NFS 走 `parseHmdfsTraceEvents`，这些字段保持空/0，不序列化。
+- 因此 108 bytes wire 足够，但前提是路径/xattr name/symlink target 都从 **syscall call 参数**或 **fsMd** 取，不在事件里：
 
-| 需求 | 112-byte 字段 | 来源 |
+| 需求 | 108-byte wire 字段 | 来源 |
 |---|---|---|
 | 路径 | 无 | call 参数 / fd provenance / inode→fsMd |
 | symlink target | 无 | `symlink`/`readlink` call 参数 |
@@ -722,8 +722,8 @@ Linux VFS 的统一约定：`int`/`ssize_t` 返回 **0 或正数 = 成功**，**
 - `src/pkg/ipc/ipc.go:1158` 的 `parseTraceEvents` 当前：
   - `DFSName == "glusterfs"` → `parseGlusterfsTraceEvents`
   - 否则 → `parseHmdfsTraceEvents`
-- NFS 走 default，即 112-byte parser。**不需要新增 `parseNfsTraceEvents`。**
-- 更新注释/测试，说明 NFS 也使用 112-byte。
+- NFS 走 default，即 108-byte wire parser。**不需要新增 `parseNfsTraceEvents`。**
+- 更新注释/测试，说明 NFS 也使用 108-byte wire（112-byte C/ring 结构）。
 - `parseHmdfsTraceEvents` 已支持 FuncID 16–20 的数值；`HmdfsFuncName` 也已有 16–20。
 - `ProgIdx` 仍由 IPC 层按 executor index 设置。
 - server 空 trace 头也能被 parser 消费（28-byte header + count=0）。
@@ -973,7 +973,7 @@ var nfsProfile = &DFSProfile{
 
 | 文件/位置 | 原因 |
 |---|---|
-| `pkg/ipc/ipc.go:1161` | NFS 走 112-byte `parseHmdfsTraceEvents`，不走 GlusterFS 1228-byte parser |
+| `pkg/ipc/ipc.go:1161` | NFS 走 108-byte wire `parseHmdfsTraceEvents`，不走 GlusterFS 1228-byte parser |
 | `checker/conc-fs.go:40` | `glusterfsCSANDiag` 是 GlusterFS DHT/AFR 诊断，NFS 不需要 |
 | `checker/conc-fs.go:408-419` | GlusterFS nlink/mtime B-class；NFS 用 strict（非 hmdfs 分支） |
 | `checker/symsc/checker.py` `is_glusterfs` | NFS 走 generic strict，**无需 `is_nfs`**：已核对原版 `monarch-master-bak` 与当前 repo，link 由 nlink/inode 计数检查、xattr 由 `check_meta`/`getxattr`/`listxattr` 检查、symlink 由 `check_symlink` 检查；仅在 D2 发现具体漏检时才补 |
@@ -1753,7 +1753,7 @@ NFS_BPF_INC   = -Itools/glusterfs
   - `nfsProfile` 注册/能力位。
 - 待补测试：
   - `BuildVertices` 合成 NFS 事件：mkdir/create/lookup/rename/link/symlink/readlink/xattr。
-  - `parseHmdfsTraceEvents` 112B NFS 事件（FuncID 16–20）。
+  - `parseHmdfsTraceEvents` 108B wire NFS 事件（FuncID 16–20）。
   - CSAN NFS strict/user xattr 的单元级覆盖。
 - **不新增 callFuncClass flags-aware**；现有 `open(O_CREAT)` flags-ambiguous open 门控测试保留。
 - HMDFS/GlusterFS 回归必须通过；能力位默认值不能改变它们的现有行为。
@@ -1795,7 +1795,7 @@ NFS_BPF_INC   = -Itools/glusterfs
 - [x] probe 表：**22 个 entry + 21 个 return**（`nfs_fsync_dir` entry-only）；filter magic/comm；xattr handler；atomic_open/created；EOPENSTALE。
 - [x] 按 §4.3.3 的 5.15 `mnt_userns` 偏移实现 `nfs_mkdir`/`nfs_symlink`/`nfs_rename`，不要照抄 HMDFS 的 PARM1/PARM2 假设。
 - [x] `nfs-trace-test` harness 已写（`--all` 可关闭 comm 过滤）；正常路径字段矩阵已在 VM 跑完（见 §13.2.1）。
-- [x] 112B 输出/header/TSC 转换；server 空头。
+- [x] 108B wire 输出/header/TSC 转换；server 空头。
 - [x] 单 VM tracefs smoke：skeleton attach、事件、xattr、fsync_dir、lookup、link/symlink。
 - [x] 观察到的只有 NFS client 事件，没有 ext4/proc/nfsd 噪声；`dmesg` 的 fsync_dir lockdep warning 已通过 entry-only 消除。
 
@@ -1803,7 +1803,7 @@ NFS_BPF_INC   = -Itools/glusterfs
 
 ### Phase 2：IPC/DAG/profile
 
-- [x] NFS 走 `parseHmdfsTraceEvents`；注释已更新（NFS 也用 112-byte）。
+- [x] NFS 走 `parseHmdfsTraceEvents`；注释已更新（NFS 也用 108-byte wire）。
 - [x] `BuildVertices` 能力位；NFS lookup via `lookupPath`；link/symlink call paths；**offset size 用 FileTree baseline（`SizeFromTracer=false`），event.Size 只做诊断**；server skip。
 - [ ] `FuncID 16–20` 路径的独立合成测试（当前只有 profile/能力位测试）。
 - [ ] `bucketizeRet` 语义单测：read/write/xattr-get 的 0 和正数→Success；namespace/getattr/setattr 的 0→Success；负 errno→Failure；不改函数行为（现有行为未改，未新增 NFS 专用测试）。
@@ -1861,7 +1861,7 @@ NFS_BPF_INC   = -Itools/glusterfs
 
 待补：
 - `BuildVertices`：
-  - 112B NFS 事件；FuncID 0–14 和 16–20（15 不发出）。
+  - 108B wire NFS 事件；FuncID 0–14 和 16–20（15 不发出）。
   - `FuncCreate` created/not created；`FuncFileOpen`。
   - `FuncLookup` parent/child/negative；rename 双路径。
   - `FuncLink/Symlink/Readlink` call paths。
@@ -1869,7 +1869,7 @@ NFS_BPF_INC   = -Itools/glusterfs
   - fsMd inode→path；空 prefix；root parent。
   - server event skip。
 - 现有 `callFuncClasses` 不变：`creat -> {Create, FileOpen}`；`open` 仍按 isDir 返回 FileOpen/DirOpen。新增测试锁住 `open(O_CREAT)` 的 CREATE 事件只 discovered、不 found。
-- `parseHmdfsTraceEvents`：112B NFS FuncID 0–14 和 16–20；`sizeof(nfs_event)==112` 编译期断言；手写 buffer 覆盖 Timestamp/FuncID/Ret/Ino/Off/Size/EntryIno/Mode/EntryTs 的字节偏移；count=0 header。
+- `parseHmdfsTraceEvents`：108B wire NFS FuncID 0–14 和 16–20；`sizeof(nfs_event)==112` 编译期断言的是 C/ring 结构；手写 buffer 覆盖 Timestamp/FuncID/Ret/Ino/Off/Size/EntryIno/Mode/EntryTs 的字节偏移；count=0 header。
 - `ConcFSCheck`：NFS strict type/mode/size/symlink/user xattr；`system.nfs4_acl` 过滤。
 - `ConcFSCheck` `.nfs` 过滤：只在 NFS、只匹配 basename `^\.nfs[0-9a-f]{24}$`；删除发生在 file count/missing 之前；检查 `.nfs-not-silly`、`.nfs123`、普通 `a.nfs` 不被删；过滤后 symsc 不包含 `.nfs`。
 - `initTreeSubset`：空前缀 NFS。
@@ -1922,7 +1922,7 @@ FuncID 0–14 和 16–20 至少各出现一次（15 是 HMDFS WRITEPAGE_CB，NF
 
 #### 13.2.1 字段级验收（正常路径已通过 2026-11-27；边界仍需合成测试）
 
-新增 `nfs-trace-test`（参考 `glusterfs-trace-test`）：交互式 smoke harness，`--all`/`--raw` 都只是关闭 comm 过滤并打印解析后的字段；**没有 `--self-test`，也不 dump 原始 112B 字节**。字段比对由操作者在另一个 shell 执行 syscall，再用 `stat` 取父/目标/新 inode 与 mode 后逐字段核对：
+新增 `nfs-trace-test`（参考 `glusterfs-trace-test`）：交互式 smoke harness，`--all`/`--raw` 都只是关闭 comm 过滤并打印解析后的字段；**没有 `--self-test`，也不 dump 原始 108B wire 字节**。字段比对由操作者在另一个 shell 执行 syscall，再用 `stat` 取父/目标/新 inode 与 mode 后逐字段核对：
 
 > **早期 raw kprobe 预验证（2026-11-27，B/5.15.0；已被下方 `--all` 结果覆盖）**：
 > - `nfs_fsync_dir` / `nfs_file_fsync` 均实际命中；
@@ -2075,7 +2075,7 @@ server feedback coverage > 0
 - [ ] HMDFS 原 DAG/coverage/rename 测试通过。
 - [ ] GlusterFS 3-3 行为不变；`glusterfsconfig` 校验仍拒绝非 3-3。
 - [ ] `parseGlusterfsTraceEvents` / 1228B 不变。
-- [ ] `HmdfsTraceEvent` 112B 布局不变；HMDFS parser 不变。
+- [ ] `HmdfsTraceEvent` 108-byte wire 布局不变（C/ring 结构 112 bytes）；HMDFS parser 不变。
 - [ ] `SupportsSameInode`/`PathSameInode` 行为不变。
 
 ### 14.3 明确不做
@@ -2268,7 +2268,7 @@ link symlink readlink getxattr setxattr
 2. **`creat` existing O_TRUNC**：直接映射 `CREATE`；不需要 call-aware modifier / 额外 SETATTR。
 3. **NFS CSAN nlink/mtime**：A 类字段 strict；**mtime strict**；**nlink 先过滤 `.nfs` sillyrename 残留（basename `^\.nfs[0-9a-f]{24}$`，NFS-only），再 strict + 10s settle**。只有非 `.nfs` 路径仍有差异，才考虑 B-class 或延长 settle。源码分析见 §20。
 4. **镜像**：使用现有手工 `stretch.qcow2`；v1 不重建、不修改镜像构建脚本。
-5. **NFS event 格式**：112-byte HMDFS 复用。
+5. **NFS event 格式**：108-byte wire / 112-byte C struct，HMDFS 复用。
 6. **4-VM 内存**：4096MB 起点。
 7. **运行参数**：`dfs_setup_params="3 ''"`；client mount `vers=4.2,timeo=1,retrans=1,soft`；server export 默认镜像原样；`MetadataDelayMs=10000`。
 8. **restore**：NFS server 本地 rsync 到 `/root/nfs-server/eifuzz_root`；3 clients 等 barrier，之后由 `post_restore` 调 `nfs-remount.sh` remount；NFS client 的 handshake cwd 固定 `/root`，避免父进程 pin 住 mount 导致 `umount -f` EBUSY。
