@@ -501,7 +501,7 @@ func BuildVertices(events []HmdfsTraceEvent, ps []*Prog,
 				if pathFromTracer {
 					v.Path = ev.Path
 				} else {
-					v.Path, v.OldPath = lookupPath(ev, call, inoToPathByNode, inoToPath)
+					v.Path, v.OldPath = lookupPathFor(profile, nodeType, ev, call, inoToPathByNode, inoToPath)
 				}
 			case FuncLink:
 				if extended {
@@ -1384,6 +1384,18 @@ func symlinkVertexPaths(call *Call) (linkPath, canonicalTarget string) {
 // a real path relation.
 func lookupPath(ev *HmdfsTraceEvent, call *Call,
 	inoToPathByNode map[int]map[uint64]string, inoToPath map[uint64]string) (string, string) {
+	return lookupPathFor(nil, nil, ev, call, inoToPathByNode, inoToPath)
+}
+
+// lookupPathFor is lookupPath with the active profile and the post-execution
+// path-type map. NFS reuses the inode-only event (no path payload), so a
+// link/rename LOOKUP must be attributed to one of the call's two paths; the
+// parent inode alone cannot distinguish them at the namespace root or a
+// shared ancestor. GlusterFS carries the path on every event and HMDFS has
+// no multi-path lookup calls, so both keep the legacy behavior.
+func lookupPathFor(profile *DFSProfile, nodeType map[string]bool,
+	ev *HmdfsTraceEvent, call *Call,
+	inoToPathByNode map[int]map[uint64]string, inoToPath map[uint64]string) (string, string) {
 	full := extractPathFromCall(call)
 	if full == "" {
 		return "", ""
@@ -1394,6 +1406,43 @@ func lookupPath(ev *HmdfsTraceEvent, call *Call,
 		parentPath, ok = inoToPath[ino]
 	}
 	rootParent := ino == hmdfsRootMergeIno && !ok
+	// Resolve the positive lookup's child inode before the link/rename
+	// branches: it is the only per-event discriminator when the parent is
+	// shared by both paths (namespace root or a common ancestor).
+	var child string
+	var okChild bool
+	if ev.EntryIno != 0 {
+		eino := inoKey(ev.EntryIno)
+		child, okChild = inoToPathByNode[ev.ProgIdx][eino]
+		if !okChild {
+			child, okChild = inoToPath[eino]
+		}
+	}
+	// NFS link/rename resolve two paths in one syscall, but the tracer emits
+	// only inode events: the source final lookup and the parent-directory
+	// walks of both paths. The destination final lookup is an
+	// EXCL/RENAME_TARGET early return (no RPC, no event), so a negative final
+	// lookup is the source. Place the shared ancestor before the legacy
+	// single-path fallbacks, which would otherwise pin every component to the
+	// source path.
+	if call != nil && call.Meta != nil && profile != nil && profile.Name == "nfs" &&
+		(ok || rootParent) {
+		var oldP, newP string
+		switch call.Meta.Name {
+		case "link":
+			oldP = extractPathFromCallByArgIdx(call, 0)
+			newP = extractPathFromCallByArgIdx(call, 1)
+		case "rename":
+			oldP, newP = extractRenamePaths(call)
+		}
+		if oldP != "" && newP != "" {
+			if comp, found := nfsMultiPathComponent(ev, parentPath,
+				oldP, newP, child, okChild, nodeType); found {
+				return comp, ""
+			}
+			return "", ""
+		}
+	}
 	// link/symlink contain a second path argument: symlink(target, linkpath)
 	// resolves linkpath, and link(old, new) resolves both; extractPathFromCall
 	// (arg 0) would use the payload/source for the linkpath lookup.
@@ -1423,15 +1472,6 @@ func lookupPath(ev *HmdfsTraceEvent, call *Call,
 	// Positive lookup: the child inode resolves the exact component. Only
 	// accept the reverse lookup when it is a component of the call's own path
 	// (a later rename would otherwise relabel the destination here).
-	var child string
-	var okChild bool
-	if ev.EntryIno != 0 {
-		eino := inoKey(ev.EntryIno)
-		child, okChild = inoToPathByNode[ev.ProgIdx][eino]
-		if !okChild {
-			child, okChild = inoToPath[eino]
-		}
-	}
 	childOnCall := okChild && (child == full || strings.HasPrefix(full, child+"/")) &&
 		(rootParent || parentPath == GetParentDir(child))
 	// A rename resolves two final components (source and destination). The
@@ -1512,6 +1552,114 @@ func lookupPath(ev *HmdfsTraceEvent, call *Call,
 		comp = parent
 	}
 	return full, ""
+}
+
+// nfsMultiPathComponent attributes a LOOKUP event of an NFS link/rename call
+// to one of the call's two path trees. A normal NFS link/rename emits the
+// source final lookup and the parent-directory walks of both paths; the
+// destination final lookup is an EXCL/RENAME_TARGET early return and emits no
+// event (rename(2) has no RENAME_EXCHANGE). A positive child inode pins the
+// intermediate component; for negative lookups the post-execution fsMd
+// decides which side still exists. Returns false when neither side can be
+// selected.
+func nfsMultiPathComponent(ev *HmdfsTraceEvent, parentPath, oldP, newP,
+	child string, okChild bool, nodeType map[string]bool) (string, bool) {
+	if ev.EntryIno != 0 {
+		oldStrict := okChild && child != "" && strings.HasPrefix(oldP, child+"/")
+		newStrict := okChild && child != "" && strings.HasPrefix(newP, child+"/")
+		switch {
+		case newStrict && !oldStrict:
+			return componentUnder(parentPath, newP)
+		case oldStrict && !newStrict:
+			return componentUnder(parentPath, oldP)
+		case oldStrict && newStrict:
+			// Shared ancestor component: both trees resolve to the same
+			// directory, so either side yields the component.
+			return componentUnder(parentPath, oldP)
+		}
+		// The child is a final component (a successful rename already moved
+		// the source inode to the destination) or a hardlink alias. Attribute
+		// by the parent tree; a final positive lookup is the source.
+		oldAnc := parentPath == "." || pathIsAncestorOf(parentPath, oldP)
+		newAnc := parentPath == "." || pathIsAncestorOf(parentPath, newP)
+		switch {
+		case newAnc && !oldAnc:
+			return componentUnder(parentPath, newP)
+		case oldAnc:
+			return componentUnder(parentPath, oldP)
+		}
+		return "", false
+	}
+	// A same-parent final component has the same parent on both sides. NFS
+	// emits no destination final lookup, so a negative event is the source;
+	// this also avoids trusting a post-execution snapshot where the source
+	// was re-created later.
+	if parentPath == GetParentDir(oldP) && parentPath == GetParentDir(newP) {
+		return oldP, true
+	}
+	oldComp, oldOK := componentUnder(parentPath, oldP)
+	newComp, newOK := componentUnder(parentPath, newP)
+	switch {
+	case !oldOK && !newOK:
+		return "", false
+	case oldOK && !newOK:
+		return oldComp, true
+	case newOK && !oldOK:
+		return newComp, true
+	}
+	oldExists := nsPathExists(nodeType, oldComp)
+	newExists := nsPathExists(nodeType, newComp)
+	switch {
+	case oldExists && !newExists:
+		// The lookup missed the new side's component.
+		return newComp, true
+	case newExists && !oldExists:
+		return oldComp, true
+	case !oldExists && !newExists:
+		// Both are gone from the post-execution snapshot: path resolution
+		// walks the source first, so the missing source is the failed lookup.
+		return oldComp, true
+	}
+	return "", false
+}
+
+// componentUnder returns the path component directly under parentPath on path.
+// parentPath "." is the NFS test root (relative paths); HMDFS root lookups use
+// the rootParent branch and never reach the NFS multi-path helper.
+func componentUnder(parentPath, path string) (string, bool) {
+	if path == "" {
+		return "", false
+	}
+	if parentPath == "." {
+		path = strings.TrimPrefix(path, "./")
+		if i := strings.IndexByte(path, '/'); i >= 0 {
+			path = path[:i]
+		}
+		return path, path != ""
+	}
+	prefix := parentPath + "/"
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	rest := path[len(prefix):]
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[:i]
+	}
+	if rest == "" {
+		return "", false
+	}
+	return prefix + rest, true
+}
+
+// nsPathExists reports whether path is present in the post-execution fsMd.
+// nodeType maps every fsMd entry (directories and files) to its dir-ness, so
+// the comma-ok form is the existence test.
+func nsPathExists(nodeType map[string]bool, path string) bool {
+	if nodeType == nil || path == "" {
+		return false
+	}
+	_, ok := nodeType[path]
+	return ok
 }
 
 // firstComponentUnderRoot returns "merge_view/<first>" for the first path

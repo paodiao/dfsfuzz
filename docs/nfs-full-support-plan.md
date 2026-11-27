@@ -764,7 +764,7 @@ case FuncLookup:
     if pathFromTracer {
         v.Path = ev.Path
     } else {
-        v.Path, v.OldPath = lookupPath(...)
+        v.Path, v.OldPath = lookupPathFor(profile, nodeType, ...)
     }
 case FuncLink:
     if extended {
@@ -807,17 +807,20 @@ if !sizeFromTracer && isOffsetFunc(v.FuncID) && isOffsetCall(v.CallName) {
 
 **LOOKUP 顶点**：
 
-- NFS 没有 `ev.Path`，使用 HMDFS 的 `lookupPath`：
+- NFS 没有 `ev.Path`，使用 HMDFS 的 `lookupPathFor(profile, nodeType, ...)`：
   - `ev.Ino` = parent inode；
   - `ev.EntryIno` = child inode（positive）或 0（negative）；
   - fsMd 按 node 建 `ino -> path`；
   - 父/子 inode 都来自 NFS kprobe，和 `stat.st_ino` 应当一致。
+- NFS 根 inode 是动态的 `TestDirIno`，而 `write_dir_info(cwd, NULL)` 不写根；`BuildVertices` 在 `profile.Name=="nfs"` 时把 `TestDirIno` seed 成 `"."`，否则首层 lookup 的父 inode 无法反查。
+- `lookupPathFor` 只对 NFS 的 `link`/`rename` 走多路径归属分支（HMDFS/GlusterFS 行为不变）：
+  - positive LOOKUP 用 `EntryIno` 的 child 路径判定 old/new；child 是某一侧的严格前缀时取该侧在 `parentPath` 下的分量；
+  - negative LOOKUP 用 `parentPath` 下的 old/new 候选分量 + 后置 fsMd（`nodeType`）存在性判定；两边都在或都无法判定时丢弃，不猜；
+  - NFS 的 rename/link 目标 final lookup 被 `LOOKUP_RENAME_TARGET`/`LOOKUP_EXCL` early-return 过滤，因此 negative final lookup 归 source，而不是 HMDFS 的 negative=destination；
+  - `parentPath=="."` 的根层和 `dirB/sub` 这类目标中间目录都覆盖；不再默认落到 old 路径。
 - `mkdir`/`symlink`/`link` 走 `filename_create()`，其 `LOOKUP_CREATE|LOOKUP_EXCL` 会进入 `nfs_lookup` 但 early-return NULL；必须在 tracer 跳过，否则每次 create 都会多一个 fake negative LOOKUP，污染 `lookupPath` 顶点。
-- `lookupPath` 当前对 `hmdfsRootMergeIno=6` 和 `MergeViewPrefix` 有硬编码；NFS 空前缀：
-  - root parent 不在 fsMd 时，`!ok` 分支返回 `full`；对第一层组件是可接受的。
-  - `firstComponentUnderRoot` 只用于 HMDFS 的 `merge_view/`，NFS 不依赖。
-  - 需要为 NFS 增加测试：root 第一层、negative、fresh parent、rename 双路径。
-- 如果后续 D2 显示根层 lookup 误判，再给 `lookupPath` 增加 profile/prefix-aware 的 root-parent 分支，不要直接改 HMDFS 常量。
+- `hmdfsRootMergeIno=6`、`MergeViewPrefix`、`firstComponentUnderRoot` 只服务 HMDFS；NFS 不依赖，也不要改这些常量。
+- 测试：`TestLookupPathNFSRootMultiPath`、`TestLookupPathNFSDestinationIntermediate`、`TestLookupPathNFSFinalNegative`、`TestBuildVerticesNFSRenameRoot`、`TestBuildVerticesNFSRootParent`。
 
 **link/symlink/readlink**：
 
@@ -1012,7 +1015,7 @@ var nfsProfile = &DFSProfile{
 **F. HMDFS 常量/路径硬编码，NFS 必须处理**
 
 - **`prog/dag.go:1841 DepthBucketOf` 使用 `MergeViewPrefix`，但对空 prefix 是安全的**：`NormalizePath` 只在前缀确实存在时剥离，NFS 的 `dirA/a` 仍是 depth 2；`DirA/a` 不会被强加 `merge_view/`。唯一风险是 NFS 初始树里恰好有顶层 `merge_view/` 目录，会被误当 HMDFS root alias。若要彻底消除歧义，可把相关调用改成 `FileTree.DepthBucketOf`（已经是 prefix-aware）；这不是 v1 blocker，但要在 D2 的 depth 诊断里确认。
-- `lookupPath` 的 `hmdfsRootMergeIno=6` / `MergeViewPrefix` 硬编码：NFS 用空 prefix，按 §5.3 的 root 测试；必要时 profile-aware root parent fallback。
+- `lookupPathFor` 的 `hmdfsRootMergeIno=6` / `MergeViewPrefix` 只服务 HMDFS；NFS 用空 prefix，走 `TestDirIno -> "."` seed 和 §5.3 的 link/rename 多路径归属分支，HMDFS 常量不变。
 - `firstComponentUnderRoot` 只服务 `merge_view/`；NFS 不依赖。
 - `HMDFS_PAGE_SIZE=4096` 只用于 offset bucket 的 tail 判定；NFS 的 page/写回单位也是 4K，v1 沿用，但要在 Diag 中记录，不要和 NFS 的 `wsize`/`rsize` 混为一谈。
 - `CanonicalizeFsMd` 是 HMDFS checker 预处理；NFS 不调用，改用 `.nfs` filter（§6.4）。
@@ -1804,7 +1807,7 @@ NFS_BPF_INC   = -Itools/glusterfs
 ### Phase 2：IPC/DAG/profile
 
 - [x] NFS 走 `parseHmdfsTraceEvents`；注释已更新（NFS 也用 108-byte wire）。
-- [x] `BuildVertices` 能力位；NFS lookup via `lookupPath`；link/symlink call paths；**offset size 用 FileTree baseline（`SizeFromTracer=false`），event.Size 只做诊断**；server skip。
+- [x] `BuildVertices` 能力位；NFS lookup via `lookupPathFor`（root seed + link/rename 多路径归属）；link/symlink call paths；**offset size 用 FileTree baseline（`SizeFromTracer=false`），event.Size 只做诊断**；server skip。
 - [ ] `FuncID 16–20` 路径的独立合成测试（当前只有 profile/能力位测试）。
 - [ ] `bucketizeRet` 语义单测：read/write/xattr-get 的 0 和正数→Success；namespace/getattr/setattr 的 0→Success；负 errno→Failure；不改函数行为（现有行为未改，未新增 NFS 专用测试）。
 - [x] **不修改** `callFuncClasses`；NFS `open(O_CREAT)` 的 CREATE 事件继续走现有 `cellInModel`/`shapeDrainedLocked` 门控。
@@ -2092,7 +2095,7 @@ server feedback coverage > 0
 | 2 | `creat` existing O_TRUNC modifier | NFS `creat` 即使 created=0 也截断；只发 FILE_OPEN 会丢 modifier | **已决**：create-or-truncate，created 或 O_TRUNC → CREATE；无需 call-aware modifier。内核 VFS `handle_truncate` 仍可能调 `nfs_setattr(ATTR_OPEN)`，tracer 按 `ATTR_OPEN` 抑制，不产生额外 SETATTR 顶点。 |
 | 3 | `inoKey` 32-bit | 已确认：NFSD 的 `FATTR4_FILEID` 编的是 server `stat.ino`（底层 VFS inode），NFS client 在 x86_64 上 `inode->i_ino = fileid`（64-bit）。当前 ext4 镜像的 inode 号是 32-bit，高 32 位应为 0；但 NFS 协议允许 64-bit fileid，且 Linux NFS 明确允许两个 inode 有相同 `i_ino`（`fs/nfs/inode.c:319-324` 的 re-export/64-bit 注释），`inoKey = ino & 0xFFFFFFFF` 会放大碰撞，导致 `inoToPath` 路径串线、delete timeline/vertex ino 错配。CSAN 用完整 `StatMd.Ino`，不受影响 | **已决：v1 不改 `inoKey`，保留低 32 位；只记录风险。** Phase 1 字段测试打印完整 64-bit Ino 与 `stat -c %i`；确认当前 ext4 镜像 inode < 2^32。若出现高位，记录为已知限制，不在 NFS v1 修改；需要时另开任务做 profile-aware 64-bit key。 |
 | 4 | hardlink lookup alias | NFS inode 对 hardlink 相同；`lookupPath` 可能选错 alias | v1 接受；`SupportsSameInode=false`；link path 由 call 提供 |
-| 5 | 空 prefix + root parent lookup | `lookupPath` 有 `merge_view`/ino 6 硬编码 | 加 NFS root 测试；必要时 profile-aware rootParent |
+| 5 | 空 prefix + root parent lookup | `lookupPathFor` 已做 NFS `TestDirIno -> "."` seed；link/rename 的根层/目标中间目录用 child inode + fsMd 存在性归属；未命中则丢弃 | 已加 `TestLookupPathNFSRootMultiPath`/`DestinationIntermediate`/`FinalNegative`/`BuildVerticesNFSRenameRoot`；D2 观察 `pathDrop`/`PathEmpty` |
 | 6 | readdir/read/fsync 多次 | NFS probe 在 VFS file-op 层，一个 syscall 通常一次；`ls`/`cat` 的多次来自多个 syscall。GlusterFS FUSE 请求层才可能一个 read syscall 多个 READ | v1 不去重；诊断 PerFuncVertices；必要时 profile 可选去重 |
 | 7 | `listxattr` **已实测/已实现过滤** | `setxattr(user.eifuzz3)` 成功；`listxattr`/`llistxattr` 返回 `system.nfs4_acl user.eifuzz3`，`getxattr` 值正确，metadata 可用。`getmetadata.h:should_filter` 已补 `system.nfs4_acl`/`security.selinux` | 保留过滤；若 `listxattr` 返回 0 再查 server `FATTR4_WORD2_XATTR_SUPPORT`/底层 fs |
 | 8 | nfsd restart panic | 5.15 `svc_destroy BUG_ON`；无条件 restart 可能崩 | §8.2/8.3 幂等 start，不 restart |
