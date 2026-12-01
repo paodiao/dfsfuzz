@@ -194,8 +194,10 @@ func debug_output(info []byte) {
 //tao end
 
 func defaultMetadataDelayMs(dfsName string) int {
-	if dfsName == "glusterfs" || dfsName == "nfs" {
+	if dfsName == "glusterfs" {
 		return 10000
+	} else if dfsName == "nfs" {
+		return 15000
 	}
 	return 30000
 }

@@ -27,7 +27,7 @@ func TestDefaultMetadataDelayMs(t *testing.T) {
 	}{
 		{"hmdfs", 30000},
 		{"glusterfs", 10000},
-		{"nfs", 10000},
+		{"nfs", 15000},
 		{"", 30000},
 	}
 	for _, tc := range cases {
