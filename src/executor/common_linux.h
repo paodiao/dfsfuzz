@@ -372,11 +372,20 @@ static long syz_failure_down() {
 }
 
 static long syz_failure_up() {
-  char cmd[4096]; // dfs_setup_params (cids) can be long; quote it (spaces and ';')
-  snprintf(cmd, sizeof(cmd), "/root/%s-node-up.sh %s \"%s\" %lld 2>&1", dfs_name, init_ip,
-           dfs_setup_params, executor_index);
+  char cmd[4096];
+  // HMDFS params contain cids with spaces and ';' (separator), so they must
+  // stay quoted. GlusterFS/NFS scripts take the params as separate argv
+  // fields (start_ip srv_cnt client_cnt mode [cur_idx]).
+  if (!strcmp(dfs_name, "hmdfs")) {
+    snprintf(cmd, sizeof(cmd),
+             "/root/%s-node-up.sh %s \"%s\" %lld 2>&1",
+             dfs_name, init_ip, dfs_setup_params, executor_index);
+  } else {
+    snprintf(cmd, sizeof(cmd),
+             "/root/%s-node-up.sh %s %s %lld 2>&1",
+             dfs_name, init_ip, dfs_setup_params, executor_index);
+  }
   debug_cmd(cmd);
-  // system(cmd);
   return 0;
 }
 #endif
