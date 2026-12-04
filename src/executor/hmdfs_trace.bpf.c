@@ -29,9 +29,11 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 
-/* vmlinux.h carries types but not macros; ATTR_SIZE gates ia_size in setattr. */
+/* vmlinux.h carries types but not macros; ATTR_SIZE gates ia_size in setattr.
+ * Linux 6.6 fs.h defines it as (1u << 3).  EIFuzz, Monarch and Horcrux use
+ * the same value so truncate ia_size is collected consistently. */
 #ifndef ATTR_SIZE
-#define ATTR_SIZE (1 << 10)
+#define ATTR_SIZE (1u << 3)
 #endif
 /* O_APPEND from uapi/fcntl.h (not exported by vmlinux.h): an O_APPEND
  * write starts at EOF, not at the caller's file position. */
