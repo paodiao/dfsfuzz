@@ -216,6 +216,15 @@ volatile int g_netup_srv_fd = -1;   /* netup unix socket fd, closed by signal ha
 /* executor 的 syz_failure_net_up 通过此 unix socket 通知 agent 网络已恢复 */
 #define NETUP_SOCK_PATH "/tmp/hmdfs-netup.sock"
 
+/* Claim a listen fd for closing. The signal handler, the listener thread and
+ * cleanup_agent may all try to close the same fd during shutdown; an atomic
+ * exchange makes exactly one of them the owner, so the fd is never closed
+ * twice after its number has been recycled. Async-signal-safe.
+ */
+static int claim_listen_fd(volatile int *slot) {
+    return __atomic_exchange_n(slot, -1, __ATOMIC_ACQ_REL);
+}
+
 /* 互斥锁 */
 pthread_mutex_t g_connection_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_device_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -736,6 +745,18 @@ static int try_reconnect_node(remote_node *node) {
 
     pthread_mutex_lock(&g_device_mutex);
     node->connecting = 0;
+
+    /* cleanup_agent() runs after the netup listener is joined, but detached
+     * workers may still be in connect(). If shutdown started, or another path
+     * (e.g. an inbound connection) already installed a socket, drop this one
+     * instead of overwriting node->fd / re-registering with HMDFS. */
+    if (!g_running || node->fd != -1) {
+        if (remote_fd >= 0)
+            close(remote_fd);
+        pthread_mutex_unlock(&g_device_mutex);
+        return -1;
+    }
+
     if (remote_fd >= 0) {
         update_socket_param cmd;
         memset(&cmd, 0, sizeof(cmd));
@@ -794,7 +815,7 @@ void *netup_listener_thread_func(void *arg) {
     }
     chmod(NETUP_SOCK_PATH, 0666);
     listen(srv, 8);
-    g_netup_srv_fd = srv;
+    __atomic_store_n(&g_netup_srv_fd, srv, __ATOMIC_RELEASE);
     log_message(LOG_LEVEL_INFO, "netup listener started on %s", NETUP_SOCK_PATH);
 
     while (g_running) {
@@ -807,11 +828,17 @@ void *netup_listener_thread_func(void *arg) {
             usleep(10000);
             continue;
         }
+        if (!g_running) {
+            close(cfd);
+            break;
+        }
         char sig;
         int n = read(cfd, &sig, 1);
         close(cfd);
         if (n <= 0)
             continue;
+        if (!g_running)
+            break;
         log_message(LOG_LEVEL_INFO, "netup signal received, reconnecting offline nodes");
         for (int i = 0; i < g_config.node_count; i++) {
             remote_node *node = &g_config.nodes[i];
@@ -828,10 +855,11 @@ void *netup_listener_thread_func(void *arg) {
         }
     }
 
-    if (g_netup_srv_fd == srv) {   // signal handler may have closed it already
-        g_netup_srv_fd = -1;
-        close(srv);
-    }
+    /* The signal handler may have claimed it first to wake accept(); only the
+     * winner closes, so the fd number cannot be closed twice. */
+    int srv_to_close = claim_listen_fd(&g_netup_srv_fd);
+    if (srv_to_close >= 0)
+        close(srv_to_close);
     unlink(NETUP_SOCK_PATH);
     log_message(LOG_LEVEL_INFO, "netup listener stopped");
     return NULL;
@@ -1080,6 +1108,12 @@ void handle_new_connection(int client_fd, struct sockaddr_in *client_addr) {
         if(set_and_send_socket(client_fd, node) == 0) {
             node->fd = client_fd;
             update_device_status(node, DEVICE_STATUS_CONNECTED);
+        } else {
+            /* set_and_send_socket() already closed client_fd and the stale
+             * fd was dropped above; without this the node would stay
+             * CONNECTED with fd == -1 and neither connector nor netup
+             * would retry it. */
+            update_device_status(node, DEVICE_STATUS_OFFLINE);
         }
         //pthread_mutex_unlock(&g_device_mutex);
     }
@@ -1784,12 +1818,13 @@ void handle_signal(int sig) {
     ssize_t n_written __attribute__((unused)) =
         write(STDERR_FILENO, msg, sizeof(msg) - 1);
     g_running = 0;
-    if (g_netup_srv_fd >= 0) {
-        close(g_netup_srv_fd);   // wake netup_listener accept
-        g_netup_srv_fd = -1;     // avoid double close / stale fd reuse
-    }
-    if (g_server_fd >= 0)
-        close(g_server_fd);      // wake listener
+    /* netup listener blocks in accept(); closing its listen fd is the only
+     * reliable wakeup. The atomic claim guarantees a single close. */
+    int netup_fd = claim_listen_fd(&g_netup_srv_fd);
+    if (netup_fd >= 0)
+        close(netup_fd);
+    /* g_server_fd is owned by listener_thread_func: its select() has a 200ms
+     * timeout, so it notices g_running == 0 without a cross-thread close. */
 }
 
 
@@ -1800,35 +1835,43 @@ void cleanup_agent() {
     // 清理心跳检测线程
     //cleanup_heartbeat();
     
-    // 关闭服务器socket
-    if (g_server_fd >= 0) {
-        close(g_server_fd);
-        g_server_fd = -1;
-    }
+    // 关闭服务器socket（正常退出时 listener 已关闭；这里是早退兜底）
+    int srv_fd = claim_listen_fd(&g_server_fd);
+    if (srv_fd >= 0)
+        close(srv_fd);
     
     // 关闭所有客户端连接
     pthread_mutex_lock(&g_device_mutex);
     for (int i = 0; i < g_config.node_count; i++) {
-        if(g_config.nodes[i].fd != -1) {
-            close(g_config.nodes[i].fd);
-            g_config.nodes[i].fd = -1;
-            if(g_config.nodes[i].status == DEVICE_STATUS_CONNECTED) {
-                if(set_and_send_offline(&g_config.nodes[i]) == 0) {
-                    update_device_status(&g_config.nodes[i], DEVICE_STATUS_OFFLINE);
-                }
-            }
+        remote_node *node = &g_config.nodes[i];
+
+        /* 内核侧：CONNECTED 说明内核可能还持有该节点的 socket，先发
+         * OFFLINE，让 hmdfs_disconnect_node 做 shutdown + 有界等待。 */
+        if (node->status == DEVICE_STATUS_CONNECTED)
+            (void)set_and_send_offline(node);
+
+        /* 本地侧：agent 的 fd 是同一 socket 的另一个引用，OFFLINE 后仍需
+         * 自己释放。OFFLINE 失败（例如 node-down.sh 已 lazy umount）时
+         * shutdown/close 就是兜底。 */
+        if (node->fd >= 0) {
+            shutdown(node->fd, SHUT_RDWR);
+            close(node->fd);
+            node->fd = -1;
         }
+        update_device_status(node, DEVICE_STATUS_OFFLINE);
     }
     pthread_mutex_unlock(&g_device_mutex);
     
     // 清理inotify资源
     // cleanup_inotify();
     
-    // 关闭日志文件
+    // 关闭日志文件（与 log_message 的 log_mutex 同步，避免并发 fclose）
+    pthread_mutex_lock(&log_mutex);
     if (g_log_file) {
         fclose(g_log_file);
         g_log_file = NULL;
     }
+    pthread_mutex_unlock(&log_mutex);
     
     // 释放客户端数组
     /* if (g_connections) {
@@ -1840,12 +1883,14 @@ void cleanup_agent() {
 
 // 监听线程函数
 void *listener_thread_func(void *arg) {
-    // init_server_socket();
-    /* if (g_server_fd < 0) {
-        fprintf(stderr, "Failed to create listen socket\n");
+    // init_server_socket() leaves g_server_fd at -1 when local listening is
+    // disabled (local_port <= 0); there is nothing to accept in that case.
+    int srv_fd = g_server_fd;
+    if (srv_fd < 0) {
+        log_message(LOG_LEVEL_INFO, "Listener disabled (no listen socket)");
         return NULL;
-    } */
-    
+    }
+
     log_message(LOG_LEVEL_INFO, "Listener thread started, waiting for connections...");
 
     fd_set readfds;
@@ -1859,9 +1904,9 @@ void *listener_thread_func(void *arg) {
         struct timeval timeout = {0, 200000};  // 200毫秒超时
         
         FD_ZERO(&readfds);
-        FD_SET(g_server_fd, &readfds);
+        FD_SET(srv_fd, &readfds);
         
-        int ret = select(g_server_fd + 1, &readfds, NULL, NULL, &timeout);
+        int ret = select(srv_fd + 1, &readfds, NULL, NULL, &timeout);
         if (ret < 0) {
             if (errno == EINTR) continue;
             log_message(LOG_LEVEL_ERROR, "select LISTEN");
@@ -1873,9 +1918,9 @@ void *listener_thread_func(void *arg) {
             continue;
         }
         
-        if (FD_ISSET(g_server_fd, &readfds)) {
+        if (FD_ISSET(srv_fd, &readfds)) {
             pthread_mutex_lock(&g_device_mutex);
-            int client_fd = accept(g_server_fd, (struct sockaddr *)&client_addr, &addr_len);
+            int client_fd = accept(srv_fd, (struct sockaddr *)&client_addr, &addr_len);
             if (client_fd < 0) {
                 log_message(LOG_LEVEL_ERROR, "accept SOCK");
                 pthread_mutex_unlock(&g_device_mutex);
@@ -1886,7 +1931,10 @@ void *listener_thread_func(void *arg) {
         }
     }
     
-    close(g_server_fd);
+    // Exactly one of listener/signal/cleanup may close this fd.
+    srv_fd = claim_listen_fd(&g_server_fd);
+    if (srv_fd >= 0)
+        close(srv_fd);
     log_message(LOG_LEVEL_INFO, "Listener thread stopped");
     
     return NULL;
