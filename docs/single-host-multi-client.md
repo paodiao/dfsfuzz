@@ -1,0 +1,508 @@
+# 单机多 client / 多节点 DFS 配置记录
+
+> 日期：2026-11-30
+> 范围：`HorcruxSourceCode` 的单机 3-mount fuzzing，覆盖 GlusterFS、HMDFS、NFS。
+> 目标：在同一台 Linux 主机上，为每个 mount 提供独立的 client/peer 身份、
+> cache 和 open/lock/lease 状态，而不是三个 mount 共用一个 client。
+> 相关：`HorcruxSourceCode/restore/README.md`、
+> `HorcruxSourceCode/RUN_NFS_48H.md`、
+> `docs/glusterfs-config-and-scripts.md`、
+> `docs/executor-file-tree-restore.md`、
+> `docs/horcrux-feedback-measurement.md`（覆盖/DAG 采集设计，measurement only）。
+
+## 1. 术语和边界
+
+- **多 mount view**：三个 mount 指向同一 client/superblock，数据 cache、
+  attribute cache、lease、锁状态共享。oracle 可以比较三个路径，但它不是
+  三个 client。
+- **多 client**：每个 mount 有独立的 client 实例、cache、open/lock/lease
+  状态。server 端也能看到多个 client。
+- **多 node/peer**：协议层的独立 node/peer 身份。HMDFS 用 CID，
+  GlusterFS 用 brick/volume 拓扑，NFS 用 NFSv4 clientid。
+
+本文的“单机多节点”指**协议层独立身份**，不是把多台物理机压到一台机器上。
+它适合测 client cache 一致性、close-to-open、锁/delegation、复制/合并视图
+等路径，但不提供真实的主机/磁盘故障隔离。
+
+三个 DFS 的独立性和共享范围不同：
+
+- GlusterFS：三个 FUSE mount 是三个 client 进程，但读写同一个 replica 3
+  volume。
+- HMDFS：三个 mount 各有自己的本地 source 和 agent/CID，通过 `merge_view`
+  合并成分布式视图。
+- NFS：三个 mount 是同一个 nfsd/export 的三个 NFSv4 client。
+
+## 2. 对比表
+
+| DFS | 单机侧拓扑 | client/peer 身份 | 独立性来源 | 当前状态 |
+|---|---|---|---|---|
+| GlusterFS | 1 个 glusterd + 3 个本地 brick + replica 3 volume | 3 个 FUSE mount / 3 个 `glusterfs` client 进程 | 每个 mount 启动独立 `glusterfs` client 进程 | 单机拓扑已确认；正式 smoke 按检查项验证 |
+| HMDFS | 3 个本地 source + 3 个 `hmdfs_agent_local3` | 3 个 agent/CID + 3 个 HMDFS mount | 每个 agent/mount 独立 CID，独立 HMDFS device/superblock | `hmdfs_agent_local3` 已编译，restore dry-run 通过；真实三 agent 运行待验证 |
+| NFS | 1 个 nfsd + 1 个 export | 3 个 mount，连接 `127.0.0.2/3/4` | 3 个 `nfs_client` + 3 个 NFSv4 clientid/lease | 2026-11-30 已实测通过 |
+
+## 3. GlusterFS：1 glusterd + 3 brick + replica 3 + 3 FUSE mount
+
+### 3.1 拓扑
+
+不是三个独立 glusterd。单机只运行一个 `glusterd`，在同一个 trusted storage
+pool 里放三个本地 brick，创建一个 `replica 3` volume，然后从同一主机做三个
+FUSE mount。每个 FUSE mount 都有自己的 `glusterfs` client 进程和缓存。
+
+### 3.2 创建 volume
+
+brick 目录必须存在且为空。示例：
+
+```bash
+sudo systemctl enable --now glusterd
+
+sudo mkdir -p /bricks/gfs1 /bricks/gfs2 /bricks/gfs3
+
+# brick host 不能是 127.0.0.1，gluster volume create 会拒绝；
+# 取主网卡第一个地址；多网卡或为空时手动改成可达的非回环 IP。
+BRICK_HOST=$(hostname -I | awk '{print $1}')
+
+sudo gluster volume create test-volume replica 3 \
+  "$BRICK_HOST":/bricks/gfs1 \
+  "$BRICK_HOST":/bricks/gfs2 \
+  "$BRICK_HOST":/bricks/gfs3 force
+
+sudo gluster volume start test-volume
+```
+
+`force` 是因为三个 brick 都在同一台主机；真实多机部署通常不需要。
+brick host 必须是非回环 hostname/IP；下面的 FUSE mount 仍可使用
+`127.0.0.1`。
+
+### 3.3 三个 FUSE client
+
+```bash
+sudo mkdir -p /mnt/gfsA /mnt/gfsB /mnt/gfsC
+
+sudo mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsA
+sudo mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsB
+sudo mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsC
+```
+
+验证：
+
+```bash
+gluster volume info test-volume
+gluster volume status
+mount | grep gfs
+ps -ef | grep '[g]lusterfs'
+```
+
+期望：
+
+- `gluster volume info`：`Type: Replicate`，`Number of Bricks: 1 x 3`。
+- `gluster volume status`：三个 brick 都是 `Online`。
+- `mount | grep gfs`：三个 FUSE mount。
+- `ps -ef | grep '[g]lusterfs'`：能看到多个 client/brick 进程；
+  三个 mount 各自有独立的 client 上下文。
+
+### 3.4 ucov 池、角色和 per-mount FIFO（feedback 必需）
+
+只有 GlusterFS 且启用 `--collect-feedback` 时需要；HMDFS/NFS 不使用 libucov。
+顺序必须固定为：
+
+```text
+native/ucov/bootstrap.py
+  -> systemctl start glusterd   （UCOV_ROLE=server）
+  -> gluster volume start
+  -> 3 个 mount                 （各自 UCOV_SPEC_FIFO）
+  -> fuzzer
+```
+
+1. 先停 glusterd、卸载三个 mount，再创建池：
+
+```bash
+sudo python3 HorcruxSourceCode/native/ucov/bootstrap.py
+```
+
+它创建 210 个 server area、16 个 client area、`/root/areas`、
+`/root/areas-collect`、`/root/shmID-tid-A/B/C` 和
+`/root/horcrux-ucov-pool.json`。池大小由 libucov 固定（210/16/256 KiB），
+`--spec-fifos` 至少 3 条且不能重复。池只能由 bootstrap 创建，fuzzer 只
+attach；`--reset` 会删除旧 shm/FIFO 后重建，必须在 glusterd 停止时执行。
+
+2. glusterd 用 server 角色启动，brick 继承同一环境：
+
+```bash
+sudo mkdir -p /etc/systemd/system/glusterd.service.d
+printf '[Service]\nEnvironment=UCOV_ROLE=server\n' | \
+  sudo tee /etc/systemd/system/glusterd.service.d/ucov-role.conf
+sudo systemctl daemon-reload
+sudo systemctl start glusterd
+```
+
+3. 每个 mount 使用自己的 FIFO，并显式去掉 server 角色：
+
+```bash
+sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-A \
+  mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsA
+sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-B \
+  mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsB
+sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-C \
+  mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsC
+```
+
+4. 验证：
+
+```bash
+ipcs -m | grep 262144 | wc -l        # 226
+tr '\0' '\n' < /proc/<brick-pid>/environ | grep UCOV_ROLE=server
+tr '\0' '\n' < /proc/<fuse-pid>/environ  | grep UCOV_SPEC_FIFO
+tr '\0' '\n' < /proc/<fuse-pid>/environ  | grep UCOV_ROLE=server  # 应无输出
+grep -c SYSV /proc/<fuzzer-pid>/maps     # 226（210 server + 16 client）
+grep -c SYSV /proc/<fuse-pid>/maps       # 16 个 client area
+```
+
+FIFO 读完即关闭，所以不要用 `/proc/<fuse-pid>/fd` 判断映射；用 environ
+和 `maps`。池缺失或损坏时 `FeedbackSession` 直接 `RuntimeError`，不会以
+0 覆盖率继续。每个通过一致性检查的轮次应留下非空的
+`clientN.ucov.jsonl` 和 `server.ucov.jsonl`。构建和部署细节见
+`HorcruxSourceCode/native/ucov/README.md`。
+
+### 3.5 fuzzer 路径和 restore
+
+示例：
+
+```text
+/mnt/gfsA/test_dfs_fuzzer
+/mnt/gfsB/test_dfs_fuzzer
+/mnt/gfsC/test_dfs_fuzzer
+```
+
+三个 mount 是同一个 volume，所以初始树只需要通过任意一个 mount 写入一次。
+`restore_glusterfs.sh` 仍然只对第一个 `HORCRUX_MOUNTS` 做一次 client-side
+逻辑恢复：
+
+```text
+find "$TOP" -mindepth 1 -delete
+rsync -a --numeric-ids --delete "$GLUSTER_BASELINE/" "$TOP/"
+sync
+```
+
+它不 unmount、不停止/启动 volume、不直接写 server brick。因为三个 mount
+指向同一个 volume，一次逻辑恢复会让另外两个 view 也看到恢复后的树。
+
+### 3.6 注意
+
+- 三个 brick 在同一台机器上，不构成真实主机/磁盘故障域。
+- 不要启动三个 glusterd；单机方案是一个 glusterd 管理三个本地 brick。
+- 正规恢复不要重启 glusterd/volume；只有 failure/crash 场景才使用
+  `glusterfs-node-down.sh` / `glusterfs-node-up.sh`。
+- 多 VM 3-3 方案见 `docs/glusterfs-config-and-scripts.md`；本文只记录
+  单机 3-brick/3-FUSE 的变体。
+
+## 4. HMDFS：3 source + 3 local3 agent + 3 mount
+
+### 4.1 拓扑
+
+每个 mount 使用自己的本地 source 和独立的 `hmdfs_agent_local3`。三个 agent
+共享 `127.0.0.1`，但监听不同端口，并使用不同 CID。HMDFS 以 CID 识别 peer，
+所以 HMDFS 层能形成三个独立 peer/device；每个 mount 的 `merge_view` 是
+挂载后自动生成的分布式根目录。
+
+原始 `hmdfs_agent.c` 保持给跨 VM 使用；单机必须使用 `hmdfs_agent_local3`。
+
+### 4.2 restore.conf 关键项
+
+```bash
+HMDFS_NODE_NUM=3
+HMDFS_INIT_IP="127.0.0.1"
+
+HMDFS_AGENT_BIN="/path/to/hmdfs_agent_local3"
+HMDFS_AGENT_PATTERN="hmdfs_agent_local3"
+HMDFS_AGENT_SAME_IP=1
+HMDFS_AGENT_BASE_PORT=12345
+HMDFS_AGENT_PORT=12345
+
+HMDFS_CIDS="<cid0>;<cid1>;<cid2>"
+
+HMDFS_AGENT_MOUNTS=(
+  "/mnt/hmdfs/100/non_account"
+  "/mnt/hmdfs/101/non_account"
+  "/mnt/hmdfs/102/non_account"
+)
+
+HMDFS_SOURCES=(
+  "/data/service/el2/100/non_account"
+  "/data/service/el2/101/non_account"
+  "/data/service/el2/102/non_account"
+)
+
+HMDFS_CACHES=(
+  "/var/cache/hmdfs/100"
+  "/var/cache/hmdfs/101"
+  "/var/cache/hmdfs/102"
+)
+
+HMDFS_BASELINES=(
+  "/home/baseline/hmdfs/100"
+  "/home/baseline/hmdfs/101"
+  "/home/baseline/hmdfs/102"
+)
+```
+
+`HORCRUX_MOUNTS` 是 fuzzer 的 TOP，不是 restore 的挂载根：
+
+```bash
+--mounts /mnt/hmdfs/100/non_account/merge_view \
+         /mnt/hmdfs/101/non_account/merge_view \
+         /mnt/hmdfs/102/non_account/merge_view
+```
+
+不要在 `merge_view` 下再套 `test_dfs_fuzzer`。`merge_view` 由 HMDFS
+挂载自动生成，restore 不会 mkdir/rm/rsync 它。
+
+如果使用 `--initial-tree horcrux`（或依赖 cleanup guard），fuzzer 的
+`--top-marker` 必须与 TOP 匹配：HMDFS 用 `--top-marker merge_view`，默认的
+`test_dfs_fuzzer` 不匹配 `merge_view`。`--initial-tree generated` 不需要该
+marker。
+
+### 4.3 挂载和 agent
+
+restore 对每个节点执行：
+
+```bash
+mount -t hmdfs \
+  -o "merge,local_dst=${mnt},cache_dir=${cache}" \
+  "$src" "$mnt"
+
+hmdfs_agent_local3 \
+  node_num=3 \
+  init_ip=127.0.0.1 \
+  local_idx="$i" \
+  cids="$HMDFS_CIDS" \
+  same_ip=1 \
+  base_port=12345 \
+  mount_point="$mnt" \
+  log_file="$log"
+```
+
+`mount_point` 是挂载根，不是 `merge_view`。agent `i` 监听
+`base_port + i`，并连接其他 agent 的 `base_port + i` 端口。
+
+### 4.4 验证
+
+```bash
+ss -ltnp | grep -E ':12345|:12346|:12347'
+```
+
+每个 agent 日志应出现 CID hello / CID match；每个挂载根下应有：
+
+```bash
+ls "$mnt/device_view"
+ls "$mnt/merge_view"
+```
+
+创建文件后，通过另一个 mount 的 `merge_view` 读取，应能看到合并后的视图。
+真实运行前还要确认 `HMDFS_AGENT_SAME_IP=1` 时 binary 和 pattern 都包含
+`local3`，否则 restore 会直接失败，避免原 agent 忽略
+`same_ip`/`base_port`。
+
+HMDFS `merge_view` 的 rename 只支持同目录；跨目录 rename 返回 `EPERM`。
+fuzzer 对 HMDFS 的 rename 目标会保持在 source 目录，GlusterFS/NFS 则
+保留跨目录 rename。
+
+### 4.5 restore
+
+`restore_hmdfs.sh` 会：
+
+1. 停止匹配 `HMDFS_AGENT_PATTERN` 的 agent；
+2. unmount `HMDFS_AGENT_MOUNTS`；
+3. rsync `HMDFS_BASELINES -> HMDFS_SOURCES`；
+4. 重新 mount；
+5. 用 `same_ip=1 base_port=...` 启动三个 `hmdfs_agent_local3`；
+6. 按 pattern + `local_idx` 等待 agent 就绪。
+
+它只 unmount/remount 挂载根，不 unmount `merge_view`。
+
+## 5. NFS：1 nfsd + 1 export + 3 个 NFSv4 client
+
+### 5.1 拓扑
+
+单机仍然是 1 个 nfsd 和 1 个 export。关键是让三个 mount 使用不同的
+`nfs_client`：不同 loopback server address，加上每个 mount 独立的 UTS
+hostname，使 NFSv4 的 `co_ownerid` 不同。
+
+已验证的挂载方式：
+
+```bash
+mkdir -p /mnt/nfsA /mnt/nfsB /mnt/nfsC
+
+unshare --uts sh -c \
+  'hostname nfsA; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.2:/ /mnt/nfsA'
+
+unshare --uts sh -c \
+  'hostname nfsB; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.3:/ /mnt/nfsB'
+
+unshare --uts sh -c \
+  'hostname nfsC; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.4:/ /mnt/nfsC'
+```
+
+如果已有旧的 `127.0.0.1` 三个 mount，先停 fuzzer 并卸载旧 mount，再执行
+上面的命令；旧 mount 会共用同一个 `nfs_client`。
+
+`unshare --uts` 只切 UTS namespace，不切 mount namespace，所以 mount 仍然
+出现在 host mount namespace，fuzzer 可以直接访问。不要用
+`ip netns exec` 来做这件事：它会额外创建临时 mount namespace，mount 会留在
+临时 namespace 里。
+
+### 5.2 验证
+
+client 侧：
+
+```bash
+cat /proc/fs/nfsfs/servers
+grep nfs /proc/self/mountinfo
+```
+
+期望三条新的 `v4` 记录，server 地址分别是 `127.0.0.2/3/4`，mountinfo 里
+`addr=` 也是这三个地址。
+
+server 侧：
+
+```bash
+for d in /proc/fs/nfsd/clients/*; do
+  echo "== $d"
+  grep -E '^(clientid|name):' "$d/info"
+done
+```
+
+期望三个不同 `clientid`，name 类似：
+
+```text
+name: "Linux NFSv4.2 nfsA"
+name: "Linux NFSv4.2 nfsB"
+name: "Linux NFSv4.2 nfsC"
+```
+
+跨 client 读写：
+
+```bash
+echo hello > /mnt/nfsA/foo
+cat /mnt/nfsB/foo
+```
+
+`clientaddr=127.0.0.1` 是 callback 地址，不代表三个 mount 共用一个 client。
+NFSv4.1/4.2 的 callback 走 session backchannel；server 端 `address` 里的
+`127.0.0.1:port` 是客户端源端口，真正区分 client 的是 `clientid` 和 name。
+
+### 5.3 前置条件
+
+- nfsd 监听通配地址 2049：
+
+  ```bash
+  cat /proc/fs/nfsd/portlist
+  ss -ltn | grep ':2049'
+  ```
+
+  需要看到 `0.0.0.0:2049` 或 `*:2049`；如果只绑 `127.0.0.1:2049`，
+  `127.0.0.2/3/4` 连不上。
+
+- NFSv4.2 只需要 2049，不需要 rpcbind、rpc.statd、mountd 或 lockd。
+  客户端工具包要安装（Debian/Ubuntu：`nfs-common`；RHEL/CentOS：
+  `nfs-utils`），它提供 `mount.nfs`/`nfsidmap`，但
+  `nfs-common`/`rpc-statd` 服务不是 v4.2 mount 的前置条件。
+
+- 如果系统没有 `unshare`，安装 util-linux；如果 `hostname` 命令缺失，
+  安装 hostname 包。
+
+### 5.4 为什么 `nosharecache` 不够
+
+`nfs(5)` 的 `nosharecache` 只让每个 mount 拥有独立的 data/attribute cache；
+`nfs_client`、NFSv4 clientid 和 lease 仍然共享。它适合做 cache 不一致的
+局部实验，但不算三个独立 client。本文用不同 server address + 独立 UTS
+hostname 来拆 `nfs_client` 和 `co_ownerid`。
+
+### 5.5 备选方案
+
+- **NFSv4.0**：默认 `nomigration` 的 nonuniform `co_ownerid` 包含 server
+  address，所以三个不同 loopback server address 即可得到三个 client，
+  不需要 UTS。代价是协议降到 4.0。
+- **network namespace**：3 个 netns + veth，每个 netns 写唯一
+  `/sys/fs/nfs/net/nfs_client/identifier`，用 `nsenter --net=... mount`
+  挂载（不要用 `ip netns exec`）。这是更重的“真三 client”方案，适合
+  需要不同源 IP 的场景。
+
+### 5.6 restore
+
+`restore_nfs.sh` 仍然只恢复 **server-side export directory**：
+
+```bash
+find "$NFS_EXPORT_TOP" -mindepth 1 -delete
+rsync -a --numeric-ids --delete "$NFS_BASELINE/" "$NFS_EXPORT_TOP/"
+sync
+```
+
+它不 unmount client，不重启 nfsd，也不重建三个 client。三个 client 在
+restore 后继续使用原来的 superblock/clientid，通过 server export 看到
+恢复后的树。
+
+当前示例使用 `actimeo=0,noac`，方便 15 s restore settle；它会屏蔽
+attribute cache 类问题。如果要专门打 cache 一致性，需要放宽挂载参数并
+相应增大 settle。
+
+## 6. fuzzer 和 restore 对照
+
+| DFS | fuzzer `--mounts` | restore | unmount client |
+|---|---|---|---|
+| GlusterFS | `/mnt/gfsA/B/C/test_dfs_fuzzer` | `restore_glusterfs.sh` | 否 |
+| HMDFS | `<HMDFS_AGENT_MOUNTS[i]>/merge_view` | `restore_hmdfs.sh` | 是，unmount/remount |
+| NFS | `/mnt/nfsA/B/C/test_dfs_fuzzer` | `restore_nfs.sh` | 否 |
+
+三个 restore 脚本都不需要为了多 client 修改：
+
+- GlusterFS：一次 client-side 逻辑恢复，三个 mount 看到同一个 volume。
+- HMDFS：停/起三个 agent，unmount/remount 三个挂载根，rsync 三个 source。
+- NFS：只恢复 server export，不动 client。
+
+## 7. 验证清单
+
+### GlusterFS
+
+```bash
+gluster volume info test-volume
+gluster volume status
+mount | grep gfs
+ps -ef | grep '[g]lusterfs'
+```
+
+确认 `replica 3`、三个 brick Online、三个 FUSE mount、独立 client 进程。
+
+### HMDFS
+
+```bash
+ss -ltnp | grep -E ':12345|:12346|:12347'
+ls <mount>/device_view
+ls <mount>/merge_view
+```
+
+确认三个端口、三个 agent 日志中的 CID hello/match、每个 mount 的
+`device_view/<cid>` 和跨 mount 的 `merge_view` 可见性。
+
+### NFS
+
+```bash
+cat /proc/fs/nfsfs/servers
+for d in /proc/fs/nfsd/clients/*; do grep -E '^(clientid|name):' "$d/info"; done
+grep nfs /proc/self/mountinfo
+```
+
+确认三条 `v4` client、三个不同 clientid/name、三个不同 `addr=`，并做一次
+跨 mount 读写。
+
+## 8. 已知限制
+
+- 单机方案不提供物理主机/磁盘故障隔离；它提供的是协议层独立 client/peer。
+- GlusterFS 的三个 brick 在同一台机器上，replica 3 的故障域仍然是单机。
+- HMDFS 单机必须三个 agent 都用 `hmdfs_agent_local3`；它和原
+  `hmdfs_agent` 的 CID hello 不兼容。原 agent 留给跨 VM。
+- NFS 三个 client 的源 IP 都是 `127.0.0.1`，靠 NFSv4 clientid 区分；
+  不要用 NFSv3 的 NLM 行为来推断这个设置。
+- `actimeo=0,noac` 会降低 attribute cache 相关 bug 的暴露；统计时要注明
+  挂载参数。
+- 旧 NFS 48h 记录使用的是三个共享 client 的 `127.0.0.1` mount；新三 client
+  设置的结果不能和旧结果直接混在一起。
