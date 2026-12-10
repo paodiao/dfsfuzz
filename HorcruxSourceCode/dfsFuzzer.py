@@ -21,26 +21,42 @@
 
 import codecs
 import copy
+import ctypes
 import errno
+import json
 import logging
 import math
 import os
 import signal
 import os.path
 import random
+import re
+import shutil
 import socket
 import sys
 import threading
 import time
+import traceback
 import multiprocessing
 import string
 from os.path import exists, join
 from shutil import rmtree
-from oracle import *
-from fileTree import *
+
+from config import FILE_SIZES_KB, FILE_SIZE_WEIGHTS, Config, parse_args
+from oracle import check_ceph_oracle
+from oracle_generic import check_round
+from run_utils import (DriverLog, diff_signature, print_dry_run, record_bug,
+                       run_restore, write_json)
+from tree_state import TreeState
+from fileTree import FileTree
 import stat
-import commands
-from commands_map import *
+from commands import (Ano, Relation, Command, configure_commands,
+                      get_commands, generate_root_command)
+from commands_map import CommandMap
+from feedback.callrecorder import CallRecorder
+from feedback.kcov import KcovSampler
+from feedback.session import FeedbackSession
+from feedback.ucov import UcovClient
 
 from sync_files import ensure_deleted, ensure_dir_exists, touch
 
@@ -293,6 +309,8 @@ class Eris:
     # a file size distribution type that results in a few files much larger
     # than the mean and mostly files much smaller than the mean
     fsdistr_random_exponential = 0
+    # weighted distribution (same shape as generate_test_files.py)
+    fsdistr_weighted = 1
 
     # multiply mean size by this to get max file size
 
@@ -337,20 +355,22 @@ class Eris:
             self.generated_dirs.append(dirname)
 
     def delete_generated_dirs(self, dirname):
-        if dirname in self.generated_dirs:
-            self.generated_dirs.remove(dirname)
-            # We also need to remove all the sub dirs and the files in that dir
-            self.remove_sub_dir(dirname)
- 
-    def remove_sub_dir(self,start_dir):
-        dir_res = os.listdir(start_dir)
-        for path in dir_res:
-            temp_path = start_dir + '/' + path
-            if os.path.isfile(temp_path):
-                self.delete_generated_files(temp_path)
-            if os.path.isdir(temp_path):
-                self.delete_generated_dirs(temp_path)
-                self.remove_sub_dir(temp_path)
+        # Forget the directory and every descendant without touching the
+        # file system: the directory may already have been removed by
+        # another client, and the original os.listdir() call could raise.
+        prefix = dirname.rstrip("/") + "/"
+        self.generated_dirs = [
+            item for item in self.generated_dirs
+            if item != dirname and not item.startswith(prefix)
+        ]
+        self.generated_files = [
+            item for item in self.generated_files
+            if item != dirname and not item.startswith(prefix)
+        ]
+
+    def remove_sub_dir(self, start_dir):
+        # Compatibility shim; no file-system access.
+        self.delete_generated_dirs(start_dir)
 
     def clear_generated_dirs(self):
         self.generated_dirs = []
@@ -380,14 +400,15 @@ class Eris:
         # all threads share same directory
         self.is_shared_dir = False
 
+        # selected by configure_commands()/Fuzzer.setUp(); used by
+        # DFS-specific path rules such as HMDFS same-directory rename.
+        self.dfs_type = None
+
         # file operation type, default idempotent
         self.opname = "cleanup"
 
         # how many files accessed, default = quick test
         self.iterations = 200
-
-        # top of directory tree, default always exists on local fs
-        top = join(self.tmp_dir, "smf")
 
         # file that tells thread when to start running
         self.starting_gate = None
@@ -474,12 +495,6 @@ class Eris:
         # create directories as needed
         self.dirs_on_demand = False
 
-        # for internal use only
-
-        # self.set_top([top])
-
-        # self.file_tree = FileTree(top)
-
         # logging level, default is just informational, warning or error
         self.log_level = logging.INFO
 
@@ -496,6 +511,24 @@ class Eris:
         # default to different sequence every time
         self.randstate = random.Random()
 
+        # Per-instance generated-path tracking (the original class-level
+        # lists were shared by every Eris instance).
+        self.generated_files = []
+        self.generated_dirs = []
+
+        # File-size distribution and hard cap for append.
+        self.file_sizes_kb = list(FILE_SIZES_KB)
+        self.file_size_weights = list(FILE_SIZE_WEIGHTS)
+        self.max_file_size_cap_kb = 0
+        self.last_file_size_kb = 0
+
+        # Delay after each create/mkdir/link operation.  The original
+        # hardcoded value was 1 second; keep it as the default.
+        self.op_delay_sec = 1.0
+
+        # Safety marker used by cleanup.  An empty string disables it.
+        self.top_marker = "test_dfs_fuzzer"
+
         # number of hosts/pods in test, default is 1 smallfile host/pod
         self.total_hosts = 1
 
@@ -509,8 +542,8 @@ class Eris:
     # FIXME: should be converted to dictionary and output in JSON
     # convert object to string for logging, etc.
 
-    def reset_tree(self, new_path):
-        self.file_tree = FileTree(new_path)
+    def reset_tree(self, new_path, runtime_tree=None):
+        self.file_tree = FileTree(new_path, runtime_tree)
 
     def __str__(self):
         s = " opname=" + self.opname
@@ -840,9 +873,27 @@ class Eris:
                     )
         self.randstate.seed(thread_seed)
 
-    def get_next_file_size(self):
-        next_size = self.total_sz_kb
+    def max_file_size_kb(self):
+        if self.filesize_distr == self.fsdistr_weighted:
+            return max(self.file_sizes_kb) if self.file_sizes_kb else 0
         if self.filesize_distr == self.fsdistr_random_exponential:
+            return int(self.total_sz_kb * self.random_size_limit)
+        return int(self.total_sz_kb)
+
+    def mean_file_size_kb(self):
+        if self.filesize_distr == self.fsdistr_weighted:
+            total_weight = sum(self.file_size_weights)
+            if total_weight <= 0:
+                return 0
+            return sum(size * weight for size, weight in
+                       zip(self.file_sizes_kb, self.file_size_weights)) / float(total_weight)
+        return int(self.total_sz_kb)
+
+    def get_next_file_size(self):
+        if self.filesize_distr == self.fsdistr_weighted:
+            next_size = self.randstate.choices(
+                self.file_sizes_kb, weights=self.file_size_weights, k=1)[0]
+        elif self.filesize_distr == self.fsdistr_random_exponential:
             next_size = max(
                 1,
                 min(
@@ -854,6 +905,9 @@ class Eris:
                 self.log.debug("rnd expn file size %d KB" % next_size)
             else:
                 self.log.debug("fixed file size %d KB" % next_size)
+        else:
+            next_size = self.total_sz_kb
+        self.last_file_size_kb = next_size
         return next_size
 
     def get_file_size(self, filename):
@@ -1121,11 +1175,8 @@ class Eris:
         # determine max record size of I/Os
 
         total_space_kb = self.record_sz_kb
-        if self.record_sz_kb == 0:
-            if self.filesize_distr != self.fsdistr_fixed:
-                total_space_kb = self.total_sz_kb * self.random_size_limit
-            else:
-                total_space_kb = self.total_sz_kb
+        if total_space_kb == 0:
+            total_space_kb = self.max_file_size_kb()
 
         total_space = total_space_kb * self.BYTES_PER_KB
         if total_space > Eris.biggest_buf_size:
@@ -1168,7 +1219,7 @@ class Eris:
     def get_record_size_to_use(self):
         rszkb = self.record_sz_kb
         if rszkb == 0:
-            rszkb = self.total_sz_kb
+            rszkb = self.max_file_size_kb()
         if rszkb > Eris.biggest_buf_size // self.BYTES_PER_KB:
             rszkb = Eris.biggest_buf_size // self.BYTES_PER_KB
         return rszkb
@@ -1237,7 +1288,7 @@ class Eris:
         fd = -1
         try:
             fd = os.open(fn, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY)
-            time.sleep(1)
+            time.sleep(self.op_delay_sec)
             self.add_generated_files(fn)
             self.log.info(
                 "COMMAND: fd = os.open(%s,os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY)"
@@ -1247,14 +1298,16 @@ class Eris:
                 self.log.error("failed to open file %s" % fn)
                 raise MFRdWrExc(self.opname, self.filenum, 0, 0)
             remaining_kb = self.get_next_file_size()
-            self.prepare_buf()
             rszkb = self.get_record_size_to_use()
             while remaining_kb > 0:
                 next_kb = min(rszkb, remaining_kb)
                 rszbytes = next_kb * self.BYTES_PER_KB
-                written = os.write(fd, self.buf[0:rszbytes])
+                # Per-file random content: identical deterministic buffers
+                # would make the CRC comparison blind to content corruption.
+                data = os.urandom(rszbytes)
+                written = os.write(fd, data)
                 self.log.info(
-                    "COMMAND: os.write(fd, self.buf[0:%d])"
+                    "COMMAND: os.write(fd, <random %d bytes>)"
                     % rszbytes
                 )
                 if written != rszbytes:
@@ -1281,13 +1334,13 @@ class Eris:
         dir_name = opRands[0]
         self.op_starttime()
         try:
-            self.add_generated_dirs(dir)
+            self.add_generated_dirs(dir_name)
             os.mkdir(dir_name)
             self.log.info(
                 "COMMAND: os.mkdir(%s)"
-                % dir
+                % dir_name
             )
-            time.sleep(1)
+            time.sleep(self.op_delay_sec)
         # except OSError as e:
         #     if e.errno == errno.ENOENT and self.dirs_on_demand:
         #         os.makedirs(os.path.dirname(dir))
@@ -1297,18 +1350,44 @@ class Eris:
         finally:
             self.op_endtime(self.opname)
 
+    def _is_under_top(self, path):
+        if not getattr(self, "top_dirs", None):
+            return False
+        target = os.path.normpath(path)
+        for top in self.top_dirs:
+            top = os.path.normpath(top)
+            if target == top or target.startswith(top + os.sep):
+                return True
+        return False
+
+    def _remove_path(self, path):
+        # Preserve the original "rm -rf" semantics: remove files, symlinks
+        # and non-empty directories, but only below the configured top.
+        if os.path.islink(path) or os.path.isfile(path):
+            os.unlink(path)
+        elif os.path.isdir(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.unlink(path)
+        else:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+
     def do_rmdir(self, opRands):
         # dir = self.mk_file_nm(self.src_dirs) + ".d"
         # dir = self.random_choose_a_dir()
         dir = opRands[0]
         self.op_starttime()
+        if (not self._is_under_top(dir) or
+                os.path.normpath(dir) == os.path.normpath(self.top_dirs[0])):
+            self.log.error("rmdir refused outside top: %s" % dir)
+            self.op_endtime(self.opname)
+            return
+        self._remove_path(dir)
         self.delete_generated_dirs(dir)
-        if "test_dfs_fuzzer" in dir:
-            os.system("rm -rf " + dir)
-            self.log.info(
-                "COMMAND: os.rmdir(%s)"
-                % dir
-            )
+        self.log.info(
+            "COMMAND: remove(%s)"
+            % dir
+        )
         self.op_endtime(self.opname)
 
     def do_symlink(self, opRands):
@@ -1319,7 +1398,7 @@ class Eris:
         fn2 = opRands[1]
         self.op_starttime()
         os.symlink(fn, fn2)
-        time.sleep(1)
+        time.sleep(self.op_delay_sec)
         # self.add_generated_files(fn2)
         self.log.info(
             "COMMAND: os.symlink(%s, %s)"
@@ -1335,7 +1414,7 @@ class Eris:
         fn2 = opRands[1]
         self.op_starttime()
         os.link(fn, fn2)
-        time.sleep(1)
+        time.sleep(self.op_delay_sec)
         # self.add_generated_files(fn2)
         self.log.info(
             "COMMAND: os.link(%s, %s)"
@@ -1347,8 +1426,15 @@ class Eris:
         # fn = self.mk_file_nm(self.src_dirs)
         fn = opRands[0]
         self.op_starttime()
-        list_of_mode = [stat.S_ISUID,stat.S_ISGID,stat.S_ENFMT,stat.S_ISVTX,stat.S_IREAD,stat.S_IWRITE,stat.S_IEXEC,stat.S_IRWXU,stat.S_IRUSR,stat.S_IWUSR,stat.S_IXUSR,stat.S_IRWXG,stat.S_IRGRP,stat.S_IWGRP,stat.S_IXGRP,stat.S_IRWXO,stat.S_IROTH,stat.S_IWOTH,stat.S_IXOTH]
-        selected_mode = random.choice(list_of_mode)
+        # Same mode set as the original, minus stat.S_ENFMT (not defined
+        # on every Python build).
+        list_of_mode = [stat.S_ISUID, stat.S_ISGID, stat.S_ISVTX,
+                        stat.S_IREAD, stat.S_IWRITE, stat.S_IEXEC,
+                        stat.S_IRWXU, stat.S_IRUSR, stat.S_IWUSR,
+                        stat.S_IXUSR, stat.S_IRWXG, stat.S_IRGRP,
+                        stat.S_IWGRP, stat.S_IXGRP, stat.S_IRWXO,
+                        stat.S_IROTH, stat.S_IWOTH, stat.S_IXOTH]
+        selected_mode = self.randstate.choice(list_of_mode)
         # os.chmod(fn, 0o646)
         os.chmod(fn, selected_mode)
         self.log.info(
@@ -1393,15 +1479,25 @@ class Eris:
                     "COMMAND: os.lseek(fd, 0, os.SEEK_END)"
                 )
             remaining_kb = self.get_next_file_size()
-            # print("Next file's size is:", remaining_kb)
-            self.prepare_buf()
+            # Cap append growth so a 48h run cannot fill the volume.
+            if append and self.max_file_size_cap_kb > 0:
+                current_kb = self.get_file_size(fn) // self.BYTES_PER_KB
+                allowed_kb = self.max_file_size_cap_kb - current_kb
+                if allowed_kb <= 0:
+                    self.log.info(
+                        "append skipped: %s reached cap %d KB"
+                        % (fn, self.max_file_size_cap_kb))
+                    remaining_kb = 0
+                else:
+                    remaining_kb = min(remaining_kb, allowed_kb)
             rszkb = self.get_record_size_to_use()
             while remaining_kb > 0:
                 next_kb = min(remaining_kb, rszkb)
                 rszbytes = next_kb * self.BYTES_PER_KB
-                written = os.write(fd, self.buf[0:rszbytes])
+                data = os.urandom(rszbytes)
+                written = os.write(fd, data)
                 self.log.info(
-                    "COMMAND: os.write(fd, self.buf[0:%d])"
+                    "COMMAND: os.write(fd, <random %d bytes>)"
                     % rszbytes
                 )
                 self.rq += 1
@@ -1425,7 +1521,7 @@ class Eris:
 
     def do_read(self, opRands):
         # fn = self.mk_file_nm(self.src_dirs)
-        fn = self.opRands[0]
+        fn = opRands[0]
         # DEBUG:file p_cephclient-Standard-PC-i440FX-PIIX-1996_regtest_1_s_1687313576 read
         self.op_starttime()
         fd = -1
@@ -1499,8 +1595,8 @@ class Eris:
         dir = os.path.dirname(fn)
         common_dir = None
         for d in self.top_dirs:
-            if dir.startswith(d):
-                common_dir = dir[len(self.top_dirs[0]) :]
+            if dir == d or dir.startswith(d + os.sep):
+                common_dir = dir[len(d):]
                 break
         if not common_dir:
             raise SMFRunException(
@@ -1543,11 +1639,10 @@ class Eris:
     # if python supports it?
 
     def do_rename(self, opRands):
-        in_same_dir = self.dest_dirs == self.src_dirs
         fn1 = opRands[0]
         fn2 = opRands[1]
-        # if in_same_dir:
-        #     fn2 = fn2 + self.rename_suffix
+        if self.dfs_type == "hmdfs":
+            fn2 = hmdfs_same_dir_rename_target(fn1, fn2)
         self.op_starttime()
         os.rename(fn1, fn2)
         self.delete_generated_files(fn1)
@@ -1564,19 +1659,31 @@ class Eris:
     # unlike other ops, cleanup must always finish regardless of other threads
 
     def do_cleanup(self, opRands):
-        # print(self.dest_dirs[0])
-        # print(self.src_dirs[0])
-        print(self.top_dirs)
-        if "test_dfs_fuzzer" in self.top_dirs[0]:
-            os.system("rm -rf "+self.top_dirs[0]+"/*")
-            # os.system("rm -rf /mnt/mycephfs/test_dfs_fuzzer/invoke_logs-regtest.log")
+        top = self.top_dirs[0]
+        if self.top_marker and self.top_marker not in top:
+            self.log.error(
+                "cleanup refused: %s does not contain marker %r"
+                % (top, self.top_marker))
+            return
+        try:
+            with os.scandir(top) as iterator:
+                for entry in iterator:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            shutil.rmtree(entry.path)
+                        else:
+                            os.unlink(entry.path)
+                    except OSError as exc:
+                        # NFS sillyrename files may be busy; leave them
+                        # behind and let the oracle filter them.
+                        self.log.error("cleanup failed for %s: %s" % (entry.path, exc))
+        except OSError as exc:
+            self.log.error("cleanup failed for %s: %s" % (top, exc))
+            return
 
-            self.genrated_dirs = []
-            self.generated_files = []
-
-            self.log.info(
-                "COMMAND: cleanup"
-            )
+        self.generated_dirs = []
+        self.generated_files = []
+        self.log.info("COMMAND: cleanup %s" % top)
 
     def old_do_workload(self):
         self.reset()
@@ -1608,7 +1715,7 @@ class Eris:
             self.status = e.EINTR
         except OSError as e:
             self.status = e.errno
-            self.log.error("OSError status %d seen" % e.errno)
+            self.log.error("OSError status %s seen" % e.errno)
             self.log.exception(e)
         except MFRdWrExc as e:
             self.status = errno.EIO
@@ -1629,12 +1736,16 @@ class Eris:
 
     def do_workload(self,opRands, ano):
         self.start_log()
+        self.status = ok
         self.log.info("do_workload: " + str(self) + ", with the anomaly:" + ano.value)
-        # create_biggest_buf() depends on init_random_seed()
-        self.biggest_buf = self.create_biggest_buf(False)
-        if self.total_sz_kb > 0:
+        # Only read needs the deterministic buffer now; create/write use
+        # per-file random content.
+        if self.opname == "read":
+            self.biggest_buf = self.create_biggest_buf(False)
+        max_kb = self.max_file_size_kb()
+        if max_kb > 0:
             self.files_between_checks = max(
-                10, int(self.max_files_between_checks - self.total_sz_kb / 100)
+                10, int(self.max_files_between_checks - max_kb / 100)
             )
         try:
             self.start_time = time.time()
@@ -1650,7 +1761,7 @@ class Eris:
             self.status = e.EINTR
         except OSError as e:
             self.status = e.errno
-            self.log.error("OSError status %d seen" % e.errno)
+            self.log.error("OSError status %s seen" % e.errno)
             self.log.exception(e)
         except MFRdWrExc as e:
             self.status = errno.EIO
@@ -1660,8 +1771,6 @@ class Eris:
             self.save_rsptimes()
         if self.status != ok:
             self.log.error("invocation did not complete cleanly")
-        if self.filenum != self.iterations:
-            self.log.info("recorded throughput after " + str(self.filenum) + " files")
         self.log.info("finished %s" % self.opname)
         # this next call works fine with python 2.7
         # but not with python 2.6, why? do we need it?
@@ -1691,14 +1800,31 @@ class Eris:
 
 class Fuzzer():
     # run before every test
-    def setUp(self):
+    def setUp(self, config, client_idx):
         self.invok = Eris()
+        self.invok.dfs_type = config.dfs_type
         self.invok.opname = "create"
         self.invok.iterations = 1
         self.invok.files_per_dir = 5
         self.invok.dirs_per_dir = 2
-        self.invok.verbose = True
+        self.invok.verbose = config.verbose
         self.invok.finish_all_rq = True
+        self.invok.tid = "client%d" % client_idx
+        self.invok.tmp_dir = config.run_dir
+        self.invok.top_marker = config.top_marker
+        self.invok.op_delay_sec = config.per_op_delay_sec
+        self.invok.max_file_size_cap_kb = config.max_file_size_kb
+        self.invok.verify_read = False
+        self.invok.randstate.seed(config.seed + client_idx)
+        if config.filesize == "weighted":
+            self.invok.filesize_distr = Eris.fsdistr_weighted
+            self.invok.total_sz_kb = 0
+        elif config.filesize == "fixed":
+            self.invok.filesize_distr = Eris.fsdistr_fixed
+            self.invok.total_sz_kb = config.fixed_size_kb
+        else:
+            self.invok.filesize_distr = Eris.fsdistr_random_exponential
+            self.invok.total_sz_kb = config.exponential_mean_kb
 
     def deltree(self, topdir):
         if not os.path.exists(topdir):
@@ -1736,19 +1862,24 @@ class Fuzzer():
     def cleanup_files(self):
         self.runTest("cleanup",[])
 
-    def mk_files(self):
-        self.cleanup_files()
-        self.runTest("create")
-        lastfn = self.generated_files[-1]
-        self.assertTrue(exists(lastfn))
-        assert (
-            os.path.getsize(lastfn)
-            == self.invok.total_sz_kb * self.invok.BYTES_PER_KB
-        )
-
-    def reset_top(self,top):
+    def reset_top(self,top, runtime_tree):
         self.invok.set_top([top])
-        self.invok.reset_tree(top)
+        self.invok.reset_tree(top, runtime_tree)
+
+    def __getstate__(self):
+        # multiprocessing with the spawn start method would otherwise try
+        # to pickle an open logging.Logger and a 1MB buffer.
+        state = self.__dict__.copy()
+        invok = copy.copy(state.get("invok"))
+        if invok is not None:
+            invok.log = None
+            invok.biggest_buf = None
+            invok.buf = None
+            # Child processes only execute one operation; they never select
+            # paths, so the (potentially large) tree view is not needed.
+            invok.file_tree = None
+        state["invok"] = invok
+        return state
 
 ok = 0
 from commands import *
@@ -1797,25 +1928,164 @@ def generate_cur_program(command_num, program_pool):
     return res_program
 
 
+_PRCTL_LIBC = None
+_PR_SET_NAME = 15
+
+
+def _set_workload_comm(name: bytes = b"horcrux-cli") -> None:
+    """Set the current child thread's comm for the HMDFS/NFS BPF filters."""
+    global _PRCTL_LIBC
+    if os.name != "posix":
+        return
+    if _PRCTL_LIBC is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [
+            ctypes.c_int, ctypes.c_char_p,
+            ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ]
+        libc.prctl.restype = ctypes.c_int
+        _PRCTL_LIBC = libc
+    if _PRCTL_LIBC.prctl(
+            _PR_SET_NAME, ctypes.c_char_p(name), 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(
+            err, "prctl(PR_SET_NAME) failed: %s" % os.strerror(err))
+
+
+def _client_index_from_tid(tid):
+    if not isinstance(tid, str) or not re.fullmatch(r"client[0-9]+", tid):
+        raise ValueError("invalid client tid %r" % (tid,))
+    return int(tid[len("client"):])
+
+
 class Execute_Program(multiprocessing.Process):
-    def __init__(self,fuzzer,command,params,ano):
+    def __init__(self,fuzzer,command,params,ano,delay_ano_sec=2.0):
         multiprocessing.Process.__init__(self)
         self.fuzzer = fuzzer
         self.command = command
         self.params = params
         self.ano = ano
+        self.delay_ano_sec = delay_ano_sec
     def run(self):
-        if self.ano == Ano.DELAY:
-            time.sleep(2)
-        self.fuzzer.runTest(self.command,self.params, self.ano)
+        try:
+            if self.ano == Ano.DELAY:
+                time.sleep(self.delay_ano_sec)
+            round_dir = os.environ.get("HORCRUX_FEEDBACK_ROUND_DIR")
+            if not round_dir:
+                self.fuzzer.runTest(self.command, self.params, self.ano)
+                return
+            tid = getattr(self.fuzzer.invok, "tid", "")
+            try:
+                client = _client_index_from_tid(tid)
+            except ValueError as exc:
+                raise RuntimeError(str(exc))
+            mount = ""
+            tops = getattr(self.fuzzer.invok, "top_dirs", None) or []
+            if tops:
+                mount = tops[0]
+            round_id = int(os.environ.get("HORCRUX_FEEDBACK_ROUND_ID", "0"))
+            dfs_type = os.environ.get("HORCRUX_FEEDBACK_DFS", "")
+            if dfs_type in ("hmdfs", "nfs"):
+                _set_workload_comm()
+            ucov = None
+            operation_error = None
+            if dfs_type == "glusterfs":
+                ucov = UcovClient(client, round_dir, round_id=round_id)
+                if not ucov.start():
+                    raise RuntimeError(
+                        "ucov client start failed: %s" %
+                        "; ".join(ucov.diag))
+            kcov = KcovSampler()
+            try:
+                kcov.__enter__()
+            except Exception:
+                try:
+                    kcov.__exit__(None, None, None)
+                except Exception:
+                    pass
+                if ucov is not None:
+                    ucov.stop()
+                raise
+            try:
+                try:
+                    with CallRecorder(
+                        round_dir=round_dir,
+                        round_id=round_id,
+                        client=client,
+                        mount=mount,
+                        dfs_type=dfs_type,
+                    ) as recorder:
+                        if recorder.failed:
+                            raise RuntimeError(
+                                "call recorder unavailable: %s" %
+                                "; ".join(recorder.diag))
+                        self.fuzzer.runTest(
+                            self.command, self.params, self.ano)
+                        if recorder.failed:
+                            raise RuntimeError(
+                                "call recorder failed: %s" %
+                                "; ".join(recorder.diag))
+                    if recorder.failed:
+                        raise RuntimeError(
+                            "call recorder cleanup failed: %s" %
+                            "; ".join(recorder.diag))
+                except Exception as exc:
+                    operation_error = exc
+                finally:
+                    try:
+                        kcov.stop()
+                        pcs, truncated = kcov.read()
+                        kcov_available = kcov.mapping is not None
+                        kcov_error = "; ".join(kcov.diag)
+                        kcov_path = os.path.join(
+                            round_dir, "client%d.kcov.jsonl" % client)
+                        with open(kcov_path, "w", encoding="utf-8") as handle:
+                            handle.write(json.dumps({
+                                "round_id": round_id,
+                                "client": client,
+                                "source": "kcov",
+                                "pcs": pcs,
+                                "truncated": truncated,
+                                "available": kcov_available,
+                                "error": kcov_error,
+                            }, sort_keys=True) + "\n")
+                    except Exception as exc:
+                        if operation_error is None:
+                            operation_error = exc
+                    try:
+                        if ucov is not None and not ucov.stop():
+                            if operation_error is None:
+                                operation_error = RuntimeError(
+                                    "ucov client stop failed: %s" %
+                                    "; ".join(ucov.diag))
+                    except Exception as exc:
+                        if operation_error is None:
+                            operation_error = exc
+                    try:
+                        kcov.__exit__(None, None, None)
+                    except Exception as exc:
+                        if operation_error is None:
+                            operation_error = exc
+            finally:
+                if kcov.mapping is not None or kcov.fd is not None:
+                    try:
+                        kcov.__exit__(None, None, None)
+                    except Exception:
+                        pass
+            if operation_error is not None:
+                raise operation_error
+        except Exception:
+            # The parent checks exitcode and discards the round; never
+            # report a failed child as a successful execution.
+            traceback.print_exc()
+            sys.stderr.flush()
+            os._exit(1)
         # execute done
 
-def check_oracle():
-    return check_ceph_oracle()
-
-def record_program(cur_program):
-    # TODO: record the current program to the log file for reproduce
-    return
+# The old no-argument check_oracle()/record_program() helpers were tied to
+# the Ceph-only oracle.  The driver now calls oracle_generic.check_round()
+# and run_utils.record_bug(); the Ceph path calls check_ceph_oracle()
+# directly in run_fuzzing().
 
 # create the concurrent commands for each client to exeucte the command concurrently
 def create_horcrux(cur_command):
@@ -1833,7 +2103,19 @@ def create_horcrux(cur_command):
         return chosen_horcrux
     return cur_command
 
-def select_para(file_tree, cur_command):
+def hmdfs_same_dir_rename_target(src, dst):
+    """Keep an HMDFS merge_view rename inside the source directory.
+
+    hmdfs_rename_merge() returns -EPERM when the old and new parents differ.
+    The fuzzer TOP is the merge_view, so HMDFS renames must preserve dirname.
+    """
+    src_dir = os.path.dirname(src)
+    if src_dir == os.path.dirname(dst):
+        return dst
+    return os.path.join(src_dir, os.path.basename(dst))
+
+
+def _select_para_unchecked(file_tree, cur_command, dfs_type=None):
     if ["append","delete","chmod","overwrite","truncate-overwrite"].__contains__(cur_command):
         # for these commands return an existing file
         current_files = file_tree.get_all_files()
@@ -1849,10 +2131,16 @@ def select_para(file_tree, cur_command):
         suffix = str(int(time.time()))
         file_type = get_random_string(3)
 
-        symfile_dir = random.choice(file_tree.get_all_dirs())
+        if cur_command == "rename" and dfs_type == "hmdfs":
+            symfile_dir = os.path.dirname(existing_file)
+        else:
+            symfile_dir = random.choice(file_tree.get_all_dirs())
 
         new_file = symfile_dir + "/" + prefix + middle + "_" + suffix + "." + file_type
         selected_para = [existing_file, new_file]
+        if cur_command == "rename" and dfs_type == "hmdfs":
+            selected_para[1] = hmdfs_same_dir_rename_target(
+                selected_para[0], selected_para[1])
         return selected_para
     elif ["create"].__contains__(cur_command):
         current_dirs = file_tree.get_all_dirs()
@@ -1888,7 +2176,48 @@ def select_para(file_tree, cur_command):
         return []
 
 
-def select_para_under_guidance(file_tree, parallel_op, root_paras):
+def _valid_test_path(file_tree, path):
+    """True for a real test path: under TOP, but not TOP itself."""
+    try:
+        root = os.path.normpath(os.path.abspath(file_tree.get_path()))
+        candidate = os.path.normpath(os.path.abspath(path))
+    except (OSError, TypeError, ValueError):
+        return False
+    if candidate == root:
+        return False
+    try:
+        return os.path.commonpath([candidate, root]) == root
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def select_para(file_tree, cur_command, dfs_type=None):
+    params = _select_para_unchecked(file_tree, cur_command, dfs_type)
+    if params and not all(_valid_test_path(file_tree, p) for p in params):
+        return []
+    return params
+
+
+def _father_below_root(file_tree, path):
+    father = file_tree.get_father(path)
+    if not _valid_test_path(file_tree, father):
+        return None
+    return father
+
+
+def top_level_param_indices(params, top):
+    """Indices of root parameters that are TOP itself or direct children."""
+    top = os.path.normpath(top)
+    indices = set()
+    for index, path in enumerate(params):
+        path = os.path.normpath(path)
+        if path == top or os.path.dirname(path) == top:
+            indices.add(index)
+    return indices
+
+
+def _select_para_under_guidance_unchecked(file_tree, parallel_op, root_paras,
+                                           dfs_type=None):
     cur_command = parallel_op.opcode
     if ["append","delete","chmod","overwrite","truncate-overwrite"].__contains__(cur_command):
         # for these commands return an existing file, one-one relation or two-one relation
@@ -1899,7 +2228,9 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
         if relation == Relation.SELF: # the selected parameter should be exactly the same as the root oepration
             selected_para.append(root_para0)
         elif relation == Relation.FATHER: # the selected parameter should be the father of the root oepration
-            father = file_tree.get_father(root_para0)
+            father = _father_below_root(file_tree, root_para0)
+            if father is None:
+                return []
             selected_para.append(father)
         elif relation == Relation.SON: # the selected parameter should be the son of the root oepration
             childs = file_tree.get_child(root_para0)
@@ -1922,7 +2253,9 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
         if relation == Relation.SELF: # the selected parameter should be exactly the same as the root oepration
             selected_para.append(root_para0)
         elif relation == Relation.FATHER: # the selected parameter should be the father of the root oepration
-            father = file_tree.get_father(root_para0)
+            father = _father_below_root(file_tree, root_para0)
+            if father is None:
+                return []
             selected_para.append(father)
         elif relation == Relation.SON: # the selected parameter should be the son of the root oepration
             childs = file_tree.get_child(root_para0)
@@ -1939,7 +2272,10 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
             suffix = str(int(time.time()))
             file_type = get_random_string(3)
 
-            symfile_dir = random.choice(file_tree.get_all_dirs())
+            if cur_command == "rename" and dfs_type == "hmdfs":
+                symfile_dir = os.path.dirname(selected_para[0])
+            else:
+                symfile_dir = random.choice(file_tree.get_all_dirs())
 
             new_file = symfile_dir + "/" + prefix + middle + "_" + suffix + "." + file_type
             selected_para.append(new_file)
@@ -1950,7 +2286,9 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
             if relation == Relation.SELF: # the selected parameter should be exactly the same as the root oepration
                 selected_para.append(root_para1)
             elif relation == Relation.FATHER: # the selected parameter should be the father of the root oepration
-                father = file_tree.get_father(root_para1)
+                father = _father_below_root(file_tree, root_para1)
+                if father is None:
+                    return []
                 selected_para.append(father)
             elif relation == Relation.SON: # the selected parameter should be the son of the root oepration
                 childs = file_tree.get_child(root_para1)
@@ -1962,10 +2300,16 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
                 suffix = str(int(time.time()))
                 file_type = get_random_string(3)
 
-                symfile_dir = random.choice(file_tree.get_all_dirs())
+                if cur_command == "rename" and dfs_type == "hmdfs":
+                    symfile_dir = os.path.dirname(selected_para[0])
+                else:
+                    symfile_dir = random.choice(file_tree.get_all_dirs())
 
                 new_file = symfile_dir + "/" + prefix + middle + "_" + suffix + "." + file_type
                 selected_para.append(new_file)
+        if cur_command == "rename" and dfs_type == "hmdfs" and len(selected_para) == 2:
+            selected_para[1] = hmdfs_same_dir_rename_target(
+                selected_para[0], selected_para[1])
         return selected_para
     elif ["create"].__contains__(cur_command):
         root_para0 = root_paras[0]
@@ -1975,7 +2319,9 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
         if relation == Relation.SELF: # the selected parameter should be exactly the same as the root oepration
             selected_para.append(root_para0)
         elif relation == Relation.FATHER: # the selected parameter should be the father of the root oepration
-            father = file_tree.get_father(root_para0)
+            father = _father_below_root(file_tree, root_para0)
+            if father is None:
+                return []
             selected_para.append(father)
         elif relation == Relation.SON: # the selected parameter should be the son of the root oepration
             childs = file_tree.get_child(root_para0)
@@ -2004,7 +2350,9 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
         if relation == Relation.SELF: # the selected parameter should be exactly the same as the root oepration
             selected_para.append(root_para0)
         elif relation == Relation.FATHER: # the selected parameter should be the father of the root oepration
-            father = file_tree.get_father(root_para0)
+            father = _father_below_root(file_tree, root_para0)
+            if father is None:
+                return []
             selected_para.append(father)
         elif relation == Relation.SON: # the selected parameter should be the son of the root oepration
             childs = file_tree.get_child(root_para0)
@@ -2032,7 +2380,9 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
         if relation == Relation.SELF: # the selected parameter should be exactly the same as the root oepration
             selected_para.append(root_para0)
         elif relation == Relation.FATHER: # the selected parameter should be the father of the root oepration
-            father = file_tree.get_father(root_para0)
+            father = _father_below_root(file_tree, root_para0)
+            if father is None:
+                return []
             selected_para.append(father)
         elif relation == Relation.SON: # the selected parameter should be the son of the root oepration
             childs = file_tree.get_child(root_para0)
@@ -2045,16 +2395,47 @@ def select_para_under_guidance(file_tree, parallel_op, root_paras):
     else:
         return []
 
+
+def select_para_under_guidance(file_tree, parallel_op, root_paras,
+                               dfs_type=None):
+    params = _select_para_under_guidance_unchecked(
+        file_tree, parallel_op, root_paras, dfs_type)
+    if params and not all(_valid_test_path(file_tree, p) for p in params):
+        return []
+    return params
+
+
 def get_random_string(length):
     # choose from all lowercase letter
     letters = string.ascii_lowercase
     result_str = ''.join(random.choice(letters) for i in range(length))
     return result_str
 
-def reset_top(path_str, origin_top, new_top):
-    tail = path_str.split(origin_top)[1]
-    ret = new_top + tail
-    return ret
+def remap_path(path_str, origin_top, new_top):
+    """Map a path under one mount prefix to the same relative path under
+    another mount prefix.  Unlike the old split()-based helper this never
+    raises when the prefix is absent."""
+    origin = os.path.normpath(origin_top)
+    new = os.path.normpath(new_top)
+    path_norm = os.path.normpath(path_str)
+    if path_norm == origin:
+        return new
+    prefix = origin + os.sep
+    if path_norm.startswith(prefix):
+        return os.path.join(new, os.path.relpath(path_norm, origin))
+    raise ValueError("path %r is not under %r" % (path_str, origin_top))
+
+
+def should_update_guidance(round_was_dirty, confirm_period, max_period):
+    """Reproduce Horcrux's global high-water-mark update rule.
+
+    Dirty-baseline rounds are an artifact of this port (the original had no
+    restore loop), so they are excluded.  Failed clean rounds are *not*
+    excluded: the original updater runs after the oracle loop regardless of
+    whether the final check passed or found a bug.
+    """
+    return (not round_was_dirty) and confirm_period >= max_period
+
 
 class MetaDataVariant:
     def __init__(self):
@@ -2117,171 +2498,674 @@ class MetaDataVariant:
         delta_depth = abs(new_depth - self.cur_depth)
         return delta_depth
 
-def run_fuzzing(clients_mount_places, pre_process=True):
-    # how many clients are using fuzzing
-    num_of_fuzzing_clients = len(clients_mount_places)
-    commands_per_program = 1
-    meta_data_variant = MetaDataVariant()
-    file_relation_table = CommandMap()
-    program_pool = []
-    max_period = 0
-    print("ready")
-    print(clients_mount_places)
-    # setup fuzzer for each client
+def _run_processes(processes, config):
+    """Start the per-client processes and return True if a round aborted."""
+    aborted = False
+    if config.serial:
+        for process in processes:
+            if aborted:
+                break
+            process.start()
+            process.join(config.operation_timeout_sec)
+            if process.is_alive():
+                aborted = True
+                process.terminate()
+                process.join(5)
+                if process.is_alive():
+                    process.kill()
+                    process.join(5)
+            elif process.exitcode != 0:
+                aborted = True
+    else:
+        for process in processes:
+            process.start()
+        if config.start_delay_sec > 0:
+            time.sleep(config.start_delay_sec)
+        for process in processes:
+            process.join(config.operation_timeout_sec)
+            if process.is_alive():
+                aborted = True
+        for process in processes:
+            if not process.is_alive() and process.exitcode != 0:
+                aborted = True
+        if aborted:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+            for process in processes:
+                if process.is_alive():
+                    process.join(5)
+                if process.is_alive():
+                    process.kill()
+                    process.join(5)
+    return aborted
+
+
+def _verify_oracle(config, mounts, settle_sec):
+    """One post-restore verification pass.  Returns (ok, snapshots, diags)."""
+    if config.dfs_type == "ceph":
+        return check_ceph_oracle(), None, []
+    ok, snaps, _diffs, diags = check_round(
+        mounts, config.dfs_type,
+        retries=1,
+        retry_sec=0.0,
+        settle_sec=settle_sec,
+        skip_root=config.skip_root)
+    return ok, snaps, diags
+
+
+def _adopt_restored_tree(config, mounts, seed_tree, runtime_tree, driver_log,
+                         snapshots=None):
+    """After a successful restore verification, use the seed tree only if
+    the observed tree actually matches it; otherwise use the observed tree."""
+    if snapshots:
+        actual = TreeState()
+        actual.rebuild_from_union(snapshots, config.dfs_type)
+    else:
+        actual = TreeState.from_mounts(mounts)
+    if actual.files == seed_tree.files and actual.dirs == seed_tree.dirs:
+        runtime_tree.replace_with(seed_tree)
+    else:
+        driver_log.warning(
+            "restore tree differs from seed; using the observed tree")
+        runtime_tree.replace_with(actual)
+
+
+def _preprocess_horcrux(fuzzers, mounts, runtime_tree, driver_log, config):
+    for mount in mounts:
+        if config.top_marker and config.top_marker not in mount:
+            raise RuntimeError(
+                "cleanup refused: %s does not contain marker %r"
+                % (mount, config.top_marker))
+    driver_log.info("pre-processing: cleanup + 200 dirs + 200 files")
+    for fuzzer in fuzzers:
+        fuzzer.cleanup_files()
+    runtime_tree.clear()
+    runtime_tree.rebuild_from_mounts(mounts)
+    if runtime_tree.files or runtime_tree.dirs:
+        raise RuntimeError("cleanup incomplete; refusing to pre-process")
+
+    for phase, op, count in (("directories", "mkdir", 200), ("files", "create", 200)):
+        for index in range(count):
+            try:
+                params = select_para(fuzzers[0].invok.file_tree, op,
+                                     config.dfs_type)
+            except (IndexError, ValueError):
+                params = []
+            if not params:
+                driver_log.warning(
+                    "pre-process stopped early at %s %d" % (phase, index))
+                break
+            fuzzers[0].runTest(op, params)
+            runtime_tree.add_abs_path(params[0], mounts[0])
+        driver_log.info("pre-process %s done" % phase)
+
+
+def _write_aborted_row(csv_file, iteration, exec_start, exec_end,
+                       exec_period, result, max_period, update_count,
+                       dirty_start, oracle_sec=0.0, confirm_period=0.0):
+    """Write a 14-column row for an aborted round or an oracle error."""
+    csv_file.write(
+        "%d,%.6f,%.6f,%.6f,%.6f,%s,,,1,%.6f,"
+        "%.6f,0,%d,%d\n" % (
+            iteration, exec_start, exec_end, exec_period, oracle_sec,
+            result, confirm_period, max_period, update_count,
+            dirty_start))
+
+
+def run_fuzzing(config):
+    if config.dry_run:
+        print_dry_run(config)
+        return
+
+    mounts = list(config.mounts)
+    num_clients = len(mounts)
+    os.makedirs(config.run_dir, exist_ok=True)
+    driver_log = DriverLog(config.run_dir)
+    write_json(os.path.join(config.run_dir, "config.json"), config)
+    feedback_root = getattr(config, "feedback_dir", "") or config.run_dir
+    feedback_session = FeedbackSession(
+        feedback_root,
+        config.dfs_type,
+        mounts,
+        enabled=bool(getattr(config, "collect_feedback", False)),
+        dag_bin=getattr(config, "dag_bin", ""),
+        trace_bin=getattr(config, "trace_bin", ""),
+        server_cov_bin=getattr(config, "server_cov_bin", ""),
+        trace_bpf=getattr(config, "trace_bpf", ""),
+        glusterfs_fuse_so=getattr(config, "glusterfs_fuse_so", ""),
+        glusterfs_trace_root=getattr(config, "glusterfs_trace_root", ""),
+        trace_drain_ms=getattr(config, "trace_drain_ms", 100),
+        skip_root=config.skip_root,
+    )
+    driver_log.info("starting: %s" % config.as_dict())
+    random.seed(config.seed)
+    configure_commands(config.dfs_type)
+
+    runtime_tree = TreeState()
+    if config.initial_tree != "horcrux":
+        # Scan before constructing the FileTree views so their cached
+        # tree_json is populated, exactly like reset_top() did originally.
+        runtime_tree.rebuild_from_mounts(mounts)
+        if not runtime_tree.files and not runtime_tree.dirs:
+            raise RuntimeError(
+                "initial tree is empty; provision it or use "
+                "--initial-tree horcrux")
+
     fuzzers = []
-    for n in range(0, num_of_fuzzing_clients):
+    for n in range(num_clients):
         fuzzer = Fuzzer()
-        # setup the fuzzer first
-        fuzzer.setUp()
-        fuzzer.reset_top(clients_mount_places[n])
-        if pre_process:
-            fuzzer.cleanup_files()
+        fuzzer.setUp(config, n)
+        fuzzer.reset_top(mounts[n], runtime_tree)
         fuzzers.append(fuzzer)
 
-    if pre_process:
-        # Pre-processing create 200 files and 200 dirs
-        print("================ Pre-Processing ===================")
-        print("Phase 1: Create directories")
-        for c in range(0,200):
-            cur_params = select_para(fuzzers[0].invok.file_tree,"mkdir")
-            fuzzers[0].runTest("mkdir",cur_params)
-            print("create dir:",cur_params[0])
-        print("Phase 1 Done!!!")
-        print("Phase 2: Create Files")
-        for c in range(0,200):
-            cur_params = select_para(fuzzers[0].invok.file_tree,"create")
-            fuzzers[0].runTest("create",cur_params)
-            print("create file:",cur_params[0])
-        print("Phase 2 Done!!!")
-        # Start the fuzzing process
-        print()
-    print()
-    print("================ Start Fuzzing ===================")
-    i = 1
-    while True:
-        # generate a program with the setting number of commands
-        cur_program = generate_cur_program(commands_per_program, program_pool)
-        # fuzzer.invok.log.info("================== EXECUTE PROGRAM:%d =================",i)
-        print("EXECUTE PROGRAM "+str(i)+":")
-        print(cur_program)
-        # start the multiple processes for each client's fuzzing
-        each_command = cur_program[0] #only one command in a program
-        print()
-        print("*** execute %s start ***" % each_command)
-        fuzzing_processes = []
-        process_ano = []
-        ano = random.choice(list(Ano))
-        root_operation = generate_root_command(each_command,ano)
-        # select the current parameter for the currnent command
-        # The return value is a list where indicates the paras of the command
-        cur_params = select_para(fuzzers[0].invok.file_tree,each_command)
-        # start_time = time.time()
-        # generate the parallel operations
-        parallel_ops = file_relation_table.select_parallel_ops(root_operation,num_of_fuzzing_clients-1)
-        for n in range(0, num_of_fuzzing_clients):
-            if n == 0:
-                p = Execute_Program(fuzzers[n],each_command, cur_params, ano)
-                fuzzing_processes.append(p)
-                process_ano.append(ano)
-                print("Client %d executes %s %s" %(n+1, each_command, cur_params))
-                # f = open('./last_file','a')
-                # f.write(cur_params[0])
-                # f.close()
+    if config.initial_tree == "horcrux":
+        _preprocess_horcrux(fuzzers, mounts, runtime_tree, driver_log, config)
+
+    seed_tree = runtime_tree.clone()
+    write_json(os.path.join(config.run_dir, "seed_tree.json"), seed_tree.to_dict())
+    driver_log.info("initial tree: %d files, %d dirs" % (
+        len(seed_tree.files), len(seed_tree.dirs)))
+
+    startup_ok = True
+    if not config.skip_initial_check:
+        driver_log.info("startup consistency check (%s)" % config.dfs_type)
+        startup_start = time.time()
+        try:
+            if config.dfs_type == "ceph":
+                startup_ok = check_ceph_oracle()
+                startup_diffs = [] if startup_ok else ["ceph oracle failed"]
+                startup_diags = []
             else:
-                # new_command = create_horcrux(each_command)
-                new_command = parallel_ops[n-1].opcode
-                new_ano = parallel_ops[n-1].ano
-                # new_params = select_para(fuzzers[n].invok.file_tree,new_command)
-                new_params = select_para_under_guidance(fuzzers[n].invok.file_tree,parallel_ops[n-1],cur_params)
-                # # ensure the first oprands are the same
-                # new_params[0] = reset_top(cur_params[0],fuzzers[0].invok.top_dirs[0],fuzzers[n].invok.top_dirs[0])
-                p = Execute_Program(fuzzers[n],new_command, new_params, new_ano)
-                fuzzing_processes.append(p)
-                process_ano.append(new_ano)
-                print("Client %d executes %s %s" %(n+1, new_command, new_params))
-        
-        # record the current timestamp
-        exec_start_time = time.time()
+                startup_ok, startup_snaps, startup_diffs, startup_diags = check_round(
+                    mounts, config.dfs_type,
+                    retries=config.oracle_retries,
+                    retry_sec=config.oracle_retry_sec,
+                    settle_sec=config.oracle_settle_sec,
+                    skip_root=config.skip_root)
+        except Exception as exc:
+            driver_log.error("startup consistency check failed: %s" % exc)
+            driver_log.error(traceback.format_exc())
+            startup_ok = False
+            startup_diffs = [str(exc)]
+            startup_diags = []
+        startup_sec = time.time() - startup_start
+        for item in startup_diags:
+            driver_log.warning("startup diag: %s" % item)
+        if not startup_ok:
+            write_json(os.path.join(config.run_dir, "startup_diffs.json"),
+                       startup_diffs)
+            with open(os.path.join(config.run_dir, "startup_diff.txt"),
+                      "w", encoding="utf-8") as handle:
+                for item in startup_diffs:
+                    handle.write(str(item) + "\n")
+            failure_summary = {
+                "startup_ok": False,
+                "iterations": 0,
+                "bugs": 0,
+                "baseline_dirty": False,
+                "max_period": 0.0,
+                "update_count": 0,
+                "last_update_iteration": -1,
+                "updated_cells": 0,
+                "total_cells": 0,
+                "elapsed_sec": startup_sec,
+                "seed": config.seed,
+                "dfs_type": config.dfs_type,
+                "mounts": mounts,
+                "initial_files": len(seed_tree.files),
+                "initial_dirs": len(seed_tree.dirs),
+                "final_files": len(seed_tree.files),
+                "final_dirs": len(seed_tree.dirs),
+                "serial": config.serial,
+            }
+            write_json(os.path.join(config.run_dir, "summary.json"),
+                       failure_summary)
+            driver_log.error(
+                "startup tree is inconsistent; refusing to fuzz "
+                "(see startup_diff.txt)")
+            raise SystemExit(2)
+        driver_log.info("startup consistency check passed (%.1fs)" % startup_sec)
+    else:
+        driver_log.info("startup consistency check skipped")
 
-        # execute the generated program
-        for n in range(0, num_of_fuzzing_clients):
-            fuzzing_processes[n].start()
-        
-        time.sleep(2)
-        # for n in range(0, num_of_fuzzing_clients):
-        #     if process_ano[n] == Ano.SUSPEND:
-        #         pid = fuzzing_processes[n].pid
-        #         os.kill(pid, signal.SIGTSTP)
-        # wait_time = random.uniform(1, 5)
-        # time.sleep(wait_time)
+    commands_per_program = 1
+    program_pool = []
+    command_map = CommandMap()
+    max_period = 0.0
+    update_count = 0
+    last_update_iteration = -1
+    consecutive_oracle_errors = 0
+    iteration = 0
+    bug_count = 0
+    recorded_signatures = set()
+    baseline_dirty = False
+    cap_warned = set()
+    start_time = time.time()
+    deadline = start_time + config.duration_sec if config.duration_sec > 0 else None
+    active_processes = []
 
-        # for n in range(0, num_of_fuzzing_clients):
-        #     if process_ano[n] == Ano.SUSPEND:
-        #         pid = fuzzing_processes[n].pid
-        #         os.kill(pid, signal.SIGCONT)
+    csv_path = os.path.join(config.run_dir, "consistency.csv")
+    diag_path = os.path.join(config.run_dir, "diagnostics.csv")
+    csv_file = open(csv_path, "w", encoding="utf-8")
+    diag_file = open(diag_path, "w", encoding="utf-8")
+    csv_file.write(
+        "iteration,start,end,period,oracle_sec,result,bug_id,signature,"
+        "aborted,confirm_period,max_period,updated,update_count,"
+        "dirty_start\n")
+    diag_file.write("iteration,message\n")
 
-        for n in range(0, num_of_fuzzing_clients):
-            fuzzing_processes[n].join()
+    try:
+        while True:
+            if deadline is not None and time.time() >= deadline:
+                driver_log.info("duration reached")
+                break
+            if config.max_iterations and iteration >= config.max_iterations:
+                driver_log.info("max iterations reached")
+                break
 
-        print("*** execute %s over ***" % each_command)
-        print()
-        print("EXECUTION SUCCESS!!!!!")
-        # check oracle results
-        # TODO: pass in the fuzzers into the check oracle function, to check whether each tree is equal
-        res = check_oracle()
-        checking_times = 1
-        while not check_oracle():
-            if checking_times == 10:
-               print("CHECKING 10 TIMES FAILURE, BUG OCCURS!!!!!")
-               record_program(cur_program)
-               break
-            # return
-            # checking failure, a bug occurs
-            # first record
-            print("Checking times:",checking_times)
-            print("CHECKING FAILURE, POTENTIAL BUG OCCURS!!!!! Check again after 10 seconds")
-            print()
-            time.sleep(10)
-            checking_times = 1 + checking_times
-        end_time = time.time()  
-        period = end_time - exec_start_time
-        f_consistency_time = open("/root/ceph_consistency_Eris.csv",'a')
-        f_consistency_time.write(str(i) + ',' + str(time.time()) + ',' + str(period) + '\n')
-        f_consistency_time.close()
-        # TODO: check whether the current program is a good one
-        i += 1
+            iteration += 1
 
-        if (max_period <= period):
-            max_period = period
-            file_relation_table.update(root_operation, parallel_ops)
+            cur_program = generate_cur_program(commands_per_program, program_pool)
+            each_command = cur_program[0]
 
-        # delta_width = meta_data_variant.update_delta_depth(fuzzers[0].invok.file_tree)
-        # delta_depth = meta_data_variant.update_delta_width(fuzzers[0].invok.file_tree) 
-        # max_delta_width = meta_data_variant.get_max_delta_width()
-        # max_delta_depth = meta_data_variant.get_max_delta_depth()
+            # Soft size caps.  Only the root command is gated; parallel
+            # creates are rare and the cap is a safety valve, not a semantic
+            # change to the command distribution.
+            if (each_command == "create" and config.max_files > 0 and
+                    len(runtime_tree.files) >= config.max_files):
+                if "files" not in cap_warned:
+                    driver_log.warning(
+                        "max_files reached; root create will be skipped "
+                        "until the tree shrinks")
+                    cap_warned.add("files")
+                time.sleep(0.05)
+                continue
+            if (each_command == "mkdir" and config.max_dirs > 0 and
+                    len(runtime_tree.dirs) >= config.max_dirs):
+                if "dirs" not in cap_warned:
+                    driver_log.warning(
+                        "max_dirs reached; root mkdir will be skipped "
+                        "until the tree shrinks")
+                    cap_warned.add("dirs")
+                time.sleep(0.05)
+                continue
 
-        # # if the current program is a good one
-        # if (delta_width >= 0.8 * float(max_delta_width)) or (delta_depth >= 0.8 * float(max_delta_depth)):
-        #     # if the delta width or depth is more than 80% of the maximum delta, we think the program is good
-        #     # program_pool.append(cur_program)
-        #     # we update the current relation table
-        #     file_relation_table.update(root_operation, parallel_ops)
-        # if delta_width > max_delta_width:
-        #     meta_data_variant.set_max_delta_width(delta_width)
-        # if delta_depth > max_delta_depth:
-        #     meta_data_variant.set_max_delta_depth(delta_depth)
+            ano = random.choice(list(Ano))
+            root_operation = generate_root_command(each_command, ano)
+            try:
+                cur_params = select_para(fuzzers[0].invok.file_tree,
+                                         each_command, config.dfs_type)
+            except (IndexError, ValueError):
+                cur_params = []
+            if not cur_params:
+                driver_log.warning("no root params for %s; skip" % each_command)
+                continue
 
+            forbid_father = top_level_param_indices(
+                cur_params, fuzzers[0].invok.file_tree.get_path())
+            parallel_ops = command_map.select_parallel_ops(
+                root_operation, num_clients - 1,
+                forbid_father=forbid_father)
+            if num_clients > 1 and not parallel_ops:
+                driver_log.warning(
+                    "no parallel ops after FATHER filter; skip round")
+                continue
 
-def run_reproduce():
-    fuzzer = Fuzzer()
-    # setup the fuzzer first
-    fuzzer.setUp()
-    # fuzzer.runTest("read")
+            client_ops = []
+            skip_round = False
+            for n in range(num_clients):
+                if n == 0:
+                    client_ops.append((n, each_command, cur_params, ano))
+                    continue
+                parallel_op = parallel_ops[n - 1]
+                try:
+                    mapped = [remap_path(p, mounts[0], mounts[n])
+                              for p in cur_params]
+                except ValueError as exc:
+                    driver_log.warning(
+                        "cannot remap params for client %d %s: %s; skip round"
+                        % (n + 1, parallel_op.opcode, exc))
+                    skip_round = True
+                    break
+                try:
+                    new_params = select_para_under_guidance(
+                        fuzzers[n].invok.file_tree, parallel_op, mapped,
+                        config.dfs_type)
+                except (IndexError, ValueError):
+                    new_params = []
+                if not new_params:
+                    driver_log.warning(
+                        "no params for client %d %s; skip round"
+                        % (n + 1, parallel_op.opcode))
+                    skip_round = True
+                    break
+                client_ops.append((n, parallel_op.opcode, new_params,
+                                   parallel_op.ano))
+            if skip_round:
+                continue
+
+            # Reseed the per-client file-size/chmod RNG for this round.  The
+            # global random state already advances for op/path selection.
+            round_seed = (config.seed + iteration * 1000003) & 0x7FFFFFFF
+            for n in range(num_clients):
+                fuzzers[n].invok.randstate.seed(round_seed + n * 7919)
+
+            round_was_dirty = baseline_dirty
+
+            feedback_session.begin_round(iteration)
+            processes = []
+            for n, op, params, op_ano in client_ops:
+                processes.append(Execute_Program(
+                    fuzzers[n], op, params, op_ano, config.ano_delay_sec))
+
+            # Match the original T_issued: start the clock after the process
+            # objects are built and immediately before they are started.
+            exec_start = time.time()
+            active_processes = processes
+            aborted = _run_processes(processes, config)
+            active_processes = []
+            exec_end = time.time()
+            exec_period = exec_end - exec_start
+
+            # Close the execution-side collection window before the
+            # consistency oracle: oracle/metadata traffic must not enter the
+            # trace or server coverage.  The optional drain covers async
+            # write-behind/I/O tail from the workload only.
+            feedback_session.end_exec(collect=not aborted)
+
+            if aborted:
+                driver_log.warning("round %d aborted (timeout/exception)" % iteration)
+                feedback_session.discard_round("aborted")
+                try:
+                    runtime_tree.rebuild_from_mounts(mounts)
+                except Exception as exc:
+                    driver_log.error("runtime tree rebuild failed: %s" % exc)
+                    driver_log.error(traceback.format_exc())
+                _write_aborted_row(
+                    csv_file, iteration, exec_start, exec_end, exec_period,
+                    "ABORTED", max_period, update_count,
+                    int(round_was_dirty))
+                csv_file.flush()
+                consecutive_oracle_errors = 0
+                continue
+
+            oracle_start = time.time()
+            try:
+                if config.dfs_type == "ceph":
+                    passed = check_ceph_oracle()
+                    snaps = None
+                    diffs = [] if passed else ["ceph oracle failed"]
+                    diags = []
+                else:
+                    if baseline_dirty:
+                        retries = config.baseline_oracle_retries
+                        settle_sec = config.baseline_settle_sec
+                        retry_sec = config.baseline_settle_sec
+                    else:
+                        retries = config.oracle_retries
+                        settle_sec = config.oracle_settle_sec
+                        retry_sec = config.oracle_retry_sec
+                    passed, snaps, diffs, diags = check_round(
+                        mounts, config.dfs_type,
+                        retries=retries,
+                        retry_sec=retry_sec,
+                        settle_sec=settle_sec,
+                        skip_root=config.skip_root)
+            except Exception as exc:
+                error_time = time.time()
+                consecutive_oracle_errors += 1
+                feedback_session.discard_round("oracle_error")
+                driver_log.error(
+                    "round %d oracle failed: %s" % (iteration, exc))
+                driver_log.error(traceback.format_exc())
+                diag_file.write("%d,oracle_error: %s\n" % (
+                    iteration, str(exc).replace(",", ";")))
+                diag_file.flush()
+                try:
+                    runtime_tree.rebuild_from_mounts(mounts)
+                except Exception as rebuild_exc:
+                    driver_log.error(
+                        "runtime tree rebuild failed: %s" % rebuild_exc)
+                    driver_log.error(traceback.format_exc())
+                _write_aborted_row(
+                    csv_file, iteration, exec_start, exec_end, exec_period,
+                    "ORACLE_ERROR", max_period, update_count,
+                    int(round_was_dirty),
+                    oracle_sec=error_time - oracle_start,
+                    confirm_period=error_time - exec_start)
+                csv_file.flush()
+                if consecutive_oracle_errors >= 3:
+                    driver_log.error(
+                        "stopping after %d consecutive oracle errors"
+                        % consecutive_oracle_errors)
+                    break
+                continue
+            consecutive_oracle_errors = 0
+
+            if diags:
+                for item in diags:
+                    diag_file.write("%d,%s\n" % (
+                        iteration, str(item).replace(",", ";")))
+                diag_file.flush()
+
+            bug_id = ""
+            signature = ""
+            result = "PASS"
+
+            # A diff found while the baseline is already dirty: confirm a
+            # genuinely new path/field after 10s before recording/restoring.
+            # Known baseline diffs are not retried and do not trigger rsync.
+            if not passed and baseline_dirty:
+                signature = diff_signature(diffs)
+                if signature not in recorded_signatures:
+                    driver_log.info(
+                        "new diff while baseline dirty; confirming after %.1fs"
+                        % config.baseline_confirm_sec)
+                    try:
+                        (confirm_ok, confirm_snaps, confirm_diffs,
+                         confirm_diags) = check_round(
+                            mounts, config.dfs_type,
+                            retries=1,
+                            retry_sec=0.0,
+                            settle_sec=config.baseline_confirm_sec,
+                            skip_root=config.skip_root)
+                    except Exception as exc:
+                        driver_log.error(
+                            "new-diff confirmation failed: %s" % exc)
+                        confirm_ok, confirm_snaps, confirm_diffs, confirm_diags = (
+                            False, snaps, diffs, [])
+                    if confirm_diags:
+                        for item in confirm_diags:
+                            diag_file.write("%d,confirm: %s\n" % (
+                                iteration, str(item).replace(",", ";")))
+                        diag_file.flush()
+                    if confirm_ok:
+                        passed = True
+                        snaps = confirm_snaps
+                        diffs = []
+                        baseline_dirty = False
+                        signature = ""
+                    else:
+                        snaps = confirm_snaps or snaps
+                        diffs = confirm_diffs or diffs
+                        signature = diff_signature(diffs)
+
+            # Include the optional confirmation wait in the oracle time and
+            # in Horcrux's feedback clock, but exclude restore/recheck below.
+            confirm_end = time.time()
+            oracle_sec = confirm_end - oracle_start
+            confirm_period = confirm_end - exec_start
+            feedback_session.finish_round(
+                passed, snaps or [],
+                exec_start=exec_start, exec_end=exec_end)
+
+            if passed:
+                if snaps:
+                    runtime_tree.rebuild_from_union(snaps, config.dfs_type)
+                else:
+                    runtime_tree.rebuild_from_mounts(mounts)
+                baseline_dirty = False
+                result = "PASS"
+            else:
+                result = "FAIL"
+                signature = diff_signature(diffs)
+                is_new = signature not in recorded_signatures
+                if is_new:
+                    bug_id = "bug_%06d_%s" % (iteration, signature[:8])
+                    record_bug(config.run_dir, bug_id, iteration, cur_program,
+                               root_operation, client_ops, diffs, snaps, config)
+                    recorded_signatures.add(signature)
+                    bug_count += 1
+                    driver_log.warning("BUG %s: %s" % (bug_id, diffs[:3]))
+                else:
+                    driver_log.info("known diff %s; not recorded" % signature[:8])
+
+                # Only a new bug, or a failure while the baseline is clean,
+                # triggers restore.  A known baseline diff waits for the
+                # periodic recheck; otherwise every dirty round would rsync.
+                if config.restore_cmd and (is_new or not baseline_dirty):
+                    restored = False
+                    last_snaps2 = snaps
+                    for attempt in range(2):
+                        restore_settle = (config.restore_settle_sec
+                                          if attempt == 0
+                                          else config.restore_retry_settle_sec)
+                        try:
+                            run_restore(config, config.run_dir)
+                            ok2, snaps2, diags2 = _verify_oracle(
+                                config, mounts, restore_settle)
+                        except Exception as exc:
+                            driver_log.error(
+                                "restore/verify attempt %d failed: %s"
+                                % (attempt + 1, exc))
+                            continue
+                        if diags2:
+                            for item in diags2:
+                                diag_file.write("%d,restore: %s\n" % (
+                                    iteration, str(item).replace(",", ";")))
+                            diag_file.flush()
+                        if ok2:
+                            _adopt_restored_tree(
+                                config, mounts, seed_tree, runtime_tree,
+                                driver_log, snaps2)
+                            baseline_dirty = False
+                            result = "FAIL_RESTORED"
+                            restored = True
+                            break
+                        if snaps2:
+                            last_snaps2 = snaps2
+                        driver_log.warning(
+                            "restore attempt %d did not clean the tree"
+                            % (attempt + 1))
+                    if not restored:
+                        baseline_dirty = True
+                        if last_snaps2:
+                            runtime_tree.rebuild_from_union(
+                                last_snaps2, config.dfs_type)
+                        else:
+                            runtime_tree.rebuild_from_mounts(mounts)
+                        result = "FAIL_DIRTY"
+                else:
+                    baseline_dirty = True
+                    if snaps:
+                        runtime_tree.rebuild_from_union(snaps, config.dfs_type)
+                    else:
+                        runtime_tree.rebuild_from_mounts(mounts)
+                    result = "FAIL_DIRTY"
+
+                # While the baseline is dirty, retry a full restore only
+                # occasionally; otherwise every round pays the retry cost.
+                if (baseline_dirty and config.restore_cmd and
+                        config.baseline_recheck_every > 0 and
+                        iteration % config.baseline_recheck_every == 0):
+                    try:
+                        run_restore(config, config.run_dir)
+                        ok3, snaps3, _diags3 = _verify_oracle(
+                            config, mounts, config.restore_settle_sec)
+                        if ok3:
+                            _adopt_restored_tree(
+                                config, mounts, seed_tree, runtime_tree,
+                                driver_log, snaps3)
+                            baseline_dirty = False
+                            driver_log.info("baseline healed")
+                    except Exception as exc:
+                        driver_log.error("baseline recheck failed: %s" % exc)
+
+            updated = False
+            if should_update_guidance(round_was_dirty, confirm_period,
+                                      max_period):
+                max_period = confirm_period
+                command_map.update(root_operation, parallel_ops)
+                updated = True
+                update_count += 1
+                last_update_iteration = iteration
+
+            csv_file.write(
+                "%d,%.6f,%.6f,%.6f,%.6f,%s,%s,%s,0,%.6f,%.6f,%d,%d,%d\n" % (
+                    iteration, exec_start, exec_end, exec_period, oracle_sec,
+                    result, bug_id, signature, confirm_period, max_period,
+                    1 if updated else 0, update_count,
+                    int(round_was_dirty)))
+            csv_file.flush()
+            driver_log.info(
+                "iter %d %s exec=%.3fs oracle=%.3fs confirm=%.3fs "
+                "max=%.3fs updated=%d %s"
+                % (iteration, each_command, exec_period, oracle_sec,
+                   confirm_period, max_period, 1 if updated else 0, result))
+
+    except KeyboardInterrupt:
+        driver_log.warning("interrupted")
+    finally:
+        for process in active_processes:
+            if process.pid is None:
+                continue
+            if process.is_alive():
+                process.terminate()
+        for process in active_processes:
+            if process.pid is None:
+                continue
+            process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+
+        feedback_session.close()
+        elapsed = time.time() - start_time
+        updated_cells = sum(
+            1 for row in command_map.map.values()
+            for weight in row.values() if weight > 1)
+        total_cells = sum(len(row) for row in command_map.map.values())
+        summary = {
+            "startup_ok": startup_ok,
+            "iterations": iteration,
+            "bugs": bug_count,
+            "baseline_dirty": baseline_dirty,
+            "max_period": max_period,
+            "update_count": update_count,
+            "last_update_iteration": last_update_iteration,
+            "updated_cells": updated_cells,
+            "total_cells": total_cells,
+            "elapsed_sec": elapsed,
+            "start": start_time,
+            "end": time.time(),
+            "seed": config.seed,
+            "dfs_type": config.dfs_type,
+            "mounts": mounts,
+            "initial_files": len(seed_tree.files),
+            "initial_dirs": len(seed_tree.dirs),
+            "final_files": len(runtime_tree.files),
+            "final_dirs": len(runtime_tree.dirs),
+            "serial": config.serial,
+        }
+        summary.update(feedback_session.summary())
+        write_json(os.path.join(config.run_dir, "summary.json"), summary)
+        driver_log.info("finished: %s" % summary)
+        csv_file.close()
+        diag_file.close()
+
 
 if __name__ == "__main__":
-    # Change here
-    clients_mount_places = ["/mnt/mycephfsA/test_dfs_fuzzer/smf/","/mnt/mycephfsB/test_dfs_fuzzer/smf/","/mnt/mycephfsC/test_dfs_fuzzer/smf/","/mnt/mycephfsD/test_dfs_fuzzer/smf/","/mnt/mycephfsE/test_dfs_fuzzer/smf/"]
-    run_fuzzing(clients_mount_places, True)
-    # ret = reset_top("/mnt/mycephfs1/test_dfs_fuzzer/smf/tets/test", "/mnt/mycephfs1/test_dfs_fuzzer/smf/", "/mnt/mycephfs2/test_dfs_fuzzer/smf/")
-    # print(ret)
+    parsed_config = parse_args()
+    run_fuzzing(parsed_config)
     

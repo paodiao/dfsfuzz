@@ -1,0 +1,121 @@
+# ============================================================
+# Horcrux restore configuration
+#
+# Copy this file to restore.conf and fill every <FILL_...> field.
+# For the shared-local HMDFS mode use restore_hmdfs_shared.conf.example.
+# The fuzzer exports HORCRUX_RESTORE_CONF when --restore-conf is used;
+# otherwise the restore scripts read restore.conf next to themselves.
+#
+# TOP = the fuzzer's --mounts path (the root of the fuzzed tree).
+# Baseline directories contain the CONTENTS of the corresponding TOP,
+# not an extra parent directory.
+# ============================================================
+
+# NFS/GlusterFS TOP safety guard.  Those restore scripts refuse to clean
+# a TOP that does not contain this marker.  Set to "" to disable (not
+# recommended).  The HMDFS restore scripts use mount/source containment
+# checks instead and do not call guard_top.
+TOP_GUARD_MARKER="test_dfs_fuzzer"
+
+# ============================================================
+# HMDFS: single VM, 3 mounts
+#
+# HMDFS_AGENT_MOUNTS are the real mount points used by
+#   mount -t hmdfs -o merge,local_dst=...
+# HORCRUX_MOUNTS (from the fuzzer) is normally
+#   <HMDFS_AGENT_MOUNTS[i]>/merge_view
+# for HMDFS; it must be these paths or below them.
+# HMDFS_SOURCES are the HMDFS local shares.
+# HMDFS_BASELINES contain the same content as HMDFS_SOURCES.
+#
+# Cross-VM: leave HMDFS_AGENT_SAME_IP=0 and use the original agent.
+# Single-host 3-agent:
+#   HMDFS_AGENT_BIN=".../hmdfs_agent_local3"
+#   HMDFS_AGENT_PATTERN="hmdfs_agent_local3"
+#   HMDFS_AGENT_SAME_IP=1
+#   HMDFS_AGENT_BASE_PORT=12345
+#   HORCRUX_MOUNTS = <HMDFS_AGENT_MOUNTS>/merge_view
+#   Do not append test_dfs_fuzzer under merge_view.
+#   With SAME_IP=1 the binary basename and PATTERN must contain
+#   "local3", otherwise restore fails.
+#   BASE_PORT: decimal integer, no leading zeros; 1-65535 and
+#   BASE_PORT+NODE_NUM-1 <= 65535.
+# ============================================================
+
+HMDFS_NODE_NUM=3
+HMDFS_INIT_IP="127.0.0.1"
+HMDFS_AGENT_PORT=12345
+HMDFS_AGENT_SAME_IP=0
+HMDFS_AGENT_BASE_PORT=""
+HMDFS_AGENT_BIN="<FILL_HMDFS_AGENT_BIN>"       # e.g. /home/hmdfs_agent/hmdfs_agent or .../hmdfs_agent_local3
+HMDFS_AGENT_PATTERN="hmdfs_agent"              # local3: hmdfs_agent_local3
+HMDFS_CIDS="<FILL_CID0>;<FILL_CID1>;<FILL_CID2>"
+
+# Delay between agent starts (same idea as executor_index * 3).
+HMDFS_AGENT_STAGGER_SEC=3
+HMDFS_AGENT_EXIT_TIMEOUT_SEC=5
+HMDFS_UNMOUNT_TIMEOUT_SEC=30
+HMDFS_RSYNC_TIMEOUT_SEC=60
+HMDFS_MOUNT_TIMEOUT_SEC=30
+HMDFS_AGENT_READY_TIMEOUT_SEC=30
+HMDFS_DROP_CACHES=1
+
+HMDFS_AGENT_MOUNTS=(
+  "<FILL_HMDFS_MOUNT_0>"
+  "<FILL_HMDFS_MOUNT_1>"
+  "<FILL_HMDFS_MOUNT_2>"
+)
+
+HMDFS_SOURCES=(
+  "<FILL_HMDFS_SOURCE_0>"
+  "<FILL_HMDFS_SOURCE_1>"
+  "<FILL_HMDFS_SOURCE_2>"
+)
+
+HMDFS_CACHES=(
+  "<FILL_HMDFS_CACHE_0>"
+  "<FILL_HMDFS_CACHE_1>"
+  "<FILL_HMDFS_CACHE_2>"
+)
+
+HMDFS_BASELINES=(
+  "<FILL_HMDFS_BASELINE_0>"
+  "<FILL_HMDFS_BASELINE_1>"
+  "<FILL_HMDFS_BASELINE_2>"
+)
+
+HMDFS_AGENT_LOGS=(
+  "<FILL_HMDFS_AGENT_LOG_0>"
+  "<FILL_HMDFS_AGENT_LOG_1>"
+  "<FILL_HMDFS_AGENT_LOG_2>"
+)
+
+# ============================================================
+# GlusterFS: one client-side logical restore, no unmount
+#
+# GLUSTER_BASELINE contains the same content as the fuzzer TOP.
+# By default TOP is the first path in HORCRUX_MOUNTS.
+# ============================================================
+
+GLUSTER_BASELINE="<FILL_GLUSTER_BASELINE>"
+GLUSTER_TOP_OVERRIDE=""
+GLUSTER_DELETE_TIMEOUT_SEC=60
+GLUSTER_RSYNC_TIMEOUT_SEC=60
+
+# ============================================================
+# NFS: server-side export-directory restore, no client unmount
+#
+# NFS_SERVER="local" when the NFS server and the fuzzer clients run
+# on the same host.  Otherwise use "root@<server-ip>".
+# NFS_EXPORT_TOP is the server directory corresponding to the fuzzer TOP.
+# NFS_BASELINE contains the same content as NFS_EXPORT_TOP.
+# ============================================================
+
+NFS_SERVER="local"
+NFS_EXPORT_TOP="<FILL_NFS_EXPORT_TOP>"
+NFS_BASELINE="<FILL_NFS_BASELINE>"
+NFS_DELETE_TIMEOUT_SEC=60
+NFS_RSYNC_TIMEOUT_SEC=60
+# "ssh" for key-based access; e.g. "sshpass -p 123456 ssh" if needed.
+NFS_SSH_BIN="ssh"
+NFS_SSH_OPTS="-o StrictHostKeyChecking=no"

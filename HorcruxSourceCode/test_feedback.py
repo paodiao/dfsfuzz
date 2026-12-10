@@ -1,0 +1,1207 @@
+import csv
+import json
+import os
+import stat
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from feedback.callrecorder import CallRecorder
+from feedback.fs_md import project_fs_md, testdir_ino
+from feedback.kcov import KCOV_ENTRIES, KcovSampler
+from feedback.servercov import ServerCovDaemon
+from feedback.session import FeedbackSession
+from feedback.tracer import TraceDaemon
+from feedback.ucov import (AREA_BYTES, CLIENT_AREAS, MAX_PCS, SERVER_AREAS,
+                           UcovClient, UcovServer, load_pool)
+from dfsFuzzer import _client_index_from_tid, _run_processes
+from oracle_generic import FileMeta, snapshot
+from unittest import mock
+
+
+class _FailingHandle:
+    def write(self, *args, **kwargs):
+        raise RuntimeError("simulated recorder write failure")
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class FsMdProjectionTest(unittest.TestCase):
+    def test_hmdfs_keeps_conflict_and_skips_root(self):
+        snaps = [{
+            ".": SimpleNamespace(ino=6, mode=stat.S_IFDIR, size=0),
+            "a/b": SimpleNamespace(ino=11, mode=stat.S_IFREG, size=7),
+            "x_conflict_dev1": SimpleNamespace(ino=12, mode=stat.S_IFREG, size=8),
+        }]
+        fs = project_fs_md(snaps, "hmdfs")
+        self.assertNotIn(".", fs["0"])
+        self.assertEqual(fs["0"]["a/b"].ino, 11)
+        self.assertIn("x_conflict_dev1", fs["0"])
+
+    def test_nfs_filters_silly_names(self):
+        snaps = [{
+            ".": SimpleNamespace(ino=20, mode=stat.S_IFDIR, size=0),
+            "a": SimpleNamespace(ino=21, mode=stat.S_IFREG, size=1),
+            ".nfs0123456789abcdef01234567": SimpleNamespace(
+                ino=22, mode=stat.S_IFREG, size=2),
+        }]
+        fs = project_fs_md(snaps, "nfs")
+        self.assertIn("a", fs["0"])
+        self.assertNotIn(".nfs0123456789abcdef01234567", fs["0"])
+
+    def test_testdir_prefers_snapshot_root(self):
+        snaps = [{".": SimpleNamespace(ino=42, mode=stat.S_IFDIR, size=0)}]
+        ino, diags = testdir_ino(snaps, [])
+        self.assertEqual(ino, 42)
+        self.assertEqual(diags, [])
+
+    def test_testdir_snapshot0_wins_and_mismatch_is_reported(self):
+        snaps = [
+            {".": SimpleNamespace(ino=42, mode=stat.S_IFDIR, size=0)},
+            {".": SimpleNamespace(ino=99, mode=stat.S_IFDIR, size=0)},
+        ]
+        ino, diags = testdir_ino(snaps, [])
+        self.assertEqual(ino, 42)
+        self.assertTrue(any("mismatch" in diag for diag in diags))
+
+    def test_testdir_falls_back_when_snapshot0_has_no_root(self):
+        snaps = [
+            {"a": SimpleNamespace(ino=1, mode=stat.S_IFREG, size=0)},
+            {".": SimpleNamespace(ino=99, mode=stat.S_IFDIR, size=0)},
+        ]
+        ino, diags = testdir_ino(snaps, [])
+        self.assertEqual(ino, 99)
+        self.assertTrue(any("snapshot 0" in diag for diag in diags))
+
+    def test_testdir_stats_all_mounts_when_no_snapshot_root(self):
+        stats = {
+            "/mnt/a": SimpleNamespace(st_ino=7),
+            "/mnt/b": SimpleNamespace(st_ino=8),
+        }
+        with mock.patch("feedback.fs_md.os.stat",
+                        side_effect=lambda path: stats[path]):
+            ino, diags = testdir_ino([], list(stats))
+        self.assertEqual(ino, 7)
+        self.assertTrue(any("mismatch" in diag for diag in diags))
+
+
+class CallRecorderTest(unittest.TestCase):
+    def test_records_mount_operations_and_roles(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            path = os.path.join(mount, "a.txt")
+            renamed = os.path.join(mount, "b.txt")
+            with CallRecorder(round_dir=round_dir, round_id=3,
+                              client=0, mount=mount, dfs_type="nfs"):
+                fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o644)
+                os.write(fd, b"abc")
+                os.close(fd)
+                os.rename(path, renamed)
+                os.stat(renamed)
+            rows = []
+            with open(os.path.join(round_dir, "client0.calls.jsonl"),
+                      encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            names = [row["call_name"] for row in rows]
+            self.assertIn("open", names)
+            self.assertIn("write", names)
+            self.assertIn("close", names)
+            self.assertIn("rename", names)
+            self.assertIn("stat", names)
+            rename = [row for row in rows if row["call_name"] == "rename"][0]
+            self.assertEqual(rename["path"], path)
+            self.assertEqual(rename["path2"], renamed)
+
+    def test_symlink_target_roles(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            target = os.path.join(mount, "target")
+            link = os.path.join(mount, "link")
+            try:
+                with CallRecorder(round_dir=round_dir, round_id=4,
+                                  client=1, mount=mount, dfs_type="glusterfs"):
+                    os.symlink(target, link)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink not permitted on this host")
+            with open(os.path.join(round_dir, "client1.calls.jsonl"),
+                      encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            sym = [row for row in rows if row["call_name"] == "symlink"][0]
+            self.assertEqual(sym["path"], link)
+            self.assertEqual(sym["path2"], target)
+
+    def test_fd_derived_flag_on_write(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            path = os.path.join(mount, "a")
+            with CallRecorder(round_dir=round_dir, round_id=5,
+                              client=2, mount=mount, dfs_type="nfs"):
+                fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o644)
+                os.write(fd, b"x")
+                os.close(fd)
+            with open(os.path.join(round_dir, "client2.calls.jsonl"),
+                      encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            write = [row for row in rows if row["call_name"] == "write"][0]
+            opened = [row for row in rows if row["call_name"] == "open"][0]
+            self.assertTrue(write["fd_derived"])
+            self.assertFalse(opened["fd_derived"])
+
+    def test_rename_outside_mount_not_recorded(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            outside = os.path.join(root, "outside")
+            os.makedirs(mount)
+            os.makedirs(outside)
+            source = os.path.join(mount, "a")
+            target = os.path.join(outside, "b")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            with CallRecorder(round_dir=round_dir, round_id=6,
+                              client=0, mount=mount, dfs_type="nfs"):
+                os.rename(source, target)
+                with self.assertRaises(OSError):
+                    os.rename(os.path.join(mount, "missing"),
+                              os.path.join(outside, "c"))
+            calls_path = os.path.join(round_dir, "client0.calls.jsonl")
+            rows = []
+            if os.path.exists(calls_path):
+                with open(calls_path, encoding="utf-8") as handle:
+                    rows = [json.loads(line) for line in handle if line.strip()]
+            self.assertNotIn("rename", [row["call_name"] for row in rows])
+
+    def test_hardlink_source_outside_mount_not_recorded(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            outside = os.path.join(root, "outside")
+            os.makedirs(mount)
+            os.makedirs(outside)
+            source = os.path.join(outside, "a")
+            target = os.path.join(mount, "b")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            with CallRecorder(round_dir=round_dir, round_id=7,
+                              client=0, mount=mount, dfs_type="nfs"):
+                os.link(source, target)
+            calls_path = os.path.join(round_dir, "client0.calls.jsonl")
+            rows = []
+            if os.path.exists(calls_path):
+                with open(calls_path, encoding="utf-8") as handle:
+                    rows = [json.loads(line) for line in handle if line.strip()]
+            self.assertNotIn("link", [row["call_name"] for row in rows])
+
+    def test_record_failure_does_not_change_syscall(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            path = os.path.join(mount, "a")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            with CallRecorder(round_dir=round_dir, round_id=8,
+                              client=0, mount=mount, dfs_type="nfs") as recorder:
+                original = recorder._handle
+                recorder._handle = _FailingHandle()
+                original.close()
+                value = os.stat(path)
+                self.assertTrue(recorder.failed)
+                self.assertEqual(value.st_size, 1)
+
+    def test_enter_failure_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            with mock.patch("feedback.callrecorder.os.makedirs",
+                            side_effect=OSError("simulated mkdir failure")):
+                with CallRecorder(round_dir=round_dir, round_id=9,
+                                  client=0, mount=mount,
+                                  dfs_type="nfs") as recorder:
+                    self.assertTrue(recorder.failed)
+                    self.assertFalse(recorder.enabled)
+            self.assertTrue(recorder.diag)
+
+    def test_failed_fd_write_keeps_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            path = os.path.join(mount, "a")
+            with CallRecorder(round_dir=round_dir, round_id=10,
+                              client=0, mount=mount, dfs_type="nfs") as recorder:
+                recorder.fd_path[999999] = path
+                with self.assertRaises(OSError):
+                    os.write(999999, b"x")
+            with open(os.path.join(round_dir, "client0.calls.jsonl"),
+                      encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            write = [row for row in rows if row["call_name"] == "write"][0]
+            self.assertEqual(write["path"], path)
+            self.assertTrue(write["fd_derived"])
+            self.assertLess(write["ret"], 0)
+
+
+    def test_pathlike_path_is_recorded(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            path = os.path.join(mount, "a")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            with CallRecorder(round_dir=round_dir, round_id=11,
+                              client=0, mount=mount, dfs_type="nfs"):
+                os.stat(Path(path))
+            with open(os.path.join(round_dir, "client0.calls.jsonl"),
+                      encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            stat = [row for row in rows if row["call_name"] == "stat"][0]
+            self.assertEqual(stat["path"], path)
+
+    def test_bytes_path_normalization(self):
+        with tempfile.TemporaryDirectory() as root:
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            path = os.path.join(mount, "a")
+            recorder = CallRecorder(round_dir=os.path.join(root, "round"),
+                                    client=0, mount=mount)
+            self.assertTrue(recorder._under_mount(os.fsencode(path)))
+            self.assertEqual(recorder._path_text(os.fsencode(path)), path)
+
+    def test_read_ret_is_length(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            path = os.path.join(mount, "a")
+            with CallRecorder(round_dir=round_dir, round_id=12,
+                              client=0, mount=mount, dfs_type="nfs"):
+                fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+                os.write(fd, b"abcd")
+                os.lseek(fd, 0, os.SEEK_SET)
+                self.assertEqual(os.read(fd, 2), b"ab")
+                os.close(fd)
+            with open(os.path.join(round_dir, "client0.calls.jsonl"),
+                      encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            read = [row for row in rows if row["call_name"] == "read"][0]
+            self.assertEqual(read["ret"], 2)
+
+    def test_listdir_getdents_ret_is_count(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            mount = os.path.join(root, "mnt")
+            os.makedirs(mount)
+            for name in ("a", "b"):
+                with open(os.path.join(mount, name), "w",
+                          encoding="utf-8") as handle:
+                    handle.write("x")
+            with CallRecorder(round_dir=round_dir, round_id=13,
+                              client=0, mount=mount, dfs_type="nfs"):
+                entries = os.listdir(mount)
+            with open(os.path.join(round_dir, "client0.calls.jsonl"),
+                      encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            getdents = [row for row in rows
+                        if row["call_name"] == "getdents64"][0]
+            self.assertEqual(getdents["ret"], len(entries))
+
+
+class KcovReadTest(unittest.TestCase):
+    def test_full_buffer_clamps_to_entries_minus_one(self):
+        sampler = KcovSampler()
+        sampler.mapping = bytearray(8 + KCOV_ENTRIES * 8)
+        struct.pack_into("Q", sampler.mapping, 0, KCOV_ENTRIES)
+        pcs, truncated = sampler.read()
+        self.assertTrue(truncated)
+        self.assertEqual(len(pcs), KCOV_ENTRIES - 1)
+
+    def test_unavailable_records_diag(self):
+        with mock.patch("feedback.kcov.os.open",
+                        side_effect=OSError("denied")):
+            sampler = KcovSampler()
+            with sampler:
+                pass
+        self.assertFalse(sampler.enabled)
+        self.assertTrue(any("KCOV" in d for d in sampler.diag))
+
+
+class UcovBoundsTest(unittest.TestCase):
+    @staticmethod
+    def _full_area():
+        area = [0] * (MAX_PCS + 4)
+        area[0] = MAX_PCS + 1
+        area[1] = 0
+        area[2] = 123
+        for index in range(MAX_PCS):
+            area[index + 3] = index + 1
+        return area
+
+    def test_server_clamps_and_flags_truncation(self):
+        server = UcovServer()
+        server.areas = [self._full_area()]
+        with tempfile.TemporaryDirectory() as root:
+            server.collect(root, 1)
+            with open(os.path.join(root, "server.ucov.jsonl"),
+                      encoding="utf-8") as handle:
+                sample = json.loads(handle.readline())
+        self.assertTrue(sample["truncated"])
+        self.assertEqual(len(sample["pcs"]), MAX_PCS)
+
+    def test_client_clamps_and_flags_truncation(self):
+        with tempfile.TemporaryDirectory() as root:
+            client = UcovClient(0, root)
+            client.enabled = True
+            client.area = self._full_area()
+            self.assertTrue(client.stop())
+            with open(os.path.join(root, "client0.ucov.jsonl"),
+                      encoding="utf-8") as handle:
+                sample = json.loads(handle.readline())
+        self.assertTrue(sample["truncated"])
+        self.assertEqual(len(sample["pcs"]), MAX_PCS)
+
+
+class SnapshotInoTest(unittest.TestCase):
+    def test_filemeta_has_inode(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "x")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            snaps = snapshot(root, "hmdfs")
+            self.assertIn(path.replace(root, "").lstrip(os.sep), snaps)
+            meta = snaps["x"]
+            self.assertEqual(meta.ino, os.stat(path).st_ino)
+
+
+class SessionGateTest(unittest.TestCase):
+    def test_pass_commits_and_fail_discards(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True)
+            snaps = [{".": SimpleNamespace(ino=5, mode=stat.S_IFDIR, size=0),
+                      "a": SimpleNamespace(ino=6, mode=stat.S_IFREG, size=3)}]
+            session.begin_round(1)
+            session.end_exec()
+            session.finish_round(True, snaps)
+            self.assertTrue(os.path.exists(os.path.join(
+                root, "feedback", "round-000001", "input.json")))
+            session.begin_round(2)
+            session.end_exec()
+            session.finish_round(False, snaps, reason="test")
+            self.assertFalse(os.path.exists(os.path.join(
+                root, "feedback", "round-000002")))
+            # A passing round without end_exec must be dropped, not committed
+            # with post-oracle coverage.
+            session.begin_round(3)
+            session.finish_round(True, snaps)
+            self.assertFalse(os.path.exists(os.path.join(
+                root, "feedback", "round-000003")))
+            self.assertIsNone(session.round_dir)
+            self.assertTrue(any("end_exec missing" in d
+                                for d in session.diags))
+            session.close()
+
+
+class UcovPoolTest(unittest.TestCase):
+    def _write_pool(self, path, server_count=SERVER_AREAS,
+                    client_count=CLIENT_AREAS):
+        payload = {
+            "version": 1,
+            "area_bytes": AREA_BYTES,
+            "server": list(range(server_count)),
+            "client": list(range(1000, 1000 + client_count)),
+            "spec_fifos": ["/tmp/spec-a", "/tmp/spec-b", "/tmp/spec-c"],
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        return payload
+
+    def test_load_pool_accepts_expected_shape(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "pool.json")
+            self._write_pool(path)
+            pool = load_pool(path)
+            self.assertEqual(len(pool["server"]), SERVER_AREAS)
+            self.assertEqual(len(pool["client"]), CLIENT_AREAS)
+            self.assertEqual(pool["area_bytes"], AREA_BYTES)
+
+    def test_load_pool_rejects_wrong_counts(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "pool.json")
+            self._write_pool(path, server_count=2)
+            with self.assertRaises(ValueError):
+                load_pool(path)
+
+    def test_load_pool_rejects_non_integer_ids(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "pool.json")
+            payload = self._write_pool(path)
+            payload["server"] = [{}] * SERVER_AREAS
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            with self.assertRaises(ValueError):
+                load_pool(path)
+
+    def test_load_pool_rejects_duplicate_ids(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "pool.json")
+            payload = self._write_pool(path)
+            payload["client"] = [1000] * CLIENT_AREAS
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            with self.assertRaises(ValueError):
+                load_pool(path)
+
+    def test_load_pool_rejects_overlapping_pools(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "pool.json")
+            payload = self._write_pool(path)
+            payload["client"] = list(range(CLIENT_AREAS))
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            with self.assertRaises(ValueError):
+                load_pool(path)
+
+
+class _FakeDaemon:
+    def __init__(self):
+        self.binary = ""
+        self.diag = []
+        self.proc = None
+        self.ready_detail = {}
+        self.starts = 0
+        self.stops = 0
+
+    def start(self, round_dir):
+        self.starts += 1
+        return True
+
+    def check_alive(self):
+        return None
+
+    def stop(self, timeout=5.0):
+        self.stops += 1
+
+
+class _RaisingDaemon(_FakeDaemon):
+    def stop(self, timeout=5.0):
+        self.stops += 1
+        raise subprocess.TimeoutExpired("fake-daemon", timeout)
+
+
+class _NotReadyDaemon(_FakeDaemon):
+    def start(self, round_dir):
+        self.starts += 1
+        return False
+
+
+class _DeadDaemon(_FakeDaemon):
+    def check_alive(self):
+        return "fake daemon exited during workload (rc=1)"
+
+
+class TraceDaemonArgsTest(unittest.TestCase):
+    def _args(self, bpf_path):
+        captured = {}
+
+        class FakePopen:
+            def __init__(self, args, **kwargs):
+                captured["args"] = args
+                if "--ready" in args:
+                    with open(args[args.index("--ready") + 1], "w",
+                              encoding="utf-8") as handle:
+                        handle.write(
+                            '{"ready":true,"attached":4,"failed":0}\n')
+
+            def poll(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as round_dir:
+            with mock.patch("feedback.tracer.subprocess.Popen", FakePopen):
+                daemon = TraceDaemon(
+                    "/usr/bin/horcrux-trace-gfs", "glusterfs",
+                    bpf_path=bpf_path, trace_root="test_dfs_fuzzer")
+                daemon.start(round_dir)
+        return captured["args"]
+
+    def test_gfs_omits_empty_bpf(self):
+        args = self._args("")
+        self.assertNotIn("--bpf", args)
+        self.assertIn("--fuse-so", args)
+        self.assertIn("--out", args)
+        self.assertIn("--trace-root", args)
+
+    def test_gfs_passes_explicit_bpf(self):
+        args = self._args("/tmp/glusterfs_trace.bpf.o")
+        self.assertIn("--bpf", args)
+        index = args.index("--bpf")
+        self.assertEqual(args[index + 1], "/tmp/glusterfs_trace.bpf.o")
+
+
+class TraceDaemonReadyTest(unittest.TestCase):
+    def _run(self, detail, timeout=5.0):
+        with tempfile.TemporaryDirectory() as round_dir:
+            class FakePopen:
+                def __init__(self, args, **kwargs):
+                    self.returncode = None
+                    if detail is not None and "--ready" in args:
+                        with open(args[args.index("--ready") + 1], "w",
+                                  encoding="utf-8") as handle:
+                            json.dump(detail, handle)
+
+                def poll(self):
+                    return None
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with mock.patch("feedback.tracer.subprocess.Popen", FakePopen):
+                daemon = TraceDaemon("fake-trace", "nfs")
+                daemon.ready_timeout = timeout
+                ok = daemon.start(round_dir)
+            return ok, daemon.diag
+
+    def test_ready_status_success(self):
+        ok, diag = self._run(
+            {"ready": True, "attached": 2, "failed": 0})
+        self.assertTrue(ok)
+        self.assertEqual(diag, [])
+
+    def test_attach_failure_is_unavailable(self):
+        ok, diag = self._run(
+            {"ready": True, "attached": 2, "failed": 1})
+        self.assertFalse(ok)
+        self.assertTrue(any("not ready" in d for d in diag))
+
+    def test_ready_timeout_is_unavailable(self):
+        ok, diag = self._run(None, timeout=0.02)
+        self.assertFalse(ok)
+        self.assertTrue(any("timeout" in d for d in diag))
+
+
+class ServerCovReadyTest(unittest.TestCase):
+    def _run(self, detail, timeout=5.0):
+        with tempfile.TemporaryDirectory() as round_dir:
+            class FakePopen:
+                def __init__(self, args, **kwargs):
+                    self.returncode = None
+                    if detail is not None and "--ready" in args:
+                        with open(args[args.index("--ready") + 1], "w",
+                                  encoding="utf-8") as handle:
+                            json.dump(detail, handle)
+
+                def poll(self):
+                    return None
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with mock.patch("feedback.servercov.subprocess.Popen", FakePopen):
+                daemon = ServerCovDaemon("fake-server-cov")
+                daemon.ready_timeout = timeout
+                ok = daemon.start(round_dir)
+            return ok, daemon.diag
+
+    def test_ready_status_success(self):
+        ok, diag = self._run({"ready": True, "enabled_handles": 100})
+        self.assertTrue(ok)
+        self.assertEqual(diag, [])
+
+    def test_no_handles_is_unavailable(self):
+        ok, diag = self._run({"ready": True, "enabled_handles": 0})
+        self.assertFalse(ok)
+        self.assertTrue(any("not ready" in d for d in diag))
+
+
+class TraceStatsTest(unittest.TestCase):
+    def test_nfs_drop_count_becomes_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            with open(stats_path, "w", encoding="utf-8") as handle:
+                json.dump({"nfs_drop_count": 7}, handle)
+            daemon = TraceDaemon("fake-trace", "nfs")
+            daemon.stats_path = stats_path
+            daemon._read_stats()
+            self.assertEqual(daemon.stats["nfs_drop_count"], 7)
+            self.assertTrue(any("dropped 7" in d for d in daemon.diag))
+
+    def test_zero_drop_count_is_quiet(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            with open(stats_path, "w", encoding="utf-8") as handle:
+                json.dump({"nfs_drop_count": 0, "available": True}, handle)
+            daemon = TraceDaemon("fake-trace", "nfs")
+            daemon.stats_path = stats_path
+            daemon._read_stats()
+            self.assertEqual(daemon.diag, [])
+
+    def test_unavailable_drop_stats_becomes_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            with open(stats_path, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "nfs_drop_count": 0,
+                    "available": False,
+                    "error": "nfs drop map read failed",
+                }, handle)
+            daemon = TraceDaemon("fake-trace", "nfs")
+            daemon.stats_path = stats_path
+            daemon._read_stats()
+            self.assertFalse(daemon.stats["available"])
+            self.assertTrue(
+                any("unavailable" in d for d in daemon.diag))
+            self.assertTrue(
+                any("nfs drop map read failed" in d for d in daemon.diag))
+            self.assertFalse(
+                any("dropped 0" in d for d in daemon.diag))
+
+    def test_missing_stats_file_when_ready_becomes_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            daemon = TraceDaemon("fake-trace", "nfs")
+            daemon.stats_path = stats_path
+            daemon.ready = True
+            daemon._read_stats()
+            self.assertTrue(
+                any("stats missing" in d for d in daemon.diag))
+
+    def test_missing_stats_file_when_not_ready_is_quiet(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            daemon = TraceDaemon("fake-trace", "nfs")
+            daemon.stats_path = stats_path
+            daemon.ready = False
+            daemon._read_stats()
+            self.assertEqual(daemon.diag, [])
+
+    def test_gfs_stats_loss_becomes_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            with open(stats_path, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "available": True,
+                    "merged": 10,
+                    "final_events": 8,
+                    "dropped": 1,
+                    "missing_d": 0,
+                    "missing_r": 1,
+                    "missing_s": 0,
+                    "drop_xattr": 0,
+                    "drop_lookup": 0,
+                    "out_of_root": 0,
+                    "path2_out_of_root": 0,
+                    "unmapped_opcode": 0,
+                }, handle)
+            daemon = TraceDaemon("fake-trace", "glusterfs")
+            daemon.stats_path = stats_path
+            daemon._read_stats()
+            self.assertEqual(daemon.stats["merged"], 10)
+            self.assertTrue(any(
+                "glusterfs trace loss" in d and "dropped=1" in d
+                for d in daemon.diag))
+
+    def test_gfs_zero_stats_is_quiet(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            with open(stats_path, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "available": True,
+                    "merged": 0,
+                    "final_events": 0,
+                    "dropped": 0,
+                    "missing_d": 0,
+                    "missing_r": 0,
+                    "missing_s": 0,
+                    "drop_xattr": 0,
+                    "drop_lookup": 0,
+                    "out_of_root": 0,
+                    "path2_out_of_root": 0,
+                    "unmapped_opcode": 0,
+                }, handle)
+            daemon = TraceDaemon("fake-trace", "glusterfs")
+            daemon.stats_path = stats_path
+            daemon._read_stats()
+            self.assertEqual(daemon.diag, [])
+
+    def test_gfs_missing_stats_file_when_ready_is_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            daemon = TraceDaemon("fake-trace", "glusterfs")
+            daemon.stats_path = stats_path
+            daemon.ready = True
+            daemon._read_stats()
+            self.assertTrue(any(
+                "glusterfs trace stats missing" in d for d in daemon.diag))
+
+
+class TraceDaemonStopTest(unittest.TestCase):
+    def test_double_timeout_does_not_raise(self):
+        class FakeProc:
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("trace", timeout)
+
+        daemon = TraceDaemon("fake-trace", "nfs")
+        daemon.proc = FakeProc()
+        daemon.stop()
+        self.assertIsNone(daemon.proc)
+        self.assertTrue(daemon.diag)
+
+
+class FeedbackRoundLifecycleTest(unittest.TestCase):
+    def test_end_exec_stops_collection_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            trace = _FakeDaemon()
+            server = _FakeDaemon()
+            session.trace = trace
+            session.server_cov = server
+            snaps = [{".": SimpleNamespace(ino=5, mode=stat.S_IFDIR, size=0),
+                      "a": SimpleNamespace(ino=6, mode=stat.S_IFREG, size=3)}]
+            session.begin_round(1)
+            session.end_exec()
+            self.assertEqual(trace.starts, 1)
+            self.assertEqual(server.starts, 1)
+            self.assertEqual(trace.stops, 1)
+            self.assertEqual(server.stops, 1)
+            self.assertTrue(session.exec_ended)
+            session.finish_round(True, snaps)
+            self.assertEqual(trace.stops, 1)
+            self.assertEqual(server.stops, 1)
+            session.close()
+
+    def test_close_removes_residual_temp_round(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            round_dir = session.begin_round(1)
+            self.assertIsNotNone(round_dir)
+            self.assertTrue(os.path.isdir(round_dir))
+            session.close()
+            self.assertFalse(os.path.exists(round_dir))
+            self.assertIsNone(session.round_dir)
+
+    def test_finish_round_move_failure_writes_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            temp_round = session.begin_round(1)
+            session.end_exec()
+            with mock.patch("feedback.session.os.replace",
+                            side_effect=OSError("simulated replace failure")), \
+                    mock.patch("feedback.session.shutil.copytree",
+                               side_effect=OSError("simulated copy failure")):
+                session.finish_round(True, [])
+            final_dir = os.path.join(root, "feedback", "round-000001")
+            with open(os.path.join(final_dir, "dag.json"),
+                      encoding="utf-8") as handle:
+                dag = json.load(handle)
+            self.assertTrue(any("finish_round move" in d
+                                and temp_round in d
+                                for d in dag["diag"]["collector"]))
+            self.assertTrue(os.path.isdir(temp_round))
+            session.close()
+
+    def test_finish_round_discards_when_collector_not_ready(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            session.trace = _NotReadyDaemon()
+            session.server_cov = _NotReadyDaemon()
+            session.begin_round(1)
+            session.end_exec()
+            session.finish_round(True, [])
+            self.assertFalse(os.path.exists(
+                os.path.join(root, "feedback", "round-000001")))
+            self.assertTrue(any("collector not ready" in d
+                                for d in session.diags))
+            self.assertEqual(session.summary()["trace_ready_failures"], 1)
+            self.assertEqual(
+                session.summary()["server_cov_ready_failures"], 1)
+            with open(os.path.join(root, "collector_failures.jsonl"),
+                      encoding="utf-8") as handle:
+                failures = [json.loads(line) for line in handle if line.strip()]
+            self.assertFalse(failures[0]["trace_ready"])
+            self.assertFalse(failures[0]["server_cov_ready"])
+            self.assertTrue(failures[0]["diags"])
+            session.close()
+
+    def test_end_exec_marks_daemon_dead_during_workload(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            session.trace = _DeadDaemon()
+            session.server_cov = _FakeDaemon()
+            session.begin_round(1)
+            session.end_exec()
+            self.assertFalse(session.trace_ready)
+            self.assertTrue(any("fake daemon exited" in d
+                                for d in session.diags))
+            session.finish_round(True, [])
+            self.assertFalse(os.path.exists(
+                os.path.join(root, "feedback", "round-000001")))
+            self.assertTrue(os.path.exists(
+                os.path.join(root, "collector_failures.jsonl")))
+            session.close()
+
+    def test_end_exec_survives_stop_errors(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            session.trace = _RaisingDaemon()
+            session.server_cov = _RaisingDaemon()
+            session.begin_round(1)
+            session.end_exec()
+            self.assertTrue(session.exec_ended)
+            self.assertTrue(any("trace stop" in d for d in session.diags))
+            session.close()
+
+    def test_begin_round_mkdir_failure_is_nonfatal(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            with mock.patch("feedback.session.os.makedirs",
+                            side_effect=OSError("simulated mkdir failure")):
+                self.assertIsNone(session.begin_round(2))
+            self.assertIsNone(session.round_dir)
+            self.assertTrue(session.diags)
+            self.assertNotIn("HORCRUX_FEEDBACK_ROUND_DIR", os.environ)
+            session.close()
+
+    def test_begin_round_environment_failure_cleans_up(self):
+        class FailingEnv(dict):
+            def __setitem__(self, key, value):
+                if key == "HORCRUX_FEEDBACK_ENABLED":
+                    raise RuntimeError("simulated environment failure")
+                super().__setitem__(key, value)
+
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            round_dir = os.path.join(session.tmp_root, "round-000001")
+            with mock.patch("feedback.session.os.environ",
+                            FailingEnv(os.environ)):
+                self.assertIsNone(session.begin_round(1))
+            self.assertFalse(os.path.exists(round_dir))
+            self.assertIsNone(session.round_dir)
+            self.assertTrue(any("begin_round environment" in d
+                                for d in session.diags))
+            session.close()
+
+    def test_finish_raw_tolerates_malformed_jsonl(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.calls.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write("{bad json}\n")
+            with open(os.path.join(final_dir, "events.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write("[]\n")
+            self.assertFalse(session._finish_raw(final_dir, []))
+            self.assertTrue(any("malformed JSONL" in d
+                                for d in session.diags))
+            session.close()
+
+    def test_finish_coverage_tolerates_invalid_pcs(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"source": "kcov",
+                                         "pcs": ["bad"]}) + "\n")
+            self.assertTrue(session._finish_coverage(final_dir))
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(rows[0]["cli_pcs"], "0")
+            self.assertTrue(any("invalid pcs" in d for d in session.diags))
+            session.close()
+
+    def test_finish_coverage_unavailable_sample_is_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "source": "kcov",
+                    "pcs": [],
+                    "available": False,
+                    "error": "KCOV enable failed",
+                }) + "\n")
+            with open(os.path.join(final_dir, "client1.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "source": "kcov",
+                    "pcs": [1, 2],
+                }) + "\n")
+            self.assertTrue(session._finish_coverage(final_dir))
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(rows[0]["cli_pcs"], "2")
+            self.assertTrue(any(
+                "coverage unavailable" in d and "KCOV enable failed" in d
+                for d in session.diags))
+            session.close()
+
+    def test_finish_coverage_truncated_sample_is_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "source": "kcov",
+                    "pcs": [1],
+                    "truncated": True,
+                }) + "\n")
+            self.assertTrue(session._finish_coverage(final_dir))
+            self.assertTrue(any("coverage truncated" in d
+                                for d in session.diags))
+            session.close()
+
+    def test_finish_coverage_keeps_valid_samples_with_invalid_peer(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"source": "kcov",
+                                         "pcs": [1, 2]}) + "\n")
+            with open(os.path.join(final_dir, "client1.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"source": "kcov",
+                                         "pcs": ["bad"]}) + "\n")
+            self.assertTrue(session._finish_coverage(final_dir))
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(rows[0]["cli_pcs"], "2")
+            session.close()
+
+    def test_finish_dag_tolerates_non_object(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      dag_bin="fake-dag",
+                                      trace_drain_ms=0)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+
+            def fake_run(args, **kwargs):
+                with open(args[2], "w", encoding="utf-8") as handle:
+                    json.dump([], handle)
+
+            with mock.patch("feedback.session.subprocess.run",
+                            side_effect=fake_run):
+                self.assertFalse(session._finish_dag(final_dir))
+            with open(os.path.join(final_dir, "dag.json"),
+                      encoding="utf-8") as handle:
+                dag = json.load(handle)
+            self.assertTrue(any("non-object" in d
+                                for d in dag["diag"]["collector"]))
+            session.close()
+
+
+class DagMetricsTest(unittest.TestCase):
+    def _session(self, root):
+        return FeedbackSession(root, "nfs", [root], enabled=True,
+                               dag_bin="fake-dag", trace_drain_ms=0)
+
+    def _run_dag(self, session, final_dir, payload):
+        def fake_run(args, **kwargs):
+            with open(args[2], "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+
+        with mock.patch("feedback.session.subprocess.run",
+                        side_effect=fake_run):
+            return session._finish_dag(final_dir)
+
+    def _rows(self, root):
+        path = os.path.join(root, "dag.csv")
+        with open(path, encoding="utf-8", newline="") as handle:
+            return list(csv.DictReader(handle))
+
+    def test_sched_new_counts_first_appearance_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = self._session(root)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            payload = {"pair_hashes": [1, 2], "sched_bit": 123,
+                       "events": 1, "vertices": 1, "hb_pairs": 1,
+                       "cc_pairs": 0}
+            self.assertTrue(self._run_dag(session, final_dir, payload))
+            self.assertTrue(self._run_dag(session, final_dir, payload))
+            rows = self._rows(root)
+            self.assertEqual([row["sched_new"] for row in rows], ["1", "0"])
+            self.assertEqual([row["sched_total"] for row in rows], ["1", "1"])
+            summary = session.summary()
+            self.assertEqual(summary["dag_sched_total"], 1)
+            self.assertEqual(summary["dag_semantics"], "monarch-back")
+            self.assertEqual(summary["dag_vertices_total"], 2)
+            self.assertEqual(summary["dag_hb_total"], 2)
+            self.assertEqual(summary["dag_cc_total"], 0)
+            session.close()
+
+    def test_empty_dag_keeps_monarch_back_sched_bit(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = self._session(root)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            payload = {"pair_hashes": [], "sched_bit": 123}
+            self.assertTrue(self._run_dag(session, final_dir, payload))
+            self.assertTrue(self._run_dag(session, final_dir, payload))
+            rows = self._rows(root)
+            self.assertEqual([row["sched_new"] for row in rows], ["1", "0"])
+            self.assertEqual([row["sched_total"] for row in rows], ["1", "1"])
+            session.close()
+
+
+class CoverageTotalsTest(unittest.TestCase):
+    def test_totals_are_cumulative(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            for round_id, pcs in ((1, [1, 2]), (2, [2, 3])):
+                final_dir = os.path.join(root, "final%d" % round_id)
+                os.makedirs(final_dir)
+                with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                          "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"source": "kcov",
+                                             "pcs": pcs}) + "\n")
+                session.round_id = round_id
+                self.assertTrue(session._finish_coverage(final_dir))
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(
+                [(row["cli_new"], row["cli_total"]) for row in rows],
+                [("2", "2"), ("1", "3")])
+            self.assertEqual(session.summary()["coverage_cli_total"], 3)
+            session.close()
+
+
+class AttributionTest(unittest.TestCase):
+    def test_ambiguous_pid_is_not_attributed(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "hmdfs", [root, root],
+                                      enabled=False)
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.calls.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"pid": 123, "client": 0}) + "\n")
+                handle.write(json.dumps({"pid": 123, "client": 1}) + "\n")
+            with open(os.path.join(final_dir, "events.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"pid": 123}) + "\n")
+            self.assertTrue(session._finish_raw(final_dir, []))
+            with open(os.path.join(final_dir, "input.json"),
+                      encoding="utf-8") as handle:
+                payload = json.load(handle)
+            self.assertEqual(payload["events"][0]["prog_idx"], -1)
+            self.assertTrue(any("multiple clients" in diag
+                                for diag in session.diags))
+            session.close()
+
+
+class ClientTidTest(unittest.TestCase):
+    def test_valid_tid(self):
+        self.assertEqual(_client_index_from_tid("client0"), 0)
+        self.assertEqual(_client_index_from_tid("client12"), 12)
+
+    def test_invalid_tid(self):
+        for value in ("", "client", "5", "client-1", "xclient1", None, 5):
+            with self.assertRaises(ValueError):
+                _client_index_from_tid(value)
+
+
+class _FakeProcess:
+    def __init__(self, exitcode):
+        self.exitcode = exitcode
+        self.started = False
+        self.alive = False
+
+    def start(self):
+        self.started = True
+
+    def join(self, timeout=None):
+        self.alive = False
+
+    def is_alive(self):
+        return self.alive
+
+
+class RunProcessesExitCodeTest(unittest.TestCase):
+    def _config(self, serial):
+        return SimpleNamespace(
+            serial=serial,
+            operation_timeout_sec=1.0,
+            start_delay_sec=0.0,
+        )
+
+    def test_serial_nonzero_exit_aborts(self):
+        procs = [_FakeProcess(0), _FakeProcess(1)]
+        self.assertTrue(_run_processes(procs, self._config(True)))
+        self.assertTrue(procs[0].started)
+        self.assertTrue(procs[1].started)
+
+    def test_serial_zero_exit_ok(self):
+        procs = [_FakeProcess(0)]
+        self.assertFalse(_run_processes(procs, self._config(True)))
+
+    def test_parallel_nonzero_exit_aborts(self):
+        procs = [_FakeProcess(0), _FakeProcess(1)]
+        self.assertTrue(_run_processes(procs, self._config(False)))
+
+    def test_parallel_zero_exit_ok(self):
+        procs = [_FakeProcess(0), _FakeProcess(0)]
+        self.assertFalse(_run_processes(procs, self._config(False)))
+
+
+if __name__ == "__main__":
+    unittest.main()

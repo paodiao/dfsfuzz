@@ -1,0 +1,735 @@
+"""Round lifecycle for optional Horcrux feedback.
+
+The session owns the raw snapshot projection and the consistency gate.  It is
+inert unless explicitly enabled, and every external tool failure becomes a
+diagnostic instead of aborting the fuzzer.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+
+from .fs_md import project_fs_md, testdir_ino, write_fs_md_json
+from .tracer import TraceDaemon
+from .servercov import ServerCovDaemon
+from .ucov import UcovClientPool, UcovServer
+from .report import (
+    COVERAGE_HEADER,
+    DAG_HEADER,
+    append_csv,
+    append_jsonl,
+    read_jsonl,
+    write_json,
+)
+
+
+ENV_ROUND_DIR = "HORCRUX_FEEDBACK_ROUND_DIR"
+ENV_ROUND_ID = "HORCRUX_FEEDBACK_ROUND_ID"
+ENV_DFS = "HORCRUX_FEEDBACK_DFS"
+ENV_ENABLED = "HORCRUX_FEEDBACK_ENABLED"
+
+
+class FeedbackSession:
+    def __init__(
+        self,
+        run_dir: str,
+        dfs_type: str,
+        mounts: Sequence[str],
+        *,
+        enabled: bool = False,
+        dag_bin: str = "",
+        trace_bin: str = "",
+        server_cov_bin: str = "",
+        trace_bpf: str = "",
+        glusterfs_fuse_so: str = "",
+        glusterfs_trace_root: str = "",
+        trace_drain_ms: int = 100,
+        skip_root: bool = False,
+    ) -> None:
+        self.run_dir = run_dir
+        self.dfs_type = dfs_type
+        self.mounts = list(mounts)
+        self.enabled = bool(enabled)
+        self.dag_bin = dag_bin
+        self.trace_bin = trace_bin
+        self.server_cov_bin = server_cov_bin
+        self.trace_bpf = trace_bpf
+        self.glusterfs_fuse_so = glusterfs_fuse_so
+        self.glusterfs_trace_root = glusterfs_trace_root
+        self.trace_drain_ms = int(trace_drain_ms or 0)
+        self.trace = TraceDaemon(
+            trace_bin, dfs_type,
+            fuse_so=glusterfs_fuse_so,
+            bpf_path=trace_bpf,
+            trace_root=glusterfs_trace_root,
+        )
+        self.server_cov = ServerCovDaemon(server_cov_bin)
+        self.ucov_server = UcovServer() if (enabled and dfs_type == "glusterfs") else None
+        self.ucov_clients = (UcovClientPool()
+                             if (enabled and dfs_type == "glusterfs") else None)
+        self.skip_root = bool(skip_root)
+        self.root = os.path.join(run_dir, "feedback")
+        self.tmp_root = os.path.join(run_dir, "feedback_tmp")
+        self.coverage_seen: set = set()
+        self.server_seen: set = set()
+        self.pair_seen: set = set()
+        self.sched_seen: set = set()
+        self.dag_semantics = "monarch-back"
+        self.dag_vertices_total = 0
+        self.dag_hb_total = 0
+        self.dag_cc_total = 0
+        self.round_dir: Optional[str] = None
+        self.round_id = 0
+        self.exec_ended = False
+        self.trace_ready = True
+        self.server_cov_ready = True
+        self.trace_ready_failures = 0
+        self.server_cov_ready_failures = 0
+        self._collector_failure_recorded = False
+        self.diags: List[str] = []
+        if self.enabled:
+            os.makedirs(self.root, exist_ok=True)
+            os.makedirs(self.tmp_root, exist_ok=True)
+            try:
+                if self.ucov_server is not None and not self.ucov_server.start():
+                    raise RuntimeError(
+                        "GlusterFS ucov server pool unavailable: %s; run "
+                        "native/ucov/bootstrap.py before glusterd" %
+                        "; ".join(self.ucov_server.diag))
+                if self.ucov_clients is not None and not self.ucov_clients.start():
+                    raise RuntimeError(
+                        "GlusterFS ucov client pool unavailable: %s; run "
+                        "native/ucov/bootstrap.py before glusterd" %
+                        "; ".join(self.ucov_clients.diag))
+            except Exception:
+                if self.ucov_server is not None:
+                    self.ucov_server.close()
+                if self.ucov_clients is not None:
+                    self.ucov_clients.close()
+                raise
+
+    # ------------------------------------------------------------------
+    # round lifecycle
+    # ------------------------------------------------------------------
+    def begin_round(self, round_id: int) -> Optional[str]:
+        self.round_id = round_id
+        self.exec_ended = False
+        self.round_dir = None
+        self.trace_ready = True
+        self.server_cov_ready = True
+        self._collector_failure_recorded = False
+        if not self.enabled:
+            return None
+        round_dir = os.path.join(self.tmp_root, "round-%06d" % round_id)
+        try:
+            if os.path.isdir(round_dir):
+                shutil.rmtree(round_dir)
+            os.makedirs(round_dir, exist_ok=False)
+        except Exception as exc:
+            self._diag_exc("begin_round mkdir %s" % round_dir, exc)
+            self._clear_env()
+            return None
+        self.round_dir = round_dir
+        if self.dfs_type == "glusterfs":
+            for label, pool in (("ucov clients reset", self.ucov_clients),
+                                ("ucov server reset", self.ucov_server)):
+                if pool is not None:
+                    try:
+                        pool.reset()
+                    except Exception as exc:
+                        self._diag_exc("begin_round " + label, exc)
+        try:
+            self.trace_ready = bool(self.trace.start(self.round_dir))
+        except Exception as exc:
+            self._diag_exc("begin_round trace start", exc)
+            self.trace_ready = False
+        if not self.trace_ready:
+            self.trace_ready_failures += 1
+            self.diags.append("trace collector unavailable this round")
+        if self.dfs_type == "nfs":
+            try:
+                self.server_cov_ready = bool(
+                    self.server_cov.start(self.round_dir))
+            except Exception as exc:
+                self._diag_exc("begin_round server cov start", exc)
+                self.server_cov_ready = False
+            if not self.server_cov_ready:
+                self.server_cov_ready_failures += 1
+                self.diags.append(
+                    "server coverage collector unavailable this round")
+        try:
+            os.environ[ENV_ENABLED] = "1"
+            os.environ[ENV_ROUND_DIR] = self.round_dir
+            os.environ[ENV_ROUND_ID] = str(round_id)
+            os.environ[ENV_DFS] = self.dfs_type
+        except Exception as exc:
+            self._diag_exc("begin_round environment", exc)
+            try:
+                self.discard_round("begin_round environment setup failed")
+            except Exception as cleanup_exc:
+                self._diag_exc("begin_round environment cleanup", cleanup_exc)
+                self.round_dir = None
+                self._clear_env()
+            return None
+        return self.round_dir
+
+    def end_exec(self, collect: bool = True) -> None:
+        """Close the execution-side collection window before the oracle."""
+        if not self.enabled or not self.round_dir or self.exec_ended:
+            return
+        try:
+            has_collector = (
+                bool(self.trace.binary) or bool(self.server_cov.binary)
+                or self.ucov_server is not None)
+            if collect and self.trace_drain_ms > 0 and has_collector:
+                time.sleep(self.trace_drain_ms / 1000.0)
+        except Exception as exc:
+            self._diag_exc("end_exec drain", exc)
+        for label, daemon, attr, counter in (
+                ("trace", self.trace, "trace_ready",
+                 "trace_ready_failures"),
+                ("server cov", self.server_cov, "server_cov_ready",
+                 "server_cov_ready_failures")):
+            if label == "server cov" and self.dfs_type != "nfs":
+                continue
+            try:
+                message = daemon.check_alive()
+            except Exception as exc:
+                message = "%s liveness check failed: %s" % (label, exc)
+            if message:
+                if getattr(self, attr):
+                    setattr(self, attr, False)
+                    setattr(self, counter, getattr(self, counter) + 1)
+                self.diags.append(message)
+        for label, stop in (("trace stop", self.trace.stop),
+                            ("server cov stop", self.server_cov.stop)):
+            try:
+                stop()
+            except Exception as exc:
+                self._diag_exc("end_exec " + label, exc)
+        if self.ucov_server is not None:
+            if collect:
+                try:
+                    self.ucov_server.collect(self.round_dir, self.round_id)
+                except Exception as exc:
+                    self._diag_exc("end_exec ucov collect", exc)
+            try:
+                self.ucov_server.reset()
+            except Exception as exc:
+                self._diag_exc("end_exec ucov server reset", exc)
+        if self.ucov_clients is not None:
+            try:
+                self.ucov_clients.reset()
+            except Exception as exc:
+                self._diag_exc("end_exec ucov client reset", exc)
+        for component in (self.trace, self.server_cov,
+                          self.ucov_server, self.ucov_clients):
+            self._take_component_diags(component)
+        self.exec_ended = True
+
+    def discard_round(self, reason: str = "") -> None:
+        if not self.enabled or not self.round_dir:
+            return
+        try:
+            if reason:
+                self.diags.append(
+                    "round %d discarded: %s" % (self.round_id, reason))
+            if not self.exec_ended:
+                try:
+                    self.end_exec(collect=False)
+                except Exception as exc:
+                    self._diag_exc("discard_round end_exec", exc)
+            if not self.trace_ready or (
+                    self.dfs_type == "nfs" and not self.server_cov_ready):
+                self._record_collector_failure()
+            for label, stop in (("trace stop", self.trace.stop),
+                                ("server cov stop", self.server_cov.stop)):
+                try:
+                    stop()
+                except Exception as exc:
+                    self._diag_exc("discard_round " + label, exc)
+            for label, reset in (
+                    ("ucov clients reset", self.ucov_clients),
+                    ("ucov server reset", self.ucov_server)):
+                if reset is not None:
+                    try:
+                        reset.reset()
+                    except Exception as exc:
+                        self._diag_exc("discard_round " + label, exc)
+            try:
+                shutil.rmtree(self.round_dir)
+            except Exception as exc:
+                self._diag_exc("discard_round rmtree %s" % self.round_dir, exc)
+        finally:
+            self.round_dir = None
+            self._clear_env()
+
+    def finish_round(
+        self,
+        passed: bool,
+        snapshots: Iterable[Mapping[str, object]],
+        *,
+        exec_start: float = 0.0,
+        exec_end: float = 0.0,
+        reason: str = "",
+    ) -> None:
+        if not self.enabled:
+            return
+        if not passed:
+            self.discard_round(reason or "inconsistent")
+            return
+        if not self.round_dir:
+            return
+        if not self.exec_ended:
+            # A passing round must have closed its collection window before
+            # the oracle.  Do not collect/commit after the fact (that would
+            # include oracle traffic); drop the round instead.
+            self.discard_round("end_exec missing")
+            return
+        if not self.trace_ready or (
+                self.dfs_type == "nfs" and not self.server_cov_ready):
+            self.diags.append(
+                "feedback round discarded: collector not ready")
+            self._record_collector_failure()
+            self.discard_round("collector not ready")
+            return
+        final_dir = os.path.join(self.root, "round-%06d" % self.round_id)
+        try:
+            if os.path.isdir(final_dir):
+                shutil.rmtree(final_dir)
+            try:
+                os.replace(self.round_dir, final_dir)
+            except OSError:
+                os.makedirs(final_dir, exist_ok=True)
+                shutil.copytree(self.round_dir, final_dir, dirs_exist_ok=True)
+                shutil.rmtree(self.round_dir, ignore_errors=True)
+        except Exception as exc:
+            self._diag_exc(
+                "finish_round move %s failed (temp round preserved at %s)"
+                % (final_dir, self.round_dir), exc)
+            try:
+                os.makedirs(final_dir, exist_ok=True)
+                self._write_dag_diag(final_dir)
+            except Exception as diag_exc:
+                self._diag_exc("finish_round move diag", diag_exc)
+            self.round_dir = None
+            self._clear_env()
+            return
+        self.round_dir = None
+
+        raw_ok = False
+        try:
+            raw_ok = self._finish_raw(final_dir, snapshots)
+        except Exception as exc:
+            self._diag_exc("finish_round raw", exc)
+        try:
+            self._finish_coverage(final_dir)
+        except Exception as exc:
+            self._diag_exc("finish_round coverage", exc)
+        if raw_ok:
+            try:
+                self._finish_dag(final_dir)
+            except Exception as exc:
+                self._diag_exc("finish_round dag", exc)
+        else:
+            self.diags.append("dag skipped: raw input incomplete")
+            try:
+                self._write_dag_diag(final_dir)
+            except Exception as exc:
+                self._diag_exc("finish_round dag diag", exc)
+        self._clear_env()
+
+    def close(self) -> None:
+        try:
+            if self.round_dir is not None and not self.exec_ended:
+                try:
+                    self.end_exec(collect=False)
+                except Exception as exc:
+                    self._diag_exc("close end_exec", exc)
+            for label, stop in (("trace stop", self.trace.stop),
+                                ("server cov stop", self.server_cov.stop)):
+                try:
+                    stop()
+                except Exception as exc:
+                    self._diag_exc("close " + label, exc)
+            for label, component in (("ucov server", self.ucov_server),
+                                     ("ucov clients", self.ucov_clients)):
+                if component is not None:
+                    try:
+                        component.close()
+                    except Exception as exc:
+                        self._diag_exc("close " + label, exc)
+            self._take_component_diags(self.trace)
+            self._take_component_diags(self.server_cov)
+            self._take_component_diags(self.ucov_server)
+            self._take_component_diags(self.ucov_clients)
+        finally:
+            if self.round_dir is not None:
+                try:
+                    shutil.rmtree(self.round_dir)
+                except Exception as exc:
+                    self._diag_exc("close rmtree %s" % self.round_dir, exc)
+                self.round_dir = None
+            self._clear_env()
+
+    def summary(self) -> Dict[str, object]:
+        if not self.enabled:
+            return {}
+        return {
+            "feedback_enabled": True,
+            "coverage_cli_total": len(self.coverage_seen),
+            "coverage_srv_total": len(self.server_seen),
+            "dag_semantics": self.dag_semantics,
+            "dag_vertices_total": self.dag_vertices_total,
+            "dag_hb_total": self.dag_hb_total,
+            "dag_cc_total": self.dag_cc_total,
+            "dag_pair_hashes_total": len(self.pair_seen),
+            "dag_sched_total": len(self.sched_seen),
+            "trace_ready_failures": self.trace_ready_failures,
+            "server_cov_ready_failures": self.server_cov_ready_failures,
+        }
+
+    def _diag_exc(self, where: str, exc: BaseException) -> None:
+        self.diags.append("%s: %s" % (where, exc))
+
+    def _record_collector_failure(self) -> None:
+        if self._collector_failure_recorded:
+            return
+        self._collector_failure_recorded = True
+        payload = {
+            "round_id": self.round_id,
+            "trace_ready": bool(self.trace_ready),
+            "server_cov_ready": bool(self.server_cov_ready),
+            "trace_detail": getattr(self.trace, "ready_detail", {}),
+            "server_detail": getattr(self.server_cov, "ready_detail", {}),
+            "diags": list(self.diags),
+        }
+        try:
+            append_jsonl(
+                os.path.join(self.run_dir, "collector_failures.jsonl"),
+                payload)
+        except Exception as exc:
+            self._diag_exc("collector failure log", exc)
+
+    def _take_component_diags(self, component: object) -> None:
+        if component is None:
+            return
+        try:
+            self.diags.extend(component.diag)
+            component.diag.clear()
+        except Exception:
+            pass
+
+    def _write_dag_diag(self, final_dir: str) -> None:
+        write_json(os.path.join(final_dir, "dag.json"), {
+            "diag": {"collector": list(self.diags)},
+        })
+        self.diags.clear()
+
+    def _clear_env(self) -> None:
+        for key in (ENV_ENABLED, ENV_ROUND_DIR, ENV_ROUND_ID, ENV_DFS):
+            os.environ.pop(key, None)
+
+    # ------------------------------------------------------------------
+    # outputs
+    # ------------------------------------------------------------------
+    def _mount_roots(self) -> Dict[str, str]:
+        roots: Dict[str, str] = {}
+        for idx, mount in enumerate(self.mounts):
+            if self.dfs_type == "hmdfs":
+                roots[str(idx)] = os.path.dirname(os.path.normpath(mount))
+            else:
+                roots[str(idx)] = os.path.normpath(mount)
+        return roots
+
+    def _finish_raw(self, final_dir: str,
+                    snapshots: Iterable[Mapping[str, object]]) -> bool:
+        raw_ok = True
+        try:
+            names = sorted(os.listdir(final_dir))
+        except OSError as exc:
+            self._diag_exc("finish_raw listdir %s" % final_dir, exc)
+            return False
+        calls: List[dict] = []
+        for name in names:
+            if not name.endswith(".calls.jsonl"):
+                continue
+            parse_diags: List[str] = []
+            rows = read_jsonl(os.path.join(final_dir, name), parse_diags)
+            if parse_diags:
+                self.diags.extend(parse_diags)
+                raw_ok = False
+            calls.extend(rows)
+        parse_diags = []
+        events = read_jsonl(os.path.join(final_dir, "events.jsonl"), parse_diags)
+        if parse_diags:
+            self.diags.extend(parse_diags)
+            raw_ok = False
+        pid_to_client = {}
+        ambiguous_pids = set()
+        for call in calls:
+            try:
+                pid = int(call.get("pid", -1))
+                client = int(call.get("client", -1))
+            except (TypeError, ValueError):
+                continue
+            if client < 0 or client >= len(self.mounts):
+                self.diags.append(
+                    "call pid %s has invalid client %s" % (pid, client))
+                continue
+            previous = pid_to_client.get(pid)
+            if previous is None:
+                pid_to_client[pid] = client
+            elif previous != client:
+                ambiguous_pids.add(pid)
+                self.diags.append(
+                    "pid %s maps to multiple clients: %s and %s"
+                    % (pid, previous, client))
+        for event in events:
+            try:
+                pid = int(event.get("pid", -1))
+            except (TypeError, ValueError):
+                pid = -1
+            if pid in ambiguous_pids:
+                event["prog_idx"] = -1
+                continue
+            client = pid_to_client.get(pid)
+            if client is None:
+                self.diags.append("trace event pid %s has no call client" % pid)
+                event["prog_idx"] = -1
+            else:
+                event["prog_idx"] = client
+        try:
+            snap_list = list(snapshots or [])
+        except Exception as exc:
+            self._diag_exc("finish_raw snapshots", exc)
+            snap_list = []
+            raw_ok = False
+        try:
+            fs_md = project_fs_md(snap_list, self.dfs_type, skip_root=True)
+        except Exception as exc:
+            self._diag_exc("finish_raw project_fs_md", exc)
+            fs_md = {}
+            raw_ok = False
+        try:
+            write_fs_md_json(os.path.join(final_dir, "fs_md.json"), fs_md)
+        except Exception as exc:
+            self._diag_exc("finish_raw fs_md.json", exc)
+            raw_ok = False
+        testdir = 0
+        if self.dfs_type == "nfs":
+            try:
+                testdir, diags = testdir_ino(snap_list, self.mounts)
+                self.diags.extend(diags)
+                if diags:
+                    raw_ok = False
+            except Exception as exc:
+                self._diag_exc("finish_raw testdir_ino", exc)
+                raw_ok = False
+        try:
+            payload = {
+                "schema_version": 1,
+                "dfs": self.dfs_type,
+                "round_id": self.round_id,
+                "mount_roots": self._mount_roots(),
+                "fs_md": {
+                    client: {
+                        p: {"ino": e.ino, "mode": e.mode, "size": e.size}
+                        for p, e in entries.items()
+                    }
+                    for client, entries in fs_md.items()
+                },
+                "testdir_ino": testdir,
+                "calls": calls,
+                "events": events,
+            }
+            write_json(os.path.join(final_dir, "input.json"), payload)
+        except Exception as exc:
+            self._diag_exc("finish_raw input.json", exc)
+            raw_ok = False
+        return raw_ok
+
+    def _finish_coverage(self, final_dir: str) -> bool:
+        client_pcs: set = set()
+        server_pcs: set = set()
+        client_count = 0
+        server_count = 0
+        try:
+            names = sorted(os.listdir(final_dir))
+        except OSError as exc:
+            self._diag_exc("finish_coverage listdir %s" % final_dir, exc)
+            return False
+        for name in names:
+            if not name.endswith((".kcov.jsonl", ".ucov.jsonl")):
+                continue
+            parse_diags: List[str] = []
+            rows = read_jsonl(os.path.join(final_dir, name), parse_diags)
+            if parse_diags:
+                self.diags.extend(parse_diags)
+            is_server = name.startswith("server.")
+            for row in rows:
+                available = row.get("available", True)
+                error = row.get("error")
+                if available is False:
+                    message = "coverage unavailable in %s" % name
+                    if error:
+                        message += ": %s" % error
+                    self.diags.append(message)
+                    continue
+                if error:
+                    self.diags.append(
+                        "coverage error in %s: %s" % (name, error))
+                if row.get("truncated"):
+                    self.diags.append("coverage truncated in %s" % name)
+                try:
+                    pcs = row.get("pcs") or []
+                    if not isinstance(pcs, (list, tuple)):
+                        raise TypeError("pcs is not a list")
+                    values = [int(v) for v in pcs]
+                except (TypeError, ValueError) as exc:
+                    # Match EIFuzz/Monarch: a missing or malformed client
+                    # sample contributes no coverage, but does not invalidate
+                    # samples from other clients/servers.
+                    self.diags.append(
+                        "finish_coverage invalid pcs in %s: %s" % (name, exc))
+                    continue
+                source = str(row.get("source", ""))
+                target = server_pcs if (is_server or "server" in source) else client_pcs
+                target.update(values)
+                if target is server_pcs:
+                    server_count += len(values)
+                else:
+                    client_count += len(values)
+        client_new = len(client_pcs - self.coverage_seen)
+        server_new = len(server_pcs - self.server_seen)
+        client_total = len(self.coverage_seen | client_pcs)
+        server_total = len(self.server_seen | server_pcs)
+        try:
+            append_csv(
+                os.path.join(self.run_dir, "coverage.csv"),
+                COVERAGE_HEADER,
+                [
+                    self.round_id, client_new, client_total,
+                    server_new, server_total, client_count, server_count,
+                ],
+            )
+        except Exception as exc:
+            self._diag_exc("finish_coverage append_csv", exc)
+            return False
+        self.coverage_seen.update(client_pcs)
+        self.server_seen.update(server_pcs)
+        return True
+
+    def _finish_dag(self, final_dir: str) -> bool:
+        input_path = os.path.join(final_dir, "input.json")
+        output_path = os.path.join(final_dir, "dag.json")
+        dag = {}
+        if self.dag_bin:
+            try:
+                subprocess.run(
+                    [self.dag_bin, input_path, output_path],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=120,
+                )
+                with open(output_path, "r", encoding="utf-8") as handle:
+                    dag = json.load(handle)
+            except Exception as exc:
+                self._diag_exc("dag helper failed", exc)
+                try:
+                    self._write_dag_diag(final_dir)
+                except Exception as diag_exc:
+                    self._diag_exc("dag helper diag write", diag_exc)
+                return False
+            if not isinstance(dag, dict):
+                self.diags.append("dag helper returned a non-object")
+                try:
+                    self._write_dag_diag(final_dir)
+                except Exception as exc:
+                    self._diag_exc("dag non-object diag write", exc)
+                return False
+        raw_hashes = dag.get("pair_hashes") or []
+        if not isinstance(raw_hashes, list):
+            self.diags.append("dag pair_hashes is not a list")
+            return False
+        hashes: List[int] = []
+        for value in raw_hashes:
+            if isinstance(value, bool) or not isinstance(value, int):
+                self.diags.append("dag pair_hashes contains a non-integer")
+                return False
+            hashes.append(value)
+        raw_sched = dag.get("sched_bit", 0)
+        if raw_sched is None:
+            raw_sched = 0
+        if (isinstance(raw_sched, bool) or not isinstance(raw_sched, int) or
+                raw_sched < 0 or raw_sched > 0xFFFFFFFF):
+            self.diags.append("dag sched_bit is invalid")
+            return False
+        sched_bit = raw_sched
+        # Keep monarch-back semantics: an empty DAG still hashes to the FNV
+        # basis and contributes one schedule bit, exactly like the baseline.
+        sched_new = 1 if sched_bit and sched_bit not in self.sched_seen else 0
+        sched_total = len(self.sched_seen) + sched_new
+        hash_set = set(hashes)
+        new_hashes = len(hash_set - self.pair_seen)
+        pair_total = len(self.pair_seen | hash_set)
+
+        def int_field(name: str) -> int:
+            value = dag.get(name, 0)
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return 0
+
+        semantics = str(dag.get("dag_semantics") or "monarch-back")
+        events_count = int_field("events")
+        vertices_count = int_field("vertices")
+        hb_count = int_field("hb_pairs")
+        cc_count = int_field("cc_pairs")
+        try:
+            append_csv(
+                os.path.join(self.run_dir, "dag.csv"),
+                DAG_HEADER,
+                [
+                    self.round_id,
+                    semantics,
+                    events_count,
+                    vertices_count,
+                    hb_count,
+                    cc_count,
+                    ",".join(str(h) for h in hashes),
+                    new_hashes,
+                    pair_total,
+                    sched_new,
+                    sched_total,
+                ],
+            )
+        except Exception as exc:
+            self._diag_exc("finish_dag append_csv", exc)
+            return False
+        self.dag_semantics = semantics
+        self.dag_vertices_total += vertices_count
+        self.dag_hb_total += hb_count
+        self.dag_cc_total += cc_count
+        self.pair_seen.update(hash_set)
+        if sched_new:
+            self.sched_seen.add(sched_bit)
+        diag = dag.get("diag")
+        if not isinstance(diag, dict):
+            diag = {}
+            dag["diag"] = diag
+        if self.diags:
+            diag["collector"] = list(self.diags)
+        try:
+            write_json(output_path, dag)
+        except Exception as exc:
+            self._diag_exc("finish_dag write_json", exc)
+            return False
+        self.diags.clear()
+        return True

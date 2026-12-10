@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.o
+native/trace/horcrux-trace
+native/trace/horcrux-trace-gfs
+native/cov/horcrux-cov-server
+native/ucov/libucov.so
+native/ucov/dfs-usp-gcc
+bin/horcrux-dag

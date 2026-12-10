@@ -1,0 +1,49 @@
+# ============================================================
+# Horcrux HMDFS shared-local restore configuration
+#
+# This mode mounts ONE lower source at THREE mount points and does
+# NOT start hmdfs_agent.  It is a local-only experiment: all three
+# mounts are views of the same lower directory, so it does not
+# exercise HMDFS remote/merge peers.
+#
+# For the real three-source/three-agent experiment use restore.conf
+# and restore_hmdfs.sh instead.
+#
+# Copy this file to restore_hmdfs_shared.conf and fill every
+# <FILL_...> value.
+# ============================================================
+
+HMDFS_SHARED_NODE_NUM=3
+
+# The single lower source restored by rsync.
+HMDFS_SHARED_SOURCE="<FILL_HMDFS_SHARED_SOURCE>"
+
+# Baseline contents mirror HMDFS_SHARED_SOURCE (no extra parent dir).
+HMDFS_SHARED_BASELINE="<FILL_HMDFS_SHARED_BASELINE>"
+
+# Real HMDFS mount points.  HORCRUX_MOUNTS (the fuzzer --mounts
+# paths) must be these paths or below them.
+HMDFS_SHARED_MOUNTS=(
+  "<FILL_HMDFS_SHARED_MOUNT_0>"
+  "<FILL_HMDFS_SHARED_MOUNT_1>"
+  "<FILL_HMDFS_SHARED_MOUNT_2>"
+)
+
+# One distinct cache directory per mount point, outside the mount
+# points and outside the source/baseline trees.
+HMDFS_SHARED_CACHES=(
+  "<FILL_HMDFS_SHARED_CACHE_0>"
+  "<FILL_HMDFS_SHARED_CACHE_1>"
+  "<FILL_HMDFS_SHARED_CACHE_2>"
+)
+
+HMDFS_SHARED_UNMOUNT_TIMEOUT_SEC=30
+HMDFS_SHARED_RSYNC_TIMEOUT_SEC=60
+HMDFS_SHARED_MOUNT_TIMEOUT_SEC=30
+
+# Shared-local mode does not manage agents.  If a process matches this
+# pattern, a real restore refuses to run until it is stopped.
+HMDFS_SHARED_AGENT_PATTERN="hmdfs_agent"
+
+# Drop the page cache after rsync and before remounting.
+HMDFS_SHARED_DROP_CACHES=1

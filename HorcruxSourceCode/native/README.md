@@ -1,0 +1,65 @@
+# Native trace daemon contract
+
+`feedback/tracer.py` can launch a standalone daemon through `--trace-bin`.
+The daemon receives:
+
+```text
+horcrux-trace --out <round-dir>/events.jsonl --dfs <hmdfs|nfs> \
+  --ready <round-dir>/trace.ready [--stats <round-dir>/trace.stats.json]
+```
+
+`--ready` is optional but required by the Python readiness handshake; the
+daemon writes the status file after the BPF programs are attached.  NFS
+`--stats` writes the summed per-CPU `nfs_drop_count` on exit:
+
+```json
+{"nfs_drop_count":0,"available":true}
+```
+
+If the drop map, CPU count, or lookup is unavailable, the file carries
+`"available":false` and an `"error"` string instead of silently reporting
+zero.  Drop counts are diagnostic only; they do not invalidate a round.
+
+The bundled HMDFS/NFS loader writes the JSONL file directly.  GlusterFS uses:
+
+```text
+horcrux-trace-gfs --fuse-so <fuse.so> --bpf <glusterfs_trace.bpf.o> \
+  --out <events.jsonl> [--trace-root <root>] [--ready <trace.ready>] \
+  [--stats <trace.stats.json>]
+```
+
+and attaches uprobes to `fuse_dispatch`, `fuse_fop_resume`, `send_fuse_iov`
+inside `fuse.so`.  GlusterFS `--stats` writes the existing userspace
+counters (minimal schema):
+
+```json
+{"available":true,"merged":0,"final_events":0,"dropped":0,
+ "missing_d":0,"missing_r":0,"missing_s":0,"drop_xattr":0,
+ "drop_lookup":0,"out_of_root":0,"path2_out_of_root":0,
+ "unmapped_opcode":0}
+```
+
+This minimal schema does not include BPF ring-reserve failures; those still
+need a separate BPF drop map.  The NFS server collector uses the same handshake:
+
+```text
+horcrux-cov-server --out <round-dir>/server.kcov.jsonl \
+  --ready <round-dir>/server_cov.ready
+```
+
+Each line uses the fields consumed by `dag_baseline`:
+
+```text
+pid, prog_idx, func_id, ts_ns, entry_ts_ns, ret, ino, entry_ino,
+off, size, mode, path, path2, xattr, truncated, nodeid
+```
+
+The Python side also exports `HORCRUX_TRACE_OUT` and `HORCRUX_TRACE_DFS` for
+daemons that prefer environment configuration.  If no daemon is provided,
+the DAG stage sees an empty event stream and records only the call/fsMd
+diagnostics.
+
+The GlusterFS userspace coverage runtime is the Horcrux copy under
+`ucov/`; see `ucov/README.md` for provenance, the symmetric
+`UCOV_ROLE`/`UCOV_SPEC_FIFO` separation, bootstrap, build and deploy
+steps.  Do not edit `src/instrument/ucov/` directly.

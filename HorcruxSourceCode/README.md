@@ -1,24 +1,324 @@
-# Horcrux: Fuzzing Distributed File Systems
+# Horcrux: single-host DFS metadata fuzzer
 
-Horcrux is a distributed file system fuzzing tools target on metadata inconsistency bug detection. 
+This directory is a port of the Horcrux command engine to a single host
+with one local mount per fuzzing client.  `dfs_type` only selects the
+metadata comparison rules; mount/process handling is identical for HMDFS,
+GlusterFS and NFS.
 
-By generating huge amount of cross-node file operations, Horcrux makes confict conditions for metadata updating and lead to inconsistency.
+Single-host multi-client/multi-peer setups for all three DFS types are
+documented in
+[`../docs/single-host-multi-client.md`](../docs/single-host-multi-client.md).
 
-### Usage and File Structure
+## Requirements
 
-The python files in the repository are source files of Horcrux. The `commands_map.py` and the `commands.py` are used to model the file operations. The `fileTree.py` defines functions of the tree operations in the file structure. The file `oracle.py` defines the metadata inconsistency oracles. 
+- Linux (the fuzzer uses `multiprocessing` fork semantics).
+- Python 3.8+.
+- No `tree` binary is required; the in-memory tree uses `os.scandir`.
+- The initial tree must already be present under each mount before start.
 
-It's easy to use Horcrux for fuzzing a DFS. Just modify the mount point in `dfsFuzzer.py` and simply run 
+## Initial tree
 
+The default mode uses an externally provisioned tree:
+
+```bash
+# GlusterFS / NFS: one shared volume, three independent client views
+# (use your own generator parameters; --num-large-files 0 disables the
+# 1100-file dcache directory, which this experiment does not use)
+python3 generate_test_files.py shared --seed 20261129 --num-large-files 0
+
+# NFS
+rsync -a --delete shared/ /mnt/nfsA/test_dfs_fuzzer/
+
+# GlusterFS (if using the gfsA/B/C layout)
+# rsync -a --delete shared/ /mnt/gfsA/test_dfs_fuzzer/
+
+# HMDFS: one tree per node/share; TOP is the auto-generated merge_view
+python3 generate_test_files.py node0 node1 node2 --seed 20261129 --num-large-files 0
+rsync -a --delete node0/ /mnt/hmdfsA/merge_view/
+rsync -a --delete node1/ /mnt/hmdfsB/merge_view/
+rsync -a --delete node2/ /mnt/hmdfsC/merge_view/
+# If merge_view is not writable for provisioning, seed HMDFS_SOURCES[i]
+# instead; the fuzzer TOP remains merge_view.
 ```
-python3 dfsFuzzer.py
+
+For the shared-local HMDFS mode, provision **one** tree and mount that
+same source at all three HMDFS mount points; see
+[`restore/README.md`](restore/README.md#hmdfs-shared-local-agentless).
+
+Set the same `--seed` for every run that must start from the same tree.
+Do not run two fuzzer instances against the same mount set concurrently.
+
+## Run
+
+```bash
+python3 dfsFuzzer.py \
+  --dfs-type hmdfs \
+  --mounts /mnt/hmdfsA/merge_view \
+           /mnt/hmdfsB/merge_view \
+           /mnt/hmdfsC/merge_view \
+  --initial-tree generated \
+  --duration 48h \
+  --seed 20261129 \
+  --restore-cmd 'bash /opt/horcrux/restore/restore_hmdfs.sh' \
+  --restore-conf /opt/horcrux/restore/restore.conf
 ```
 
-in the client's node. We will open-source the file `dfsFuzzer.py` later.
+`--restore-cmd` is invoked only after a confirmed inconsistency (and for
+the periodic baseline recheck).  It must restore **all** configured mounts;
+the driver exports `HORCRUX_MOUNTS`, `HORCRUX_RUN_DIR`, `HORCRUX_DFS_TYPE`
+and `HORCRUX_TOP_MARKER`, then runs one verification oracle after the
+per-DFS settle.  Use the matching per-DFS script below; `--restore-conf`
+is exported as `HORCRUX_RESTORE_CONF`.  If omitted, a dirty baseline is
+recorded and the run continues with signature deduplication.
 
-###  Fuzzing Phase
+The lab-specific NFS 48h command and restore paths are recorded in
+[`RUN_NFS_48H.md`](RUN_NFS_48H.md).
 
-There are two phase in Horcrux. In the first phase, Horcrux randomly generates 200 files and 200 directories.
+The original 200-directory + 200-file preprocessing is still available.
+`--top-marker` must be a substring present in every mount path; for the
+HMDFS `merge_view` layout above that is `merge_view`:
 
-In the second phase, Horcrux performs the synchronization-duration-guided fuzzing.
+```bash
+--initial-tree horcrux --top-marker merge_view
+```
 
+For NFS/GlusterFS TOPs that contain `test_dfs_fuzzer`, the default
+`test_dfs_fuzzer` is correct.  The marker is used by this preprocessing
+mode, the cleanup guard, and as a fallback for the restore scripts'
+`TOP_GUARD_MARKER`; generated-tree fuzzing itself does not need it.
+
+## Consistency checks
+
+Before the first fuzzing round, the fuzzer runs one startup check on the
+initial tree.  If the configured mounts still disagree after the
+configured number of attempts (five by default), the run aborts (see
+``startup_diff.txt``); use ``--skip-initial-check`` to bypass this guard.
+At the default five checks, an inconsistent initial tree takes 55 s
+(NFS), 70 s (HMDFS), or 50 s (GlusterFS) to abort.
+
+Each normal round is checked up to five times.  The first check waits the
+per-DFS settle; each retry after that waits a fixed ten seconds:
+
+- HMDFS: 30 s first check, then 40/50/60/70 s.
+- NFS: 15 s first check, then 25/35/45/55 s.
+- GlusterFS: 10 s first check, then 20/30/40/50 s.
+
+The times above are oracle waits; ``confirm_period`` also includes the
+2 s start delay and execution time, so CSV values are larger.
+
+The first check that sees agreement ends the round.  If a check still
+sees a diff, the next one waits ten seconds; after the configured number
+of failed checks (five by default) the mismatch is treated as a bug.
+
+The driver records both timings in ``consistency.csv``:
+
+- ``period`` is the execution interval (``exec_end - exec_start``);
+- ``confirm_period`` is Horcrux's feedback clock, measured from
+  ``exec_start`` to the final consistency check (including the first
+  settle and all retries), but excluding restore.
+
+Horcrux's original guidance uses a single global high-water mark
+``max_period``.  The table is updated only when a clean round's
+``confirm_period`` is at least the previous maximum; every selected
+``(root, parallel)`` pair then gets +1.  There is no per-group duration,
+no decay, and no exploration bonus; it never resets during a run.  Clean
+bug rounds are eligible (the original updater runs after the oracle loop
+regardless of pass/fail), but any round that starts with a dirty baseline
+is excluded, even if it finds a new diff, because its quick 2 s check is
+not comparable.
+
+While the baseline is already known dirty, only one quick check (2 s) is
+performed to look for *new* diffs; otherwise every round would pay the
+full first-check settle.  If a new path/field signature appears, one
+extra 10 s confirmation is run before the bug is recorded and restored.
+
+When overriding ``--oracle-settle-sec`` for paper-exact timing, pass
+``--restore-settle-sec`` and ``--restore-retry-settle-sec`` explicitly.
+Otherwise the restore verification inherits the short oracle settle;
+use 15/25 for NFS, 30/40 for HMDFS, and 10/20 for GlusterFS.
+
+The guidance columns appended to ``consistency.csv`` are
+``confirm_period,max_period,updated,update_count,dirty_start``.
+``dirty_start`` is 1 when the baseline was already dirty at the start of
+the round; those rows never advance the table.  ``summary.json`` reports
+``max_period``, ``update_count``, ``last_update_iteration``,
+``updated_cells`` and ``total_cells``.
+
+``update_count`` counts update events (rounds that advanced the
+high-water mark); ``updated_cells`` counts distinct table cells whose
+weight is greater than 1.  The first nine CSV columns are unchanged;
+scripts that require exactly nine columns must be updated.  Use
+``confirm_period``, not ``period``, as the Horcrux-style duration.
+
+If the oracle raises (for example, a transient mount/stat error), the
+driver logs the traceback, writes an ``ORACLE_ERROR`` row with
+``aborted=1`` and the actual elapsed oracle/confirm time, keeps the
+guidance state unchanged, and continues.  Three consecutive oracle
+errors stop the run.
+
+After a confirmed mismatch the driver records the bug, runs
+``--restore-cmd`` (the matching per-DFS script below), waits the
+first restore settle, and runs one verification.  If that fails, it
+retries the restore once after one additional 10 s settle; if that also
+fails, the run sets ``baseline_dirty`` and continues with signature
+deduplication.
+
+## Restore per DFS
+
+Recovery is DFS-specific; pass the matching script in `restore/`:
+
+| DFS | restore script | behavior |
+|---|---|---|
+| HMDFS | `restore/restore_hmdfs.sh` | stop agents, unmount, rsync 3 sources, remount, start agents |
+| HMDFS shared-local | `restore/restore_hmdfs_shared.sh` | unmount 3 views, rsync 1 source, remount 3 views, no agents |
+| GlusterFS | `restore/restore_glusterfs.sh` | one client-side `rm -rf + rsync`, no unmount/volume restart |
+| NFS | `restore/restore_nfs.sh` | server-side export-directory `rm -rf + rsync`, no client unmount/nfsd restart |
+
+The single-host three-client topologies behind these rows (GlusterFS
+3-brick/3-FUSE, HMDFS local3, NFS 3 `nfs_client`) are recorded in
+[`../docs/single-host-multi-client.md`](../docs/single-host-multi-client.md).
+
+```bash
+# HMDFS
+--restore-cmd 'bash /opt/horcrux/restore/restore_hmdfs.sh' \
+--restore-conf /opt/horcrux/restore/restore.conf
+
+# HMDFS shared-local (one source, three mounts, no agents)
+--restore-cmd 'bash /opt/horcrux/restore/restore_hmdfs_shared.sh' \
+--restore-conf /opt/horcrux/restore/restore_hmdfs_shared.conf
+
+# GlusterFS
+--restore-cmd 'bash /opt/horcrux/restore/restore_glusterfs.sh' \
+--restore-conf /opt/horcrux/restore/restore.conf
+
+# NFS
+--restore-cmd 'bash /opt/horcrux/restore/restore_nfs.sh' \
+--restore-conf /opt/horcrux/restore/restore.conf
+```
+
+HMDFS shared-local mode mounts one lower source at three mount points and
+does **not** start agents.  It is a local-only configuration: the three
+mounts share the same lower directory and do not exercise remote/merge
+peers, so keep its statistics separate from the three-source/three-agent
+HMDFS runs.  The restore script canonicalizes paths, refuses to unmount
+non-`hmdfs` mount points, and attempts to remount the views if rsync,
+sync or drop-caches fails.  Verify on the VM that HMDFS can mount the
+source without an agent before using it.
+
+TOP is the fuzzer's `--mounts` path; baselines contain TOP's contents.
+Details, all placeholders and mapping examples are in
+[`restore/README.md`](restore/README.md).  Every restore script also
+supports `--dry-run` / `HORCRUX_RESTORE_DRY_RUN=1` for read-only config validation.
+
+## Output
+
+Each run creates ``runs/<dfs>_<timestamp>_<seed>/``:
+
+- ``config.json``, ``seed_tree.json``, ``summary.json``;
+- ``driver.log`` and one ``invoke_logs-clientN.log`` per client;
+- ``consistency.csv`` (one row per round);
+- ``diagnostics.csv`` (oracle, confirmation and restore diagnostics,
+  plus GlusterFS nlink/mtime B-class fields);
+- ``bugs/<bug_id>/`` with ``program.json``, ``diff.txt`` and the three
+  raw snapshots.  Bug rounds keep only these reproduction artifacts; they
+  do not produce coverage/DAG feedback files.
+
+Optional branch-coverage / event-level DAG collection is **off by default**
+and does not feed the command map.  It is collected only for rounds that pass
+the consistency oracle; bug rounds keep only their reproduction artifacts.
+Collection closes immediately after the client workload, before the oracle:
+``--trace-drain-ms`` defaults to 100ms and only covers the workload tail
+(GlusterFS write-behind/trace flush), so oracle traffic never enters
+coverage or DAG input.
+Enable it with ``--collect-feedback``; ``--dag-bin`` points at the built
+``dag_baseline/cmd/horcrux-dag`` helper, ``--trace-bin`` optionally names the
+standalone native trace daemon, ``--server-cov-bin`` names the NFS remote
+KCOV collector, and ``--feedback-dir`` overrides the output root (default:
+the run directory).  For GlusterFS, ``--glusterfs-fuse-so`` names the
+instrumented ``fuse.so`` uprobe target, ``--trace-bpf`` optionally names the
+GlusterFS BPF object (omit it to use the default
+``../bpf/glusterfs_nfs/glusterfs_trace.bpf.o`` next to the tracer binary),
+and ``--glusterfs-trace-root`` sets the prefix stripped from
+GlusterFS FUSE paths (default: ``test_dfs_fuzzer``).  GlusterFS ucov
+requires ``native/ucov/bootstrap.py`` before ``glusterd`` and the
+per-client ``UCOV_SPEC_FIFO``/``UCOV_ROLE`` split; see
+``native/ucov/README.md``.  The DFS image is expected to provide
+KCOV-instrumented HMDFS/NFS and instrumented GlusterFS with ``libucov.so``;
+Horcrux supplies the userspace collectors/loader.  The tracer and NFS
+server collector write per-round ``trace.ready``/``server_cov.ready`` status
+files before the workload starts; rebuild native binaries and Python
+together, because an old binary without ``--ready`` is treated as
+unavailable after a 5s timeout.  Build the helper with:
+
+```bash
+cd dag_baseline
+CGO_ENABLED=0 GOOS=linux go build -o ../bin/horcrux-dag ./cmd/horcrux-dag
+```
+
+Its design and file layout are in
+[`../docs/horcrux-feedback-measurement.md`](../docs/horcrux-feedback-measurement.md).
+
+## Oracle policies
+
+Ported from ``src/checker/conc-fs.go``:
+
+| field | HMDFS | GlusterFS | NFS |
+|---|---|---|---|
+| type | directory bit only | full `S_IFMT` | full `S_IFMT` |
+| checksum | yes | yes | yes |
+| mode | no | `& 0777` | full mode |
+| size | no | regular files | non-directories |
+| nlink | no | diagnostic | yes |
+| mtime (sec) | no | diagnostic | yes |
+| uid/gid | no | no | no |
+| symlink target | no | normalized target | normalized target |
+| xattr | one-way subset | user.* bidirectional | user.* bidirectional |
+
+`FileMeta` stores the fields used by at least one consistency policy plus
+``ino`` for the optional DAG collector; uid/gid are not collected (no policy
+compares them).  Consistency comparisons ignore ``ino``.  Each client's raw
+snapshot is the single collection point: the consistency checker canonicalizes
+its own comparison copy, while the optional DAG helper receives a projected
+``fsMd`` (``ino``/``mode``/``size`` only).
+
+HMDFS conflict names (``_conflict_devN`` / ``_remote_directory``) are
+canonicalized for comparison, but the raw names are kept in the runtime tree
+and in the DAG view.  NFS ``.nfs<24hex>`` residue is filtered from both the
+consistency comparison and the DAG projection.  Symlink targets are normalized
+to mount-relative paths using any configured mount prefix, because Horcrux
+creates absolute targets through the client's own mount prefix and all mounts
+may share one exported tree.
+
+## Notes
+
+- The HMDFS command pool excludes ``symlink`` and ``hardlink`` to match
+  the HMDFS ``enable_syscalls`` profile (no ``link``/``symlink``/
+  ``readlink``).  NFS and GlusterFS keep the link operations.
+- HMDFS ``merge_view`` only supports same-directory rename; a
+  cross-directory rename returns ``EPERM``.  The fuzzer keeps the rename
+  target in the source directory for HMDFS.  GlusterFS/NFS keep
+  cross-directory rename targets.
+- When a root-operation parameter is TOP itself or a direct child of
+  TOP, parallel-operation selection excludes ``FATHER`` for that
+  parameter.  Nested parameters still allow ``FATHER``, and the TOP
+  mount root is never used as an operation target/source.
+- ``--dry-run`` prints the configuration, mount existence, file/dir counts
+  and ``st_dev`` without starting the fuzzer.  It does not invoke the
+  restore scripts; use the scripts' own ``--dry-run`` for that.
+- ``--serial`` runs the per-client operations one after another; use it as
+  the non-interleaving baseline when classifying bugs.
+- ``--run-dir`` must be outside every configured mount.  A run directory
+  inside a mount would be picked up as part of the fuzzed tree, so the
+  fuzzer rejects it at startup.
+- ``--per-op-delay-sec`` defaults to 1 s.  During fuzzing, every
+  ``create``/``mkdir``/``symlink``/``hardlink`` operation sleeps this long;
+  use e.g. ``--per-op-delay-sec 0`` to disable it.  Generated-tree mode
+  only removes the 200+200 preprocessing, not this per-operation delay.
+- ``--max-files`` / ``--max-dirs`` are soft caps: when reached, the root
+  ``create``/``mkdir`` is skipped for that round.  The cap does not run
+  rsync or delete anything; parallel operations and bug-triggered restores
+  can still change the tree.  ``0`` disables a cap.
+- The fuzzer itself does not orchestrate mounts, agents, 5-run loops or
+  DFS restarts.  The selected restore script handles DFS-specific actions
+  (the HMDFS restore includes its own agent/mount cycle); start each run
+  manually after restoring the seed tree.
