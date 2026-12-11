@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
@@ -42,6 +43,8 @@ class FeedbackSession:
         mounts: Sequence[str],
         *,
         enabled: bool = False,
+        feedback_keep: str = "raw",
+        feedback_stats_interval_sec: float = 0.0,
         dag_bin: str = "",
         trace_bin: str = "",
         server_cov_bin: str = "",
@@ -55,6 +58,17 @@ class FeedbackSession:
         self.dfs_type = dfs_type
         self.mounts = list(mounts)
         self.enabled = bool(enabled)
+        if feedback_keep not in ("raw", "summary"):
+            raise ValueError(
+                "feedback_keep must be 'raw' or 'summary': %r"
+                % (feedback_keep,))
+        self.feedback_keep = feedback_keep
+        self.feedback_stats_interval_sec = float(
+            feedback_stats_interval_sec or 0.0)
+        if self.feedback_stats_interval_sec < 0:
+            raise ValueError(
+                "feedback_stats_interval_sec must be >= 0: %r"
+                % (feedback_stats_interval_sec,))
         self.dag_bin = dag_bin
         self.trace_bin = trace_bin
         self.server_cov_bin = server_cov_bin
@@ -75,6 +89,14 @@ class FeedbackSession:
         self.skip_root = bool(skip_root)
         self.root = os.path.join(run_dir, "feedback")
         self.tmp_root = os.path.join(run_dir, "feedback_tmp")
+        self.manager_log_path = os.path.join(run_dir, "manager.log")
+        self._stats_lock = threading.Lock()
+        self._stats_stop = threading.Event()
+        self._stats_thread: Optional[threading.Thread] = None
+        self._stats_error = ""
+        self._stats_closed = False
+        self.iterations = 0
+        self.bugs = 0
         self.coverage_seen: set = set()
         self.server_seen: set = set()
         self.pair_seen: set = set()
@@ -112,12 +134,109 @@ class FeedbackSession:
                 if self.ucov_clients is not None:
                     self.ucov_clients.close()
                 raise
+            self._start_stats_thread()
+
+    # ------------------------------------------------------------------
+    # stats / manager.log
+    # ------------------------------------------------------------------
+    def set_progress(self, iterations: int, bugs: int) -> None:
+        with self._stats_lock:
+            self.iterations = int(iterations)
+            self.bugs = int(bugs)
+
+    def stats_snapshot(self) -> Dict[str, int]:
+        with self._stats_lock:
+            return {
+                "executed": self.iterations,
+                "cliCover": len(self.coverage_seen),
+                "srvCover": len(self.server_seen),
+                "dagPairs": len(self.pair_seen),
+                "dagSched": len(self.sched_seen),
+                "dagVertices": self.dag_vertices_total,
+                "dagHB": self.dag_hb_total,
+                "dagCC": self.dag_cc_total,
+                "bugs": self.bugs,
+            }
+
+    def _manager_log_line(self) -> str:
+        stats = self.stats_snapshot()
+        return (
+            "%s executed %d, cliCover %d, srvCover %d, "
+            "dagPairs %d, dagSched %d, dagVertices %d, "
+            "dagHB %d, dagCC %d, bugs %d"
+            % (
+                time.strftime("%Y/%m/%d %H:%M:%S"),
+                stats["executed"],
+                stats["cliCover"],
+                stats["srvCover"],
+                stats["dagPairs"],
+                stats["dagSched"],
+                stats["dagVertices"],
+                stats["dagHB"],
+                stats["dagCC"],
+                stats["bugs"],
+            )
+        )
+
+    def _write_manager_line(self) -> bool:
+        if not self.enabled or self.feedback_stats_interval_sec <= 0:
+            return True
+        try:
+            with open(self.manager_log_path, "a", encoding="utf-8") as handle:
+                handle.write(self._manager_log_line() + "\n")
+                handle.flush()
+            return True
+        except Exception as exc:
+            self._stats_error = "manager.log write failed: %s" % exc
+            return False
+
+    def _stats_loop(self) -> None:
+        if not self._write_manager_line():
+            return
+        while not self._stats_stop.wait(
+                self.feedback_stats_interval_sec):
+            if not self._write_manager_line():
+                return
+
+    def _start_stats_thread(self) -> None:
+        if not self.enabled or self.feedback_stats_interval_sec <= 0:
+            return
+        try:
+            self._stats_thread = threading.Thread(
+                target=self._stats_loop,
+                name="feedback-manager-log",
+                daemon=True,
+            )
+            self._stats_thread.start()
+        except Exception as exc:
+            self._stats_error = "manager.log thread start failed: %s" % exc
+
+    def _stop_stats_thread(self) -> None:
+        if self._stats_closed:
+            return
+        self._stats_closed = True
+        self._stats_stop.set()
+        thread = self._stats_thread
+        if thread is not None:
+            try:
+                thread.join(timeout=5.0)
+            except Exception as exc:
+                self._stats_error = (
+                    "manager.log thread join failed: %s" % exc)
+            if thread.is_alive() and not self._stats_error:
+                self._stats_error = "manager.log thread did not stop"
+        self._stats_thread = None
+        if not self._stats_error:
+            self._write_manager_line()
+        if self._stats_error:
+            self.diags.append(self._stats_error)
 
     # ------------------------------------------------------------------
     # round lifecycle
     # ------------------------------------------------------------------
     def begin_round(self, round_id: int) -> Optional[str]:
-        self.round_id = round_id
+        with self._stats_lock:
+            self.round_id = round_id
         self.exec_ended = False
         self.round_dir = None
         self.trace_ready = True
@@ -327,13 +446,15 @@ class FeedbackSession:
             raw_ok = self._finish_raw(final_dir, snapshots)
         except Exception as exc:
             self._diag_exc("finish_round raw", exc)
+        coverage_ok = False
         try:
-            self._finish_coverage(final_dir)
+            coverage_ok = self._finish_coverage(final_dir)
         except Exception as exc:
             self._diag_exc("finish_round coverage", exc)
+        dag_ok = False
         if raw_ok:
             try:
-                self._finish_dag(final_dir)
+                dag_ok = self._finish_dag(final_dir)
             except Exception as exc:
                 self._diag_exc("finish_round dag", exc)
         else:
@@ -342,10 +463,22 @@ class FeedbackSession:
                 self._write_dag_diag(final_dir)
             except Exception as exc:
                 self._diag_exc("finish_round dag diag", exc)
+        if self.feedback_keep == "summary":
+            if raw_ok and coverage_ok and dag_ok:
+                try:
+                    shutil.rmtree(final_dir)
+                except Exception as exc:
+                    self._diag_exc("finish_round summary cleanup", exc)
+            else:
+                self.diags.append(
+                    "summary keep: raw round retained because "
+                    "raw=%s coverage=%s dag=%s"
+                    % (raw_ok, coverage_ok, dag_ok))
         self._clear_env()
 
     def close(self) -> None:
         try:
+            self._stop_stats_thread()
             if self.round_dir is not None and not self.exec_ended:
                 try:
                     self.end_exec(collect=False)
@@ -621,39 +754,46 @@ class FeedbackSession:
         except Exception as exc:
             self._diag_exc("finish_coverage append_csv", exc)
             return False
-        self.coverage_seen.update(client_pcs)
-        self.server_seen.update(server_pcs)
+        with self._stats_lock:
+            self.coverage_seen.update(client_pcs)
+            self.server_seen.update(server_pcs)
         return True
 
     def _finish_dag(self, final_dir: str) -> bool:
         input_path = os.path.join(final_dir, "input.json")
         output_path = os.path.join(final_dir, "dag.json")
-        dag = {}
-        if self.dag_bin:
+        if not self.dag_bin:
+            self.diags.append("dag skipped: --dag-bin not configured")
             try:
-                subprocess.run(
-                    [self.dag_bin, input_path, output_path],
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=120,
-                )
-                with open(output_path, "r", encoding="utf-8") as handle:
-                    dag = json.load(handle)
+                self._write_dag_diag(final_dir)
             except Exception as exc:
-                self._diag_exc("dag helper failed", exc)
-                try:
-                    self._write_dag_diag(final_dir)
-                except Exception as diag_exc:
-                    self._diag_exc("dag helper diag write", diag_exc)
-                return False
-            if not isinstance(dag, dict):
-                self.diags.append("dag helper returned a non-object")
-                try:
-                    self._write_dag_diag(final_dir)
-                except Exception as exc:
-                    self._diag_exc("dag non-object diag write", exc)
-                return False
+                self._diag_exc("dag skipped diag write", exc)
+            return False
+        dag = {}
+        try:
+            subprocess.run(
+                [self.dag_bin, input_path, output_path],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=120,
+            )
+            with open(output_path, "r", encoding="utf-8") as handle:
+                dag = json.load(handle)
+        except Exception as exc:
+            self._diag_exc("dag helper failed", exc)
+            try:
+                self._write_dag_diag(final_dir)
+            except Exception as diag_exc:
+                self._diag_exc("dag helper diag write", diag_exc)
+            return False
+        if not isinstance(dag, dict):
+            self.diags.append("dag helper returned a non-object")
+            try:
+                self._write_dag_diag(final_dir)
+            except Exception as exc:
+                self._diag_exc("dag non-object diag write", exc)
+            return False
         raw_hashes = dag.get("pair_hashes") or []
         if not isinstance(raw_hashes, list):
             self.diags.append("dag pair_hashes is not a list")
@@ -713,13 +853,14 @@ class FeedbackSession:
         except Exception as exc:
             self._diag_exc("finish_dag append_csv", exc)
             return False
-        self.dag_semantics = semantics
-        self.dag_vertices_total += vertices_count
-        self.dag_hb_total += hb_count
-        self.dag_cc_total += cc_count
-        self.pair_seen.update(hash_set)
-        if sched_new:
-            self.sched_seen.add(sched_bit)
+        with self._stats_lock:
+            self.dag_semantics = semantics
+            self.dag_vertices_total += vertices_count
+            self.dag_hb_total += hb_count
+            self.dag_cc_total += cc_count
+            self.pair_seen.update(hash_set)
+            if sched_new:
+                self.sched_seen.add(sched_bit)
         diag = dag.get("diag")
         if not isinstance(diag, dict):
             diag = {}

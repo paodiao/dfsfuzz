@@ -85,6 +85,8 @@ class Config:
 
     collect_feedback: bool = False
     feedback_dir: str = ""
+    feedback_keep: str = "raw"
+    feedback_stats_interval_sec: float = 10.0
     dag_bin: str = ""
     trace_bin: str = ""
     server_cov_bin: str = ""
@@ -112,6 +114,21 @@ class Config:
         # The second restore attempt waits one increment longer.
         if self.restore_retry_settle_sec is None:
             self.restore_retry_settle_sec = self.restore_settle_sec + 10.0
+        if self.feedback_keep not in ("raw", "summary"):
+            raise ValueError(
+                "feedback_keep must be 'raw' or 'summary': %r"
+                % (self.feedback_keep,))
+        try:
+            stats_interval = float(self.feedback_stats_interval_sec)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "feedback_stats_interval_sec must be a number"
+            ) from exc
+        if stats_interval < 0:
+            raise ValueError(
+                "feedback_stats_interval_sec must be >= 0: %r"
+                % (self.feedback_stats_interval_sec,))
+        self.feedback_stats_interval_sec = stats_interval
 
     def as_dict(self) -> dict:
         return {
@@ -152,6 +169,8 @@ class Config:
             "dry_run": self.dry_run,
             "collect_feedback": self.collect_feedback,
             "feedback_dir": self.feedback_dir,
+            "feedback_keep": self.feedback_keep,
+            "feedback_stats_interval_sec": self.feedback_stats_interval_sec,
             "dag_bin": self.dag_bin,
             "trace_bin": self.trace_bin,
             "server_cov_bin": self.server_cov_bin,
@@ -254,6 +273,13 @@ def parse_args(argv=None) -> Config:
                         help="collect optional branch coverage / DAG feedback")
     parser.add_argument("--feedback-dir", default="",
                         help="feedback output root; defaults to --run-dir")
+    parser.add_argument("--feedback-keep", choices=("raw", "summary"),
+                        default="raw",
+                        help="raw: keep feedback/round-*; summary: keep "
+                             "coverage.csv/dag.csv/manager.log only")
+    parser.add_argument("--feedback-stats-interval-sec", type=float,
+                        default=10.0,
+                        help="periodic manager.log interval; 0 disables")
     parser.add_argument("--dag-bin", default="",
                         help="path to the horcrux-dag helper")
     parser.add_argument("--trace-bin", default="",
@@ -272,6 +298,11 @@ def parse_args(argv=None) -> Config:
 
     args = parser.parse_args(argv)
     mounts = _expand_mounts(args.mounts)
+    if args.feedback_stats_interval_sec < 0:
+        parser.error("--feedback-stats-interval-sec must be >= 0")
+    if (args.collect_feedback and args.feedback_keep == "summary"
+            and not args.dag_bin):
+        parser.error("--feedback-keep summary requires --dag-bin")
 
     try:
         duration_sec = parse_duration(args.duration)
@@ -369,6 +400,8 @@ def parse_args(argv=None) -> Config:
         dry_run=args.dry_run,
         collect_feedback=args.collect_feedback,
         feedback_dir=feedback_dir,
+        feedback_keep=args.feedback_keep,
+        feedback_stats_interval_sec=args.feedback_stats_interval_sec,
         dag_bin=args.dag_bin,
         trace_bin=args.trace_bin,
         server_cov_bin=args.server_cov_bin,

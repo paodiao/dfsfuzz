@@ -5,6 +5,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1122,6 +1123,120 @@ class CoverageTotalsTest(unittest.TestCase):
                 [(row["cli_new"], row["cli_total"]) for row in rows],
                 [("2", "2"), ("1", "3")])
             self.assertEqual(session.summary()["coverage_cli_total"], 3)
+            session.close()
+
+
+class ManagerLogTest(unittest.TestCase):
+    def test_periodic_and_final_lines(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                feedback_stats_interval_sec=0.05, trace_drain_ms=0)
+            session.set_progress(3, 1)
+            session.coverage_seen.update({1, 2})
+            session.server_seen.update({9})
+            session.pair_seen.update({7, 8})
+            session.sched_seen.add(5)
+            session.dag_vertices_total = 11
+            session.dag_hb_total = 12
+            session.dag_cc_total = 13
+            path = os.path.join(root, "manager.log")
+            deadline = time.time() + 2.0
+            lines = []
+            while time.time() < deadline:
+                if os.path.exists(path):
+                    with open(path, encoding="utf-8") as handle:
+                        lines = handle.read().splitlines()
+                if len(lines) >= 2:
+                    break
+                time.sleep(0.02)
+            session.close()
+            with open(path, encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+            self.assertGreaterEqual(len(lines), 2)
+            last = lines[-1]
+            for token in ("executed 3", "cliCover 2", "srvCover 1",
+                          "dagPairs 2", "dagSched 1", "dagVertices 11",
+                          "dagHB 12", "dagCC 13", "bugs 1"):
+                self.assertIn(token, last)
+
+    def test_interval_zero_disables_manager_log(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                feedback_stats_interval_sec=0, trace_drain_ms=0)
+            session.set_progress(1, 0)
+            session.close()
+            self.assertFalse(os.path.exists(
+                os.path.join(root, "manager.log")))
+
+
+class SummaryKeepTest(unittest.TestCase):
+    def _snaps(self):
+        return [{".": SimpleNamespace(ino=5, mode=stat.S_IFDIR, size=0),
+                 "a": SimpleNamespace(ino=6, mode=stat.S_IFREG, size=3)}]
+
+    def test_success_deletes_raw_round(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True, feedback_keep="summary",
+                dag_bin="fake-dag", trace_drain_ms=0)
+
+            def fake_run(args, **kwargs):
+                with open(args[2], "w", encoding="utf-8") as handle:
+                    json.dump({"pair_hashes": [1, 2], "sched_bit": 123,
+                               "vertices": 2, "hb_pairs": 1,
+                               "cc_pairs": 1}, handle)
+
+            session.begin_round(1)
+            session.end_exec()
+            with mock.patch("feedback.session.subprocess.run",
+                            side_effect=fake_run):
+                session.finish_round(True, self._snaps())
+            final_dir = os.path.join(root, "feedback", "round-000001")
+            self.assertFalse(os.path.exists(final_dir))
+            self.assertTrue(os.path.exists(
+                os.path.join(root, "coverage.csv")))
+            self.assertTrue(os.path.exists(os.path.join(root, "dag.csv")))
+            self.assertEqual(session.summary()["dag_pair_hashes_total"], 2)
+            session.close()
+
+    def test_dag_failure_keeps_raw_round(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True, feedback_keep="summary",
+                dag_bin="fake-dag", trace_drain_ms=0)
+            session.begin_round(1)
+            session.end_exec()
+            with mock.patch("feedback.session.subprocess.run",
+                            side_effect=RuntimeError("simulated dag failure")):
+                session.finish_round(True, self._snaps())
+            final_dir = os.path.join(root, "feedback", "round-000001")
+            self.assertTrue(os.path.isdir(final_dir))
+            with open(os.path.join(final_dir, "dag.json"),
+                      encoding="utf-8") as handle:
+                dag = json.load(handle)
+            self.assertTrue(any("dag helper failed" in d
+                                for d in dag["diag"]["collector"]))
+            self.assertTrue(any("raw round retained" in d
+                                for d in session.diags))
+            session.close()
+
+    def test_missing_dag_bin_keeps_raw_round(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True, feedback_keep="summary",
+                trace_drain_ms=0)
+            session.begin_round(1)
+            session.end_exec()
+            session.finish_round(True, self._snaps())
+            final_dir = os.path.join(root, "feedback", "round-000001")
+            self.assertTrue(os.path.isdir(final_dir))
+            with open(os.path.join(final_dir, "dag.json"),
+                      encoding="utf-8") as handle:
+                dag = json.load(handle)
+            self.assertTrue(any("--dag-bin not configured" in d
+                                for d in dag["diag"]["collector"]))
             session.close()
 
 

@@ -1280,7 +1280,17 @@ dag_semantics, coverage_cli_total, coverage_srv_total,
 dag_vertices_total, dag_hb_total, dag_cc_total,
 dag_pair_hashes_total, dag_sched_total,
 trace_ready_failures, server_cov_ready_failures
+
+manager.log（feedback 根目录；默认与 run_dir 相同）:
+2026/12/11 13:00:10 executed 123, cliCover 1234, srvCover 0,
+dagPairs 4567, dagSched 89, dagVertices 456, dagHB 789, dagCC 321, bugs 4
 ```
+
+`manager.log` 由 `FeedbackSession` 的后台线程按
+`--feedback-stats-interval-sec`（默认 10 秒）追加累计统计，是 EIFuzz
+`syz-manager.log` 周期 stats 的对应物；`dag.csv` 则是 EIFuzz `dag.log`
+中逐轮 DAG 明细的结构化版本。日志线程只读内存计数，写失败只记录
+collector diag 并停止，不影响 fuzzer；`close()` 会停线程并补写最后一行。
 
 `cli_total/srv_total` 是历史累计 distinct PCS，`cli_new/srv_new` 是本轮
 新增，`cli_pcs/srv_pcs` 是本轮样本数。summary 的 `dag_vertices_total`/
@@ -1321,6 +1331,13 @@ feedback/<round>/
 
 `<feedback_root>/collector_failures.jsonl` 另外保存 trace/server collector
 未 ready 或运行中提前退出的 round 状态与 diag。
+
+`--feedback-keep summary` 在 `coverage.csv`、`dag.csv` 和 DAG helper 全部
+成功提交后删除对应的 `feedback/round-*`，只保留 CSV、`manager.log` 和
+`collector_failures.jsonl`；任一步失败（包括未配置 `--dag-bin`）都保留
+该轮 raw 并在 `dag.json.diag.collector` / diag 中说明原因。默认
+`--feedback-keep raw`，行为与旧版本一致。`--feedback-stats-interval-sec 0`
+关闭 `manager.log` 周期输出。
 
 `clientN.kcov.jsonl` 每个 op 一条记录，不能只存 round union。
 `fs_md.json` 是 DAG 投影输入（每 client `{ino, mode, size}`）。

@@ -192,6 +192,27 @@ class ConfigDefaultsTest(unittest.TestCase):
         self.assertEqual(cfg.oracle_retry_sec, 10.0)
         self.assertEqual(cfg.restore_settle_sec, 15.0)
         self.assertEqual(cfg.restore_retry_settle_sec, 25.0)
+        self.assertEqual(cfg.feedback_keep, "raw")
+        self.assertEqual(cfg.feedback_stats_interval_sec, 10.0)
+
+    def test_feedback_keep_validation(self):
+        with self.assertRaises(ValueError):
+            Config(dfs_type="nfs", mounts=["/m"], duration_sec=1,
+                   seed=1, run_dir="/r", feedback_keep="bogus")
+        with self.assertRaises(ValueError):
+            Config(dfs_type="nfs", mounts=["/m"], duration_sec=1,
+                   seed=1, run_dir="/r", feedback_stats_interval_sec=-1)
+
+    def test_cli_summary_requires_dag_bin(self):
+        base = ["--dfs-type", "nfs", "--mounts", "/m",
+                "--run-dir", "/r", "--dry-run", "--collect-feedback",
+                "--feedback-keep", "summary"]
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parse_args(base)
+        cfg = parse_args(base + ["--dag-bin", "/bin/horcrux-dag"])
+        self.assertEqual(cfg.feedback_keep, "summary")
+        self.assertEqual(cfg.dag_bin, "/bin/horcrux-dag")
 
     def test_explicit_settles_are_not_overridden(self):
         cfg = Config(

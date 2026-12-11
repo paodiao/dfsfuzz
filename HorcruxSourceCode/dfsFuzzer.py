@@ -2629,6 +2629,9 @@ def run_fuzzing(config):
         config.dfs_type,
         mounts,
         enabled=bool(getattr(config, "collect_feedback", False)),
+        feedback_keep=getattr(config, "feedback_keep", "raw"),
+        feedback_stats_interval_sec=getattr(
+            config, "feedback_stats_interval_sec", 10.0),
         dag_bin=getattr(config, "dag_bin", ""),
         trace_bin=getattr(config, "trace_bin", ""),
         server_cov_bin=getattr(config, "server_cov_bin", ""),
@@ -2724,6 +2727,7 @@ def run_fuzzing(config):
             driver_log.error(
                 "startup tree is inconsistent; refusing to fuzz "
                 "(see startup_diff.txt)")
+            feedback_session.close()
             raise SystemExit(2)
         driver_log.info("startup consistency check passed (%.1fs)" % startup_sec)
     else:
@@ -3108,6 +3112,7 @@ def run_fuzzing(config):
                     1 if updated else 0, update_count,
                     int(round_was_dirty)))
             csv_file.flush()
+            feedback_session.set_progress(iteration, bug_count)
             driver_log.info(
                 "iter %d %s exec=%.3fs oracle=%.3fs confirm=%.3fs "
                 "max=%.3fs updated=%d %s"

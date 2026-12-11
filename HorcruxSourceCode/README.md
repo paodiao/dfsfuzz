@@ -222,6 +222,14 @@ Each run creates ``runs/<dfs>_<timestamp>_<seed>/``:
 - ``bugs/<bug_id>/`` with ``program.json``, ``diff.txt`` and the three
   raw snapshots.  Bug rounds keep only these reproduction artifacts; they
   do not produce coverage/DAG feedback files.
+- when feedback is enabled, the feedback root (default: the run directory)
+  also holds ``coverage.csv``, ``dag.csv``, ``collector_failures.jsonl``
+  and, unless disabled, ``manager.log``.  ``manager.log`` gets one
+  cumulative stats line per interval: ``executed``, ``cliCover``,
+  ``srvCover``, ``dagPairs``, ``dagSched``, ``dagVertices``, ``dagHB``,
+  ``dagCC`` and ``bugs``.  It is the Horcrux analogue of the periodic
+  ``syz-manager.log`` stats; ``dag.csv`` is the structured per-round
+  analogue of EIFuzz ``dag.log``.
 
 Optional branch-coverage / event-level DAG collection is **off by default**
 and does not feed the command map.  It is collected only for rounds that pass
@@ -242,7 +250,14 @@ and ``--glusterfs-trace-root`` sets the prefix stripped from
 GlusterFS FUSE paths (default: ``test_dfs_fuzzer``).  GlusterFS ucov
 requires ``native/ucov/bootstrap.py`` before ``glusterd`` and the
 per-client ``UCOV_SPEC_FIFO``/``UCOV_ROLE`` split; see
-``native/ucov/README.md``.  The DFS image is expected to provide
+``native/ucov/README.md``.  ``--feedback-keep raw|summary`` selects whether
+successful ``feedback/round-*`` raw data is retained; ``summary`` keeps
+``coverage.csv``/``dag.csv``/``manager.log`` and removes a raw round only
+after all three collectors committed successfully (a failed or skipped
+DAG step keeps the raw round for diagnosis).  ``summary`` requires
+``--dag-bin``.  ``--feedback-stats-interval-sec`` defaults to 10 and sets
+the ``manager.log`` period; 0 disables the periodic log.  The DFS image is
+expected to provide
 KCOV-instrumented HMDFS/NFS and instrumented GlusterFS with ``libucov.so``;
 Horcrux supplies the userspace collectors/loader.  The tracer and NFS
 server collector write per-round ``trace.ready``/``server_cov.ready`` status
