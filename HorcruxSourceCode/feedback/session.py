@@ -8,6 +8,7 @@ diagnostic instead of aborting the fuzzer.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -65,9 +66,10 @@ class FeedbackSession:
         self.feedback_keep = feedback_keep
         self.feedback_stats_interval_sec = float(
             feedback_stats_interval_sec or 0.0)
-        if self.feedback_stats_interval_sec < 0:
+        if (not math.isfinite(self.feedback_stats_interval_sec)
+                or self.feedback_stats_interval_sec < 0):
             raise ValueError(
-                "feedback_stats_interval_sec must be >= 0: %r"
+                "feedback_stats_interval_sec must be finite and >= 0: %r"
                 % (feedback_stats_interval_sec,))
         self.dag_bin = dag_bin
         self.trace_bin = trace_bin
@@ -191,12 +193,19 @@ class FeedbackSession:
             return False
 
     def _stats_loop(self) -> None:
-        if not self._write_manager_line():
-            return
-        while not self._stats_stop.wait(
-                self.feedback_stats_interval_sec):
+        try:
+            if (not math.isfinite(self.feedback_stats_interval_sec)
+                    or self.feedback_stats_interval_sec <= 0):
+                self._stats_error = "manager.log interval is invalid"
+                return
             if not self._write_manager_line():
                 return
+            while not self._stats_stop.wait(
+                    self.feedback_stats_interval_sec):
+                if not self._write_manager_line():
+                    return
+        except Exception as exc:
+            self._stats_error = "manager.log thread failed: %s" % exc
 
     def _start_stats_thread(self) -> None:
         if not self.enabled or self.feedback_stats_interval_sec <= 0:
@@ -210,6 +219,7 @@ class FeedbackSession:
             self._stats_thread.start()
         except Exception as exc:
             self._stats_error = "manager.log thread start failed: %s" % exc
+            self._stats_thread = None
 
     def _stop_stats_thread(self) -> None:
         if self._stats_closed:
@@ -478,7 +488,10 @@ class FeedbackSession:
 
     def close(self) -> None:
         try:
-            self._stop_stats_thread()
+            try:
+                self._stop_stats_thread()
+            except Exception as exc:
+                self._diag_exc("close stats stop", exc)
             if self.round_dir is not None and not self.exec_ended:
                 try:
                     self.end_exec(collect=False)
@@ -509,26 +522,49 @@ class FeedbackSession:
                     self._diag_exc("close rmtree %s" % self.round_dir, exc)
                 self.round_dir = None
             self._clear_env()
+            self._flush_diags()
 
     def summary(self) -> Dict[str, object]:
         if not self.enabled:
             return {}
-        return {
-            "feedback_enabled": True,
-            "coverage_cli_total": len(self.coverage_seen),
-            "coverage_srv_total": len(self.server_seen),
-            "dag_semantics": self.dag_semantics,
-            "dag_vertices_total": self.dag_vertices_total,
-            "dag_hb_total": self.dag_hb_total,
-            "dag_cc_total": self.dag_cc_total,
-            "dag_pair_hashes_total": len(self.pair_seen),
-            "dag_sched_total": len(self.sched_seen),
-            "trace_ready_failures": self.trace_ready_failures,
-            "server_cov_ready_failures": self.server_cov_ready_failures,
-        }
+        with self._stats_lock:
+            return {
+                "feedback_enabled": True,
+                "coverage_cli_total": len(self.coverage_seen),
+                "coverage_srv_total": len(self.server_seen),
+                "dag_semantics": self.dag_semantics,
+                "dag_vertices_total": self.dag_vertices_total,
+                "dag_hb_total": self.dag_hb_total,
+                "dag_cc_total": self.dag_cc_total,
+                "dag_pair_hashes_total": len(self.pair_seen),
+                "dag_sched_total": len(self.sched_seen),
+                "trace_ready_failures": self.trace_ready_failures,
+                "server_cov_ready_failures": self.server_cov_ready_failures,
+            }
 
     def _diag_exc(self, where: str, exc: BaseException) -> None:
         self.diags.append("%s: %s" % (where, exc))
+
+    def _flush_diags(self) -> None:
+        """Persist close-time diagnostics that would otherwise be lost."""
+        if not self.enabled or not self.diags:
+            return
+        path = os.path.join(self.run_dir, "feedback_diags.jsonl")
+        pending = list(self.diags)
+        written = 0
+        for item in pending:
+            try:
+                append_jsonl(path, {
+                    "time": time.strftime("%Y/%m/%d %H:%M:%S"),
+                    "round": self.round_id,
+                    "source": "close",
+                    "diag": str(item),
+                })
+            except Exception:
+                break
+            written += 1
+        if written:
+            del self.diags[:written]
 
     def _record_collector_failure(self) -> None:
         if self._collector_failure_recorded:

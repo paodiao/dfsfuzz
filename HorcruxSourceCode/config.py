@@ -8,7 +8,9 @@ the metadata comparison rules used by the oracle.
 from __future__ import annotations
 
 import argparse
+import math
 import os
+import shutil
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -19,6 +21,24 @@ from typing import List, Optional
 # only needs the distribution for files it creates itself.
 FILE_SIZES_KB = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
 FILE_SIZE_WEIGHTS = [20, 20, 15, 15, 10, 5, 5, 5, 3, 2]
+
+
+def resolve_executable(value: str) -> Optional[str]:
+    """Return a usable executable path, or None.
+
+    A value with a path separator is expanded relative to the current
+    directory and must be a regular executable file.  A bare command name is
+    resolved through PATH, matching ``subprocess`` lookup semantics.
+    """
+    if not value:
+        return None
+    expanded = os.path.expanduser(value)
+    if os.sep in expanded or (os.altsep and os.altsep in expanded):
+        path = os.path.abspath(expanded)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+        return None
+    return shutil.which(expanded)
 
 
 def parse_duration(value: str) -> int:
@@ -124,9 +144,9 @@ class Config:
             raise ValueError(
                 "feedback_stats_interval_sec must be a number"
             ) from exc
-        if stats_interval < 0:
+        if not math.isfinite(stats_interval) or stats_interval < 0:
             raise ValueError(
-                "feedback_stats_interval_sec must be >= 0: %r"
+                "feedback_stats_interval_sec must be finite and >= 0: %r"
                 % (self.feedback_stats_interval_sec,))
         self.feedback_stats_interval_sec = stats_interval
 
@@ -276,12 +296,14 @@ def parse_args(argv=None) -> Config:
     parser.add_argument("--feedback-keep", choices=("raw", "summary"),
                         default="raw",
                         help="raw: keep feedback/round-*; summary: keep "
-                             "coverage.csv/dag.csv/manager.log only")
+                             "feedback CSVs/logs and drop successful raw rounds")
     parser.add_argument("--feedback-stats-interval-sec", type=float,
                         default=10.0,
-                        help="periodic manager.log interval; 0 disables")
+                        help="periodic manager.log interval; finite and "
+                             ">= 0; 0 disables")
     parser.add_argument("--dag-bin", default="",
-                        help="path to the horcrux-dag helper")
+                        help="path to the horcrux-dag helper; resolved and "
+                             "validated when feedback is enabled")
     parser.add_argument("--trace-bin", default="",
                         help="path to the horcrux-trace daemon")
     parser.add_argument("--server-cov-bin", default="",
@@ -298,11 +320,19 @@ def parse_args(argv=None) -> Config:
 
     args = parser.parse_args(argv)
     mounts = _expand_mounts(args.mounts)
-    if args.feedback_stats_interval_sec < 0:
-        parser.error("--feedback-stats-interval-sec must be >= 0")
+    if (not math.isfinite(args.feedback_stats_interval_sec)
+            or args.feedback_stats_interval_sec < 0):
+        parser.error(
+            "--feedback-stats-interval-sec must be finite and >= 0")
     if (args.collect_feedback and args.feedback_keep == "summary"
             and not args.dag_bin):
         parser.error("--feedback-keep summary requires --dag-bin")
+    if not args.dry_run and args.collect_feedback and args.dag_bin:
+        resolved = resolve_executable(args.dag_bin)
+        if not resolved:
+            parser.error(
+                "--dag-bin not found or not executable: %s" % args.dag_bin)
+        args.dag_bin = resolved
 
     try:
         duration_sec = parse_duration(args.duration)

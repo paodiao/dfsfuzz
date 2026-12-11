@@ -1170,6 +1170,28 @@ class ManagerLogTest(unittest.TestCase):
             self.assertFalse(os.path.exists(
                 os.path.join(root, "manager.log")))
 
+    def test_non_finite_interval_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            for value in (float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    FeedbackSession(
+                        root, "nfs", [root], enabled=True,
+                        feedback_stats_interval_sec=value)
+
+    def test_write_failure_flushes_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "manager.log"))
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                feedback_stats_interval_sec=10, trace_drain_ms=0)
+            session.close()
+            path = os.path.join(root, "feedback_diags.jsonl")
+            self.assertTrue(os.path.exists(path))
+            with open(path, encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            self.assertTrue(any("manager.log write failed" in row["diag"]
+                                for row in rows))
+
 
 class SummaryKeepTest(unittest.TestCase):
     def _snaps(self):
@@ -1219,6 +1241,24 @@ class SummaryKeepTest(unittest.TestCase):
             self.assertTrue(any("dag helper failed" in d
                                 for d in dag["diag"]["collector"]))
             self.assertTrue(any("raw round retained" in d
+                                for d in session.diags))
+            session.close()
+
+    def test_coverage_failure_keeps_raw_round(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True, feedback_keep="summary",
+                dag_bin="fake-dag", trace_drain_ms=0)
+            session.begin_round(1)
+            session.end_exec()
+            with mock.patch.object(session, "_finish_coverage",
+                                   return_value=False), \
+                    mock.patch.object(session, "_finish_dag",
+                                      return_value=True):
+                session.finish_round(True, self._snaps())
+            final_dir = os.path.join(root, "feedback", "round-000001")
+            self.assertTrue(os.path.isdir(final_dir))
+            self.assertTrue(any("coverage=False" in d
                                 for d in session.diags))
             session.close()
 

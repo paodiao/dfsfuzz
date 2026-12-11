@@ -42,7 +42,8 @@ import string
 from os.path import exists, join
 from shutil import rmtree
 
-from config import FILE_SIZES_KB, FILE_SIZE_WEIGHTS, Config, parse_args
+from config import (FILE_SIZES_KB, FILE_SIZE_WEIGHTS, Config, parse_args,
+                    resolve_executable)
 from oracle import check_ceph_oracle
 from oracle_generic import check_round
 from run_utils import (DriverLog, diff_signature, print_dry_run, record_bug,
@@ -2622,6 +2623,20 @@ def run_fuzzing(config):
     num_clients = len(mounts)
     os.makedirs(config.run_dir, exist_ok=True)
     driver_log = DriverLog(config.run_dir)
+    if getattr(config, "collect_feedback", False):
+        dag_bin = getattr(config, "dag_bin", "")
+        if (getattr(config, "feedback_keep", "raw") == "summary"
+                and not dag_bin):
+            driver_log.error(
+                "--feedback-keep summary requires --dag-bin")
+            raise SystemExit(2)
+        if dag_bin:
+            resolved = resolve_executable(dag_bin)
+            if not resolved:
+                driver_log.error(
+                    "--dag-bin not found or not executable: %s" % dag_bin)
+                raise SystemExit(2)
+            config.dag_bin = resolved
     write_json(os.path.join(config.run_dir, "config.json"), config)
     feedback_root = getattr(config, "feedback_dir", "") or config.run_dir
     feedback_session = FeedbackSession(
@@ -2705,6 +2720,7 @@ def run_fuzzing(config):
             failure_summary = {
                 "startup_ok": False,
                 "iterations": 0,
+                "rounds_executed": 0,
                 "bugs": 0,
                 "baseline_dirty": False,
                 "max_period": 0.0,
@@ -2741,6 +2757,7 @@ def run_fuzzing(config):
     last_update_iteration = -1
     consecutive_oracle_errors = 0
     iteration = 0
+    completed_rounds = 0
     bug_count = 0
     recorded_signatures = set()
     baseline_dirty = False
@@ -2877,6 +2894,8 @@ def run_fuzzing(config):
             # trace or server coverage.  The optional drain covers async
             # write-behind/I/O tail from the workload only.
             feedback_session.end_exec(collect=not aborted)
+            completed_rounds += 1
+            feedback_session.set_progress(completed_rounds, bug_count)
 
             if aborted:
                 driver_log.warning("round %d aborted (timeout/exception)" % iteration)
@@ -3021,6 +3040,8 @@ def run_fuzzing(config):
                                root_operation, client_ops, diffs, snaps, config)
                     recorded_signatures.add(signature)
                     bug_count += 1
+                    feedback_session.set_progress(
+                        completed_rounds, bug_count)
                     driver_log.warning("BUG %s: %s" % (bug_id, diffs[:3]))
                 else:
                     driver_log.info("known diff %s; not recorded" % signature[:8])
@@ -3112,7 +3133,7 @@ def run_fuzzing(config):
                     1 if updated else 0, update_count,
                     int(round_was_dirty)))
             csv_file.flush()
-            feedback_session.set_progress(iteration, bug_count)
+            feedback_session.set_progress(completed_rounds, bug_count)
             driver_log.info(
                 "iter %d %s exec=%.3fs oracle=%.3fs confirm=%.3fs "
                 "max=%.3fs updated=%d %s"
@@ -3144,6 +3165,7 @@ def run_fuzzing(config):
         summary = {
             "startup_ok": startup_ok,
             "iterations": iteration,
+            "rounds_executed": completed_rounds,
             "bugs": bug_count,
             "baseline_dirty": baseline_dirty,
             "max_period": max_period,

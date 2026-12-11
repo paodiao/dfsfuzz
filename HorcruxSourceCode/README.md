@@ -223,13 +223,18 @@ Each run creates ``runs/<dfs>_<timestamp>_<seed>/``:
   raw snapshots.  Bug rounds keep only these reproduction artifacts; they
   do not produce coverage/DAG feedback files.
 - when feedback is enabled, the feedback root (default: the run directory)
-  also holds ``coverage.csv``, ``dag.csv``, ``collector_failures.jsonl``
-  and, unless disabled, ``manager.log``.  ``manager.log`` gets one
-  cumulative stats line per interval: ``executed``, ``cliCover``,
-  ``srvCover``, ``dagPairs``, ``dagSched``, ``dagVertices``, ``dagHB``,
-  ``dagCC`` and ``bugs``.  It is the Horcrux analogue of the periodic
-  ``syz-manager.log`` stats; ``dag.csv`` is the structured per-round
-  analogue of EIFuzz ``dag.log``.
+  may hold ``coverage.csv``, ``dag.csv`` (only when ``--dag-bin`` is set),
+  ``collector_failures.jsonl``, ``feedback_diags.jsonl`` (only when
+  close-time diagnostics were recorded) and, unless disabled,
+  ``manager.log``.  ``manager.log`` gets one cumulative stats line per
+  interval: ``executed``, ``cliCover``, ``srvCover``, ``dagPairs``,
+  ``dagSched``, ``dagVertices``, ``dagHB``, ``dagCC`` and ``bugs``.  It is
+  the Horcrux analogue of the periodic ``syz-manager.log`` stats;
+  ``dag.csv`` is the structured per-round analogue of EIFuzz ``dag.log``.
+  ``executed`` counts workload rounds that reached ``end_exec`` (including
+  aborted/oracle-error rounds, excluding pre-execution skips); ``summary.json``
+  records the same count as ``rounds_executed`` and the loop attempt count as
+  ``iterations``.
 
 Optional branch-coverage / event-level DAG collection is **off by default**
 and does not feed the command map.  It is collected only for rounds that pass
@@ -252,11 +257,14 @@ requires ``native/ucov/bootstrap.py`` before ``glusterd`` and the
 per-client ``UCOV_SPEC_FIFO``/``UCOV_ROLE`` split; see
 ``native/ucov/README.md``.  ``--feedback-keep raw|summary`` selects whether
 successful ``feedback/round-*`` raw data is retained; ``summary`` keeps
-``coverage.csv``/``dag.csv``/``manager.log`` and removes a raw round only
-after all three collectors committed successfully (a failed or skipped
-DAG step keeps the raw round for diagnosis).  ``summary`` requires
-``--dag-bin``.  ``--feedback-stats-interval-sec`` defaults to 10 and sets
-the ``manager.log`` period; 0 disables the periodic log.  The DFS image is
+``coverage.csv``/``dag.csv``/``manager.log``/``feedback_diags.jsonl`` and
+removes a raw round only after the raw, coverage and DAG stages all succeed
+for a round that passed consistency (a failed or skipped DAG step keeps the
+raw round for diagnosis; collector-not-ready or ``end_exec``-missing rounds
+follow the existing discard/``collector_failures.jsonl`` path).  ``summary``
+requires ``--dag-bin``, and a non-empty ``--dag-bin`` is resolved and
+validated at startup.  ``--feedback-stats-interval-sec`` defaults to 10 and
+sets the ``manager.log`` period; 0 disables the periodic log.  The DFS image is
 expected to provide
 KCOV-instrumented HMDFS/NFS and instrumented GlusterFS with ``libucov.so``;
 Horcrux supplies the userspace collectors/loader.  The tracer and NFS

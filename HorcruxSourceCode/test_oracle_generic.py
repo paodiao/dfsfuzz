@@ -16,7 +16,7 @@ import unittest
 
 from commands import (Ano, Command, Relation, configure_commands, get_commands)
 from commands_map import CommandMap
-from config import Config, parse_args
+from config import Config, parse_args, resolve_executable
 from dfsFuzzer import (Eris, _write_aborted_row, hmdfs_same_dir_rename_target,
                        remap_path, select_para,
                        select_para_under_guidance, should_update_guidance,
@@ -199,9 +199,52 @@ class ConfigDefaultsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Config(dfs_type="nfs", mounts=["/m"], duration_sec=1,
                    seed=1, run_dir="/r", feedback_keep="bogus")
-        with self.assertRaises(ValueError):
-            Config(dfs_type="nfs", mounts=["/m"], duration_sec=1,
-                   seed=1, run_dir="/r", feedback_stats_interval_sec=-1)
+        for value in (-1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                Config(dfs_type="nfs", mounts=["/m"], duration_sec=1,
+                       seed=1, run_dir="/r",
+                       feedback_stats_interval_sec=value)
+
+    def test_cli_rejects_non_finite_stats_interval(self):
+        for value in ("nan", "inf"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_args([
+                        "--dfs-type", "nfs", "--mounts", "/m",
+                        "--run-dir", "/r", "--dry-run",
+                        "--feedback-stats-interval-sec", value,
+                    ])
+
+    def test_cli_resolves_dag_bin(self):
+        with tempfile.TemporaryDirectory() as root:
+            mount = os.path.join(root, "mount")
+            run_dir = os.path.join(root, "run")
+            os.makedirs(mount)
+            os.makedirs(run_dir)
+            dag = os.path.join(root, "horcrux-dag")
+            with open(dag, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\n")
+            os.chmod(dag, 0o755)
+            cfg = parse_args([
+                "--dfs-type", "nfs", "--mounts", mount,
+                "--run-dir", run_dir, "--collect-feedback",
+                "--dag-bin", dag,
+            ])
+            self.assertEqual(cfg.dag_bin, os.path.abspath(dag))
+
+    def test_cli_rejects_missing_dag_bin(self):
+        with tempfile.TemporaryDirectory() as root:
+            mount = os.path.join(root, "mount")
+            run_dir = os.path.join(root, "run")
+            os.makedirs(mount)
+            os.makedirs(run_dir)
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_args([
+                        "--dfs-type", "nfs", "--mounts", mount,
+                        "--run-dir", run_dir, "--collect-feedback",
+                        "--dag-bin", os.path.join(root, "missing-dag"),
+                    ])
 
     def test_cli_summary_requires_dag_bin(self):
         base = ["--dfs-type", "nfs", "--mounts", "/m",
@@ -225,6 +268,21 @@ class ConfigDefaultsTest(unittest.TestCase):
         self.assertEqual(cfg.restore_settle_sec, 8.0)
         self.assertEqual(cfg.restore_retry_settle_sec, 9.0)
         self.assertEqual(cfg.baseline_confirm_sec, 3.0)
+
+
+class ExecutableResolutionTest(unittest.TestCase):
+    def test_missing_returns_none(self):
+        self.assertIsNone(resolve_executable(
+            "definitely-not-a-real-binary-xyz"))
+
+    def test_direct_path_requires_executable(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "horcrux-dag")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\n")
+            os.chmod(path, 0o755)
+            self.assertEqual(
+                resolve_executable(path), os.path.abspath(path))
 
 
 class ConfigPathValidationTest(unittest.TestCase):
