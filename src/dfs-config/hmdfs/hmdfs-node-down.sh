@@ -4,11 +4,20 @@ echo "Simulating HMDFS node crash..."
 
 # 1. Kill agent
 echo "Killing hmdfs_agent processes..."
-ps -aux|grep hmdfs_|awk '{print $2}'|while read line ; do kill $line; done
+pkill -f hmdfs_agent 2>/dev/null || true
 
 # Give the agent time to process SIGTERM and send CMD_OFF_LINE before the
 # mount/sbi is detached. Heuristic only; multi-peer cleanup may take longer.
-sleep 3
+for _ in $(seq 1 10); do
+    pgrep -f hmdfs_agent >/dev/null 2>&1 || break
+    sleep 1
+done
+
+if pgrep -f hmdfs_agent >/dev/null 2>&1; then
+    echo "hmdfs_agent did not exit; sending SIGKILL"
+    pkill -9 -f hmdfs_agent 2>/dev/null || true
+    sleep 1
+fi
 
 # 2. umount hmdfs
 echo "Unmounting hmdfs..."

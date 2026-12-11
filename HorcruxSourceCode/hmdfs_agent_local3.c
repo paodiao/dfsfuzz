@@ -251,15 +251,15 @@ pthread_t g_notify_handler_thread = 0;
 pthread_t g_connect_checker_thread = 0;
 pthread_t g_sysfs_checker_thread = 0;
 pthread_t g_netup_listener_thread = 0;
-volatile int g_netup_srv_fd = -1;   /* netup unix socket fd, closed by signal handler to wake accept */
+volatile int g_netup_srv_fd = -1;   /* netup unix socket fd, owned by the netup listener thread */
 
 /* executor 的 syz_failure_net_up 通过此 unix socket 通知 agent 网络已恢复 */
 #define NETUP_SOCK_PATH "/tmp/hmdfs-netup.sock"
 
-/* Claim a listen fd for closing. The signal handler, the listener thread and
- * cleanup_agent may all try to close the same fd during shutdown; an atomic
- * exchange makes exactly one of them the owner, so the fd is never closed
- * twice after its number has been recycled. Async-signal-safe.
+/* Claim a listen fd for closing. The owning thread and cleanup_agent may both
+ * try to close the same fd during shutdown; an atomic exchange makes exactly
+ * one of them the owner, so the fd is never closed twice after its number has
+ * been recycled. Async-signal-safe.
  */
 static int claim_listen_fd(volatile int *slot) {
     return __atomic_exchange_n(slot, -1, __ATOMIC_ACQ_REL);
@@ -928,8 +928,9 @@ static void *netup_reconnect_worker(void *arg) {
 }
 
 /* Listen for the net-up signal from the executor (syz_failure_net_up) and
- * reconnect all OFFLINE nodes in parallel. Event-driven: blocking accept,
- * close(srv) wakes it on shutdown. The socket file is created here (bind).
+ * reconnect all OFFLINE nodes in parallel. Event-driven: poll() with a short
+ * timeout so shutdown is noticed even when no connection arrives. The socket
+ * file is created here (bind).
  */
 void *netup_listener_thread_func(void *arg) {
     unlink(NETUP_SOCK_PATH);
@@ -949,13 +950,48 @@ void *netup_listener_thread_func(void *arg) {
     }
     chmod(NETUP_SOCK_PATH, 0666);
     listen(srv, 8);
+
+    int flags = fcntl(srv, F_GETFL, 0);
+    if (flags < 0 || fcntl(srv, F_SETFL, flags | O_NONBLOCK) < 0) {
+        log_message(LOG_LEVEL_ERROR,
+                    "netup listener: set nonblocking failed: %s",
+                    strerror(errno));
+        close(srv);
+        unlink(NETUP_SOCK_PATH);
+        return NULL;
+    }
+
     __atomic_store_n(&g_netup_srv_fd, srv, __ATOMIC_RELEASE);
     log_message(LOG_LEVEL_INFO, "netup listener started on %s", NETUP_SOCK_PATH);
 
+    struct pollfd pfd;
+    pfd.fd = srv;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
     while (g_running) {
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            log_message(LOG_LEVEL_ERROR, "netup listener: poll failed: %s",
+                        strerror(errno));
+            break;
+        }
+        if (pr == 0)
+            continue;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (g_running)
+                log_message(LOG_LEVEL_ERROR,
+                            "netup listener: poll revents=0x%x",
+                            (unsigned int)pfd.revents);
+            break;
+        }
+
         int cfd = accept(srv, NULL, NULL);
         if (cfd < 0) {
-            if (errno == EINTR)
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
                 continue;
             if (!g_running)
                 break;
@@ -966,6 +1002,16 @@ void *netup_listener_thread_func(void *arg) {
             close(cfd);
             break;
         }
+
+        struct timeval tv = { 2, 0 };
+        if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+            log_message(LOG_LEVEL_ERROR,
+                        "netup listener: set SO_RCVTIMEO failed: %s",
+                        strerror(errno));
+            close(cfd);
+            continue;
+        }
+
         char sig;
         int n = read(cfd, &sig, 1);
         close(cfd);
@@ -989,8 +1035,8 @@ void *netup_listener_thread_func(void *arg) {
         }
     }
 
-    /* The signal handler may have claimed it first to wake accept(); only the
-     * winner closes, so the fd number cannot be closed twice. */
+    /* The signal handler no longer closes this fd; the listener thread owns it
+     * and closes it exactly once on exit. */
     int srv_to_close = claim_listen_fd(&g_netup_srv_fd);
     if (srv_to_close >= 0)
         close(srv_to_close);
@@ -1956,11 +2002,9 @@ void handle_signal(int sig) {
     ssize_t n_written __attribute__((unused)) =
         write(STDERR_FILENO, msg, sizeof(msg) - 1);
     g_running = 0;
-    /* netup listener blocks in accept(); closing its listen fd is the only
-     * reliable wakeup. The atomic claim guarantees a single close. */
-    int netup_fd = claim_listen_fd(&g_netup_srv_fd);
-    if (netup_fd >= 0)
-        close(netup_fd);
+    /* The netup listener owns its fd and polls with a 200ms timeout, so it
+     * notices g_running == 0 without a cross-thread close.  Do not close it
+     * here: a concurrent close can race with fd reuse. */
     /* g_server_fd is owned by listener_thread_func: its select() has a 200ms
      * timeout, so it notices g_running == 0 without a cross-thread close. */
 }

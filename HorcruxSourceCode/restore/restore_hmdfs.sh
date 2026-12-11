@@ -36,7 +36,7 @@ if [[ "$HMDFS_AGENT_SAME_IP" == "1" && -z "$HMDFS_AGENT_BASE_PORT" ]]; then
 fi
 : "${HMDFS_AGENT_PATTERN:=hmdfs_agent}"
 : "${HMDFS_AGENT_STAGGER_SEC:=3}"
-: "${HMDFS_AGENT_EXIT_TIMEOUT_SEC:=5}"
+: "${HMDFS_AGENT_EXIT_TIMEOUT_SEC:=10}"
 : "${HMDFS_UNMOUNT_TIMEOUT_SEC:=30}"
 : "${HMDFS_RSYNC_TIMEOUT_SEC:=60}"
 : "${HMDFS_MOUNT_TIMEOUT_SEC:=30}"
@@ -164,7 +164,12 @@ else
       sleep 0.1
     done
     if pgrep -f "$HMDFS_AGENT_PATTERN" >/dev/null 2>&1; then
-      die "hmdfs agent did not exit within ${HMDFS_AGENT_EXIT_TIMEOUT_SEC}s"
+      log "hmdfs agent did not exit within ${HMDFS_AGENT_EXIT_TIMEOUT_SEC}s; sending SIGKILL"
+      pkill -9 -f "$HMDFS_AGENT_PATTERN" || true
+      sleep 1
+    fi
+    if pgrep -f "$HMDFS_AGENT_PATTERN" >/dev/null 2>&1; then
+      die "hmdfs agent did not exit even after SIGKILL"
     fi
   else
     log "no running hmdfs agent"
