@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""One-time setup for the Horcrux single-host GlusterFS experiment.
+
+This script prepares the three FUSE mounts used by the fuzzer.  It is not
+part of the per-round restore path: normal restore only clears and rsyncs
+the first TOP, and must never remount the clients (a remount consumes the
+ucov spec FIFOs and requires a fresh bootstrap).
+
+Run it as root on the GlusterFS VM.  The volume and its bricks are expected
+to exist already; this script does not create or delete a volume.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import posixpath
+import shlex
+import stat
+import subprocess
+import sys
+import time
+
+
+DEFAULT_VOLUME = "horcrux-test-volume"
+DEFAULT_MOUNTS = ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"]
+DEFAULT_FIFOS = [
+    "/root/shmID-tid-A",
+    "/root/shmID-tid-B",
+    "/root/shmID-tid-C",
+]
+DEFAULT_BASELINE = "/home/baseline/glusterfs"
+DEFAULT_TOP_NAME = "test_dfs_fuzzer"
+POOL_FILE = "/root/horcrux-ucov-pool.json"
+AREAS_FIFO = "/root/areas"
+COLLECT_FIFO = "/root/areas-collect"
+GLUSTER_FSTYPES = ("fuse.glusterfs", "glusterfs")
+
+
+def log(message: str) -> None:
+    print("[setup-glusterfs] %s" % message, file=sys.stderr, flush=True)
+
+
+def die(message: str) -> None:
+    log("ERROR: %s" % message)
+    raise SystemExit(1)
+
+
+def require_command(command: str) -> None:
+    if not any(os.access(os.path.join(path, command), os.X_OK)
+               for path in os.environ.get("PATH", "").split(os.pathsep)
+               if path):
+        die("required command not found: %s" % command)
+
+
+def run(command: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
+    log("+ " + " ".join(shlex.quote(part) for part in command))
+    return subprocess.run(command, check=check)
+
+
+def capture(command: list[str]) -> str:
+    try:
+        result = subprocess.run(
+            command, check=False, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def findmnt_info(path: str) -> dict | None:
+    output = capture(["findmnt", "-T", path, "-no",
+                      "TARGET,FSTYPE,SOURCE,OPTIONS"])
+    if not output:
+        return None
+    parts = output.split(None, 3)
+    if len(parts) < 3:
+        return None
+    return {
+        "target": parts[0],
+        "fstype": parts[1],
+        "source": parts[2],
+        "options": parts[3] if len(parts) > 3 else "",
+    }
+
+
+def is_mounted(path: str) -> bool:
+    info = findmnt_info(path)
+    return bool(info and info["target"] == path)
+
+
+def source_volume(source: str) -> str:
+    if ":" not in source:
+        return source.strip("/")
+    return source.rsplit(":", 1)[1].strip("/")
+
+
+def is_within(parent: str, child: str) -> bool:
+    parent = os.path.realpath(parent)
+    child = os.path.realpath(child)
+    if child == parent:
+        return True
+    return child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def path_is_absolute(label: str, value: str) -> None:
+    # The setup script targets Linux; use POSIX path semantics even when
+    # running a dry-run on a non-Linux workstation.
+    if not value.startswith("/"):
+        die("%s must be an absolute POSIX path: %s" % (label, value))
+    if value == "/":
+        die("%s must not be /" % label)
+
+
+def check_pool(fifos: list[str]) -> None:
+    if not os.path.isfile(POOL_FILE):
+        die("ucov pool not found: %s; run native/ucov/bootstrap.py first" %
+            POOL_FILE)
+    try:
+        with open(POOL_FILE, "r", encoding="utf-8") as handle:
+            pool = json.load(handle)
+    except (OSError, ValueError) as exc:
+        die("cannot read ucov pool %s: %s" % (POOL_FILE, exc))
+    stored = pool.get("spec_fifos")
+    if not isinstance(stored, list):
+        die("ucov pool has no spec_fifos list: %s" % POOL_FILE)
+    stored_norm = [posixpath.normpath(str(path)) for path in stored]
+    fifo_norm = [posixpath.normpath(path) for path in fifos]
+    if stored_norm != fifo_norm:
+        die("--fifos do not match the bootstrap pool: pool=%s requested=%s" %
+            (stored_norm, fifo_norm))
+    for path in [AREAS_FIFO, COLLECT_FIFO] + list(fifos):
+        try:
+            mode = os.stat(path).st_mode
+        except OSError as exc:
+            die("ucov FIFO missing: %s (%s)" % (path, exc))
+        if not stat.S_ISFIFO(mode):
+            die("ucov path is not a FIFO: %s" % path)
+
+
+def is_service_active(name: str) -> bool:
+    result = subprocess.run(
+        ["systemctl", "is-active", "--quiet", name], check=False)
+    return result.returncode == 0
+
+
+def wait_service(name: str, active: bool, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if is_service_active(name) == active:
+            return
+        time.sleep(1.0)
+    state = "active" if active else "inactive"
+    die("service %s did not become %s" % (name, state))
+
+
+def running_brick_pids() -> list[int]:
+    pids: list[int] = []
+    for pid_text in capture(["pgrep", "-f", "glusterfsd"]).split():
+        if not pid_text.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid_text, "rb") as handle:
+                cmdline = handle.read()
+        except OSError:
+            continue
+        if b"--brick-name" in cmdline:
+            pids.append(int(pid_text))
+    return pids
+
+
+def wait_no_bricks(timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not running_brick_pids():
+            return
+        time.sleep(1.0)
+    die("brick processes are still running; stop them before "
+        "re-bootstrapping the ucov pool")
+
+
+def fuzzer_running() -> bool:
+    return bool(capture(["pgrep", "-f", "dfsFuzzer.py"]))
+
+
+def prepare_mountpoint(mount: str) -> None:
+    if os.path.isdir(mount):
+        if not is_mounted(mount) and os.listdir(mount):
+            die("mountpoint is not empty and is not mounted: %s" % mount)
+        return
+    if os.path.exists(mount):
+        die("mount path is not a directory: %s" % mount)
+    run(["mkdir", "-p", mount])
+
+
+def validate_mountpoints(mounts: list[str]) -> None:
+    for mount in mounts:
+        if is_mounted(mount):
+            continue
+        if os.path.isdir(mount) and os.listdir(mount):
+            die("mountpoint is not empty and is not mounted: %s" % mount)
+        if os.path.exists(mount) and not os.path.isdir(mount):
+            die("mount path is not a directory: %s" % mount)
+
+
+def unmount_glusterfs(mount: str) -> None:
+    info = findmnt_info(mount)
+    if not info or info["target"] != mount:
+        # findmnt -T also resolves an unmounted path to its parent mount;
+        # only an exact target is a mountpoint we may unmount.
+        return
+    if info["fstype"] not in GLUSTER_FSTYPES:
+        die("refusing to unmount non-GlusterFS mount: %s (%s)" %
+            (mount, info["fstype"]))
+    run(["umount", mount], check=False)
+    if is_mounted(mount):
+        run(["umount", "-f", mount], check=False)
+    if is_mounted(mount):
+        run(["umount", "-l", mount], check=False)
+    if is_mounted(mount):
+        die("failed to unmount GlusterFS mount: %s" % mount)
+
+
+def volume_exists(volume: str) -> None:
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        if capture(["gluster", "volume", "info", volume]):
+            return
+        time.sleep(1.0)
+    die("GlusterFS volume not found or glusterd not ready: %s" % volume)
+
+
+def ensure_volume_started(volume: str) -> None:
+    info = capture(["gluster", "volume", "info", volume])
+    if "Status: Started" in info:
+        return
+    run(["gluster", "volume", "start", volume, "force"])
+
+
+def brick_pids(volume: str) -> list[int]:
+    pids: list[int] = []
+    output = capture(["gluster", "volume", "status", volume])
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 6 or parts[0] != "Brick":
+            continue
+        if parts[4] not in ("Y", "y"):
+            continue
+        if parts[-1].isdigit():
+            pids.append(int(parts[-1]))
+    if pids:
+        return pids
+    # Some GlusterFS versions print a different status table.  Fall back
+    # to glusterfsd processes that carry a brick name, not the shd.
+    return running_brick_pids()
+
+
+def check_server_ucov(volume: str) -> None:
+    glusterd = [int(pid) for pid in
+                capture(["pgrep", "-x", "glusterd"]).split()
+                if pid.isdigit()]
+    deadline = time.monotonic() + 30.0
+    bricks: list[int] = []
+    while time.monotonic() < deadline:
+        bricks = brick_pids(volume)
+        if bricks:
+            break
+        time.sleep(1.0)
+    if not glusterd:
+        die("glusterd process not found")
+    if not bricks:
+        die("no brick PIDs found for volume %s" % volume)
+    for pid in sorted(set(glusterd + bricks)):
+        try:
+            with open("/proc/%d/environ" % pid, "rb") as handle:
+                environ = handle.read().split(b"\0")
+        except OSError:
+            continue
+        if b"UCOV_ROLE=server" not in environ:
+            die("process %d is missing UCOV_ROLE=server; configure the "
+                "glusterd systemd drop-in and restart" % pid)
+    for pid in sorted(set(bricks)):
+        try:
+            with open("/proc/%d/maps" % pid, "r", encoding="utf-8",
+                      errors="replace") as handle:
+                maps = handle.read()
+        except OSError:
+            continue
+        if "libucov" not in maps:
+            die("brick process %d is not mapped with libucov; deploy the "
+                "instrumented GlusterFS/libucov or set LD_PRELOAD" % pid)
+    # glusterd may be a thin controller and need not execute instrumented
+    # file operations itself, but the bricks must carry the runtime.
+    for pid in sorted(set(glusterd)):
+        try:
+            with open("/proc/%d/maps" % pid, "r", encoding="utf-8",
+                      errors="replace") as handle:
+                maps = handle.read()
+        except OSError:
+            continue
+        if "libucov" not in maps:
+            log("warning: glusterd %d is not mapped with libucov; "
+                "brick mappings are authoritative for server coverage" % pid)
+
+
+def mount_one(server: str, volume: str, mount: str, fifo: str) -> None:
+    prepare_mountpoint(mount)
+    run([
+        "env", "-u", "UCOV_ROLE", "UCOV_SPEC_FIFO=%s" % fifo,
+        "mount", "-t", "glusterfs",
+        "-o", "attribute-timeout=0,entry-timeout=0",
+        "%s:%s" % (server, volume), mount,
+    ])
+
+
+def verify_mounts(mounts: list[str], volume: str) -> None:
+    first_volume = None
+    for mount in mounts:
+        info = findmnt_info(mount)
+        if not info:
+            die("TOP is not mounted: %s" % mount)
+        if info["target"] != mount:
+            die("TOP %s is not a mountpoint (findmnt target=%s)" %
+                (mount, info["target"]))
+        if info["fstype"] not in GLUSTER_FSTYPES:
+            die("TOP %s is not a GlusterFS mount (fstype=%s)" %
+                (mount, info["fstype"]))
+        options = info["options"].split(",")
+        if "attribute-timeout=0" not in options or \
+                "entry-timeout=0" not in options:
+            die("TOP %s is missing zero-timeout mount options: %s" %
+                (mount, info["options"]))
+        current_volume = source_volume(info["source"])
+        if first_volume is None:
+            first_volume = current_volume
+        elif current_volume != first_volume:
+            die("TOP %s is on volume %s, expected %s" %
+                (mount, current_volume, first_volume))
+        if current_volume != volume:
+            die("TOP %s is on volume %s, expected %s" %
+                (mount, current_volume, volume))
+        log("mount ok: %s source=%s options=%s" %
+            (mount, info["source"], info["options"]))
+        log("verify FUSE FIFO for %s: "
+            "tr '\\0' '\\n' < /proc/<fuse-pid>/environ | grep UCOV_SPEC_FIFO"
+            % mount)
+
+
+def fuse_pids_for_mount(mount: str) -> list[int]:
+    pids: list[int] = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/mountinfo" % name, "r",
+                      encoding="utf-8", errors="replace") as handle:
+                mountinfo = handle.read()
+            if " %s " % mount not in mountinfo:
+                continue
+            with open("/proc/%s/comm" % name, "r", encoding="utf-8",
+                      errors="replace") as handle:
+                comm = handle.read().strip()
+        except OSError:
+            continue
+        if comm.startswith("glusterfs"):
+            pids.append(int(name))
+    return pids
+
+
+def check_fuse_fifos(mounts: list[str], fifos: list[str]) -> None:
+    for mount, fifo in zip(mounts, fifos):
+        pids = fuse_pids_for_mount(mount)
+        if not pids:
+            log("warning: cannot find a FUSE client PID for %s; "
+                "verify UCOV_SPEC_FIFO manually" % mount)
+            continue
+        checked = 0
+        for pid in pids:
+            try:
+                with open("/proc/%d/environ" % pid, "rb") as handle:
+                    environ = handle.read().split(b"\0")
+            except OSError:
+                continue
+            marker = ("UCOV_SPEC_FIFO=%s" % fifo).encode()
+            if marker not in environ:
+                die("FUSE process %d for %s is missing %s" %
+                    (pid, mount, marker.decode()))
+            if b"UCOV_ROLE=server" in environ:
+                die("FUSE process %d for %s must not have "
+                    "UCOV_ROLE=server" % (pid, mount))
+            try:
+                with open("/proc/%d/maps" % pid, "r", encoding="utf-8",
+                          errors="replace") as handle:
+                    maps = handle.read()
+            except OSError:
+                continue
+            count = sum(1 for line in maps.splitlines() if "SYSV" in line)
+            if count != 16:
+                die("FUSE process %d for %s has %d ucov SYSV client "
+                    "areas, expected 16" % (pid, mount, count))
+            checked += 1
+        if not checked:
+            die("cannot inspect any FUSE client process for %s" % mount)
+        log("FUSE fifo ok: %s -> %s" % (mount, fifo))
+
+
+def count_tree(path: str) -> tuple[int, int]:
+    files = 0
+    dirs = 0
+    for _, dirnames, filenames in os.walk(path):
+        dirs += len(dirnames)
+        files += len(filenames)
+    return files, dirs
+
+
+def seed_tree(mounts: list[str], baseline: str, top_name: str,
+              seed_source: str, volume: str) -> None:
+    source = os.path.abspath(os.path.expanduser(seed_source))
+    if not os.path.isdir(source):
+        die("seed source is not a directory: %s" % source)
+    if is_within(source, baseline) or is_within(baseline, source):
+        die("seed source and baseline must be separate paths")
+    for mount in mounts:
+        if is_within(mount, source) or is_within(source, mount):
+            die("seed source must be outside the GlusterFS mounts: %s" %
+                source)
+    for mount in mounts:
+        if is_within(mount, baseline) or is_within(baseline, mount):
+            die("baseline must be outside the GlusterFS mounts: %s" %
+                baseline)
+
+    top = os.path.join(mounts[0], top_name)
+    run(["mkdir", "-p", top, baseline])
+    source_arg = source.rstrip(os.sep) + os.sep
+    run(["rsync", "-a", "--numeric-ids", "--delete",
+         source_arg, top.rstrip(os.sep) + os.sep])
+    run(["rsync", "-a", "--numeric-ids", "--delete",
+         source_arg, baseline.rstrip(os.sep) + os.sep])
+    run(["sync"])
+
+    expected = count_tree(top)
+    log("seeded TOP %s: files=%d dirs=%d" %
+        (top, expected[0], expected[1]))
+    deadline = time.monotonic() + 10.0
+    while True:
+        mismatches = []
+        for mount in mounts:
+            current = count_tree(os.path.join(mount, top_name))
+            if current != expected:
+                mismatches.append((mount, current))
+        if not mismatches:
+            break
+        if time.monotonic() >= deadline:
+            mount, current = mismatches[0]
+            die("TOP views disagree after seed: %s has files=%d dirs=%d, "
+                "expected files=%d dirs=%d" %
+                (mount, current[0], current[1], expected[0], expected[1]))
+        time.sleep(1.0)
+    baseline_counts = count_tree(baseline)
+    if baseline_counts != expected:
+        die("baseline counts differ from TOP: baseline files=%d dirs=%d, "
+            "TOP files=%d dirs=%d" %
+            (baseline_counts[0], baseline_counts[1],
+             expected[0], expected[1]))
+    log("baseline %s matches TOP counts" % baseline)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="One-time mount/bootstrap setup for Horcrux GlusterFS")
+    parser.add_argument("--volume", default=DEFAULT_VOLUME)
+    parser.add_argument(
+        "--server", default="",
+        help="client mount endpoint (e.g. 192.168.0.59); 127.0.0.1 is "
+             "valid for a client mount, not for brick creation")
+    parser.add_argument("--mounts", nargs=3, default=list(DEFAULT_MOUNTS),
+                        metavar=("A", "B", "C"))
+    parser.add_argument("--fifos", nargs=3, default=list(DEFAULT_FIFOS),
+                        metavar=("A", "B", "C"))
+    parser.add_argument("--baseline", default=DEFAULT_BASELINE)
+    parser.add_argument("--top-name", default=DEFAULT_TOP_NAME)
+    parser.add_argument("--seed-source", default="")
+    parser.add_argument("--rebootstrap", action="store_true",
+                        help="unmount, stop glusterd, rebuild the ucov pool, "
+                             "start glusterd/volume, and remount")
+    parser.add_argument("--reset-ucov", action="store_true",
+                        help="pass --reset to native/ucov/bootstrap.py; "
+                             "requires --rebootstrap")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the planned actions without changing "
+                             "mounts or services")
+    args = parser.parse_args(argv)
+
+    if args.reset_ucov and not args.rebootstrap:
+        parser.error("--reset-ucov requires --rebootstrap")
+    if not args.volume or "/" in args.volume:
+        parser.error("--volume must be a volume name, not a path")
+    if args.server and "/" in args.server:
+        parser.error("--server must be a host, not a path")
+    if "/" in args.top_name or not args.top_name or args.top_name in (".", ".."):
+        parser.error("--top-name must be a single path component")
+    if len(set(args.mounts)) != 3:
+        parser.error("--mounts entries must be distinct")
+    if len(set(args.fifos)) != 3:
+        parser.error("--fifos entries must be distinct")
+    args.mounts = [posixpath.normpath(path) for path in args.mounts]
+    args.fifos = [posixpath.normpath(path) for path in args.fifos]
+    args.baseline = posixpath.normpath(args.baseline)
+    if args.seed_source:
+        args.seed_source = posixpath.normpath(args.seed_source)
+    if len(set(args.mounts)) != 3:
+        parser.error("--mounts entries must be distinct after normalization")
+    if len(set(args.fifos)) != 3:
+        parser.error("--fifos entries must be distinct after normalization")
+    path_is_absolute("--baseline", args.baseline)
+    for mount in args.mounts:
+        path_is_absolute("--mounts", mount)
+    for fifo in args.fifos:
+        path_is_absolute("--fifos", fifo)
+    if args.seed_source:
+        path_is_absolute("--seed-source", args.seed_source)
+    return args
+
+
+def dry_run_plan(args: argparse.Namespace) -> None:
+    server = args.server or "<detect-or-pass-server>"
+    log("dry-run: volume=%s server=%s" % (args.volume, server))
+    log("dry-run: mounts=%s" % " ".join(args.mounts))
+    log("dry-run: fifos=%s" % " ".join(args.fifos))
+    log("dry-run: baseline=%s top=%s/%s" %
+        (args.baseline, args.mounts[0], args.top_name))
+    if args.rebootstrap:
+        log("dry-run: would unmount A/B/C, stop glusterd, run bootstrap.py%s, "
+            "start glusterd, start volume, then mount" %
+            (" --reset" if args.reset_ucov else ""))
+    else:
+        log("dry-run: would verify existing GlusterFS mounts; use "
+            "--rebootstrap to create/replace them")
+    if args.seed_source:
+        log("dry-run: would rsync %s/ -> %s/%s/ and %s/" %
+            (args.seed_source, args.mounts[0], args.top_name,
+             args.baseline))
+    log("dry-run: no changes made")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.dry_run:
+        dry_run_plan(args)
+        return 0
+
+    if os.geteuid() != 0:
+        die("setup_glusterfs.py must run as root")
+    # Avoid keeping a FUSE mount busy if the operator started in a mount.
+    os.chdir("/")
+    require_command("findmnt")
+    require_command("gluster")
+    require_command("systemctl")
+    require_command("mount")
+    require_command("umount")
+    require_command("mkdir")
+    require_command("rsync")
+    require_command("pgrep")
+    if args.rebootstrap:
+        require_command("python3")
+
+    if not args.server:
+        info = findmnt_info(args.mounts[0])
+        if info and ":" in info["source"]:
+            args.server = info["source"].split(":", 1)[0]
+        else:
+            die("pass --server (for example 192.168.0.59); 127.0.0.1 is "
+                "valid for a client mount")
+
+    if not args.rebootstrap:
+        volume_exists(args.volume)
+
+    bootstrap = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "native", "ucov", "bootstrap.py")
+    if args.rebootstrap:
+        if not os.path.isfile(bootstrap):
+            die("ucov bootstrap helper not found: %s" % bootstrap)
+        if fuzzer_running():
+            die("dfsFuzzer.py is running; stop it before --rebootstrap")
+        validate_mountpoints(args.mounts)
+        for mount in args.mounts:
+            unmount_glusterfs(mount)
+        run(["systemctl", "stop", "glusterd"])
+        wait_service("glusterd", active=False)
+        wait_no_bricks()
+        bootstrap_cmd = ["python3", bootstrap, "--spec-fifos"]
+        bootstrap_cmd.extend(args.fifos)
+        if args.reset_ucov:
+            bootstrap_cmd.append("--reset")
+        run(bootstrap_cmd)
+        run(["systemctl", "start", "glusterd"])
+        wait_service("glusterd", active=True)
+        volume_exists(args.volume)
+        ensure_volume_started(args.volume)
+        check_pool(args.fifos)
+        check_server_ucov(args.volume)
+
+    if not args.rebootstrap:
+        for mount in args.mounts:
+            info = findmnt_info(mount)
+            if not info:
+                die("TOP is not mounted: %s; run with --rebootstrap" % mount)
+        verify_mounts(args.mounts, args.volume)
+        check_fuse_fifos(args.mounts, args.fifos)
+        check_pool(args.fifos)
+        check_server_ucov(args.volume)
+    else:
+        for mount, fifo in zip(args.mounts, args.fifos):
+            mount_one(args.server, args.volume, mount, fifo)
+        verify_mounts(args.mounts, args.volume)
+        check_fuse_fifos(args.mounts, args.fifos)
+
+    if args.seed_source:
+        seed_tree(args.mounts, args.baseline, args.top_name,
+                  args.seed_source, args.volume)
+
+    log("setup complete")
+    log("fuzzer --mounts: %s" % " ".join(args.mounts))
+    log("TOP: %s" % os.path.join(args.mounts[0], args.top_name))
+    log("baseline: %s" % args.baseline)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

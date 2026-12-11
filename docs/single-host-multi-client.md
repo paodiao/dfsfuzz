@@ -78,10 +78,18 @@ brick host 必须是非回环 hostname/IP；下面的 FUSE mount 仍可使用
 ```bash
 sudo mkdir -p /mnt/gfsA /mnt/gfsB /mnt/gfsC
 
-sudo mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsA
-sudo mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsB
-sudo mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsC
+# 注意：brick host 在 volume create 时必须是非回环 IP；
+# 这里 client mount source 允许用 127.0.0.1，也可以用实际 host IP。
+sudo mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
+  127.0.0.1:/test-volume /mnt/gfsA
+sudo mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
+  127.0.0.1:/test-volume /mnt/gfsB
+sudo mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
+  127.0.0.1:/test-volume /mnt/gfsC
 ```
+
+实际 VM 的 volume 名可能是 `horcrux-test-volume`；把示例里的
+`test-volume` 换成实际名称即可。
 
 验证：
 
@@ -139,12 +147,19 @@ sudo systemctl start glusterd
 
 ```bash
 sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-A \
-  mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsA
+  mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
+  127.0.0.1:/test-volume /mnt/gfsA
 sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-B \
-  mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsB
+  mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
+  127.0.0.1:/test-volume /mnt/gfsB
 sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-C \
-  mount -t glusterfs 127.0.0.1:/test-volume /mnt/gfsC
+  mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
+  127.0.0.1:/test-volume /mnt/gfsC
 ```
+
+如果镜像不是把 `libucov` 链接进 GlusterFS 二进制，还需要在 glusterd
+systemd drop-in 或启动环境中设置 `LD_PRELOAD=/root/dfs-fuzzing/libucov.so`；
+用 `/proc/<pid>/maps` 确认 glusterd/brick/FUSE 都映射了 `libucov`。
 
 4. 验证：
 
@@ -185,6 +200,20 @@ sync
 
 它不 unmount、不停止/启动 volume、不直接写 server brick。因为三个 mount
 指向同一个 volume，一次逻辑恢复会让另外两个 view 也看到恢复后的树。
+`restore_glusterfs.sh` 在真正清空 TOP 前会用 `findmnt -T` 确认三个 TOP
+都在活动的 GlusterFS mount 上，并确认它们指向同一 volume；dry-run 只
+warning，实际 restore 失败即退出。
+
+一次性 mount/bootstrap 可以用：
+
+```bash
+sudo python3 restore/setup_glusterfs.py --dry-run
+sudo python3 restore/setup_glusterfs.py --rebootstrap \
+  --server 192.168.0.59 --seed-source /path/to/shared
+```
+
+这个脚本不参与每轮 restore。`--rebootstrap` 会重新 bootstrap ucov FIFO，
+所以不能被塞进 `restore_glusterfs.sh`。
 
 ### 3.6 注意
 

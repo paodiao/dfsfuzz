@@ -25,8 +25,10 @@ restore_nfs.sh         # server-side export-directory restore, no unmount
 
 - Linux, run as root.
 - Bash 4.3+ (arrays, `mapfile`, nameref in the helper).
+- Python 3.8+ for `restore/setup_glusterfs.py`.
 - `rsync`, coreutils (`timeout`, `sync`, `realpath`), util-linux
-  (`mount`, `umount`, `unshare`), procps (`pgrep`, `pkill`), `awk`.
+  (`mount`, `umount`, `unshare`, `findmnt`), procps (`pgrep`, `pkill`),
+  `awk`.
 - `hostname` for the single-host NFS three-client mount setup.  The
   restore script itself does not mount NFS clients; this is a one-time
   setup prerequisite.
@@ -36,7 +38,8 @@ restore_nfs.sh         # server-side export-directory restore, no unmount
   no agent is started.
 - GlusterFS: the volume already mounted on the reset client.  Three
   FUSE mounts to one single-host replica-3 volume are three client
-  processes.
+  processes.  Use `restore/setup_glusterfs.py` for the one-time
+  mount/bootstrap setup; it is not part of per-round restore.
 - NFS: server running, nfsd listening on wildcard port 2049, and export
   active; `ssh` only when `NFS_SERVER` is remote.  Three independent
   clients need different loopback server addresses and per-mount UTS
@@ -51,6 +54,7 @@ cp restore_hmdfs_shared.conf.example restore_hmdfs_shared.conf
 # edit restore.conf / restore_hmdfs_shared.conf and fill every <FILL_...> value
 bash -n restore_common.sh restore_hmdfs.sh restore_hmdfs_shared.sh \
   restore_glusterfs.sh restore_nfs.sh
+python3 -m py_compile setup_glusterfs.py
 ```
 
 Pass the matching script and config to the fuzzer:
@@ -261,6 +265,12 @@ rsync -a --numeric-ids --delete "$GLUSTER_BASELINE/" "$TOP/"
 sync
 ```
 
+Before clearing, it verifies every `HORCRUX_MOUNTS` TOP is on an active
+GlusterFS mount and that all three mounts resolve to the same volume.  A
+real restore fails if a mount is missing; `--dry-run` only warns.  This
+avoids writing to the underlying local mountpoint when a FUSE mount has
+disappeared.
+
 - No `umount`.
 - No `gluster volume stop/start`.
 - No direct write to a server brick; GFID/xattr/replica metadata is
@@ -268,6 +278,23 @@ sync
 - The other mounts see the restored logical tree; the fuzzer waits its
   10 s first restore settle before verifying.
 - `GLUSTER_BASELINE` contains the same contents as TOP.
+
+For the one-time mount/bootstrap setup, use:
+
+```bash
+sudo python3 restore/setup_glusterfs.py --dry-run
+sudo python3 restore/setup_glusterfs.py --rebootstrap \
+  --server 192.168.0.59 \
+  --seed-source /path/to/shared
+```
+
+The setup script creates the FUSE mountpoints, remounts with
+`attribute-timeout=0,entry-timeout=0`, assigns the per-mount
+`UCOV_SPEC_FIFO`, and optionally seeds TOP/baseline.  It is intentionally
+separate from `restore_glusterfs.sh`: a remount consumes the ucov spec
+FIFOs, so it must not happen during normal per-round restore.
+`--server` is the client mount endpoint; `127.0.0.1` is allowed there, but
+must not be used as the brick host for volume creation.
 
 ## NFS
 

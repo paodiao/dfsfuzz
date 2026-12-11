@@ -104,6 +104,19 @@ require_realpath() {
     die "realpath is required for canonical path checks"
 }
 
+require_findmnt() {
+  command -v findmnt >/dev/null 2>&1 || \
+    die "findmnt is required for GlusterFS mount checks (util-linux)"
+}
+
+path_mount_fstype() {
+  findmnt -T "$1" -no FSTYPE 2>/dev/null || true
+}
+
+path_mount_source() {
+  findmnt -T "$1" -no SOURCE 2>/dev/null || true
+}
+
 canonical_existing_path() {
   realpath -e -- "$1"
 }

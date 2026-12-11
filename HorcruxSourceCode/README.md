@@ -178,6 +178,12 @@ The single-host three-client topologies behind these rows (GlusterFS
 3-brick/3-FUSE, HMDFS local3, NFS 3 `nfs_client`) are recorded in
 [`../docs/single-host-multi-client.md`](../docs/single-host-multi-client.md).
 
+For GlusterFS, run `restore/setup_glusterfs.py` once to create/mount the
+three FUSE clients and (optionally) seed TOP/baseline.  Normal
+`restore_glusterfs.sh` only performs the logical first-TOP rsync; it checks
+that all `HORCRUX_MOUNTS` are on active GlusterFS mounts and never remounts,
+because a remount consumes the ucov spec FIFOs.
+
 ```bash
 # HMDFS
 --restore-cmd 'bash /opt/horcrux/restore/restore_hmdfs.sh' \

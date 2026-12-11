@@ -63,6 +63,50 @@ fi
 require_dir "$TOP"
 require_dir "$GLUSTER_BASELINE"
 
+# The restore is a client-side operation on a live GlusterFS mount.  A
+# missing mount would make find/rsync operate on the underlying local
+# mountpoint, so fail before touching the tree.  In dry-run mode, only warn:
+# configuration validation may intentionally run before the mount exists.
+if [[ "${#MOUNTS[@]}" -gt 0 ]]; then
+  require_findmnt
+  first_volume=""
+  for m in "${MOUNTS[@]}"; do
+    fstype="$(path_mount_fstype "$m")"
+    case "$fstype" in
+      fuse.glusterfs|glusterfs) ;;
+      *)
+        if [[ "$DRY_RUN" == "1" ]]; then
+          log "dry-run: warning: GlusterFS TOP '$m' is not on an active GlusterFS mount (fstype='${fstype:-unknown}')"
+        else
+          die "GlusterFS TOP '$m' is not on an active GlusterFS mount (fstype='${fstype:-unknown}')"
+        fi
+        continue
+        ;;
+    esac
+    mount_source="$(path_mount_source "$m")"
+    if [[ -z "$mount_source" ]]; then
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log "dry-run: warning: cannot determine GlusterFS source for '$m'"
+      else
+        die "cannot determine GlusterFS source for '$m'"
+      fi
+      continue
+    fi
+    volume="${mount_source##*:}"
+    volume="${volume#/}"
+    volume="${volume%/}"
+    if [[ -z "$first_volume" ]]; then
+      first_volume="$volume"
+    elif [[ "$volume" != "$first_volume" ]]; then
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log "dry-run: warning: GlusterFS TOP '$m' is on volume '$volume', expected '$first_volume'"
+      else
+        die "GlusterFS TOP '$m' is on volume '$volume', expected '$first_volume'"
+      fi
+    fi
+  done
+fi
+
 if [[ "$DRY_RUN" == "1" ]]; then
   log "GlusterFS restore DRY-RUN (no changes will be made)"
 fi
