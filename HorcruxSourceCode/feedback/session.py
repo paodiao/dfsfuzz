@@ -8,14 +8,16 @@ diagnostic instead of aborting the fuzzer.
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from config import (MIN_FEEDBACK_STATS_INTERVAL_SEC,
+                    valid_feedback_stats_interval)
 from .fs_md import project_fs_md, testdir_ino, write_fs_md_json
 from .tracer import TraceDaemon
 from .servercov import ServerCovDaemon
@@ -54,6 +56,7 @@ class FeedbackSession:
         glusterfs_trace_root: str = "",
         trace_drain_ms: int = 100,
         skip_root: bool = False,
+        warn: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.run_dir = run_dir
         self.dfs_type = dfs_type
@@ -64,13 +67,23 @@ class FeedbackSession:
                 "feedback_keep must be 'raw' or 'summary': %r"
                 % (feedback_keep,))
         self.feedback_keep = feedback_keep
-        self.feedback_stats_interval_sec = float(
-            feedback_stats_interval_sec or 0.0)
-        if (not math.isfinite(self.feedback_stats_interval_sec)
-                or self.feedback_stats_interval_sec < 0):
+        try:
+            self.feedback_stats_interval_sec = float(
+                feedback_stats_interval_sec or 0.0)
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
-                "feedback_stats_interval_sec must be finite and >= 0: %r"
-                % (feedback_stats_interval_sec,))
+                "feedback_stats_interval_sec must be 0 or a finite value "
+                ">= %.1f: %r"
+                % (MIN_FEEDBACK_STATS_INTERVAL_SEC,
+                   feedback_stats_interval_sec)) from exc
+        if not valid_feedback_stats_interval(
+                self.feedback_stats_interval_sec):
+            raise ValueError(
+                "feedback_stats_interval_sec must be 0 or a finite value "
+                ">= %.1f: %r"
+                % (MIN_FEEDBACK_STATS_INTERVAL_SEC,
+                   feedback_stats_interval_sec))
+        self.warn = warn
         self.dag_bin = dag_bin
         self.trace_bin = trace_bin
         self.server_cov_bin = server_cov_bin
@@ -116,6 +129,7 @@ class FeedbackSession:
         self.server_cov_ready_failures = 0
         self._collector_failure_recorded = False
         self.diags: List[str] = []
+        self._stats_warnings: List[str] = []
         if self.enabled:
             os.makedirs(self.root, exist_ok=True)
             os.makedirs(self.tmp_root, exist_ok=True)
@@ -180,6 +194,26 @@ class FeedbackSession:
             )
         )
 
+    def _notify_warning(self, message: str) -> None:
+        callback = self.warn
+        if callback is not None:
+            try:
+                callback(message)
+                return
+            except Exception:
+                pass
+        try:
+            print("feedback warning: %s" % message,
+                  file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def _record_stats_error(self, message: str) -> None:
+        if not self._stats_error:
+            self._stats_error = message
+        self._stats_warnings.append(message)
+        self._notify_warning(message)
+
     def _write_manager_line(self) -> bool:
         if not self.enabled or self.feedback_stats_interval_sec <= 0:
             return True
@@ -189,23 +223,26 @@ class FeedbackSession:
                 handle.flush()
             return True
         except Exception as exc:
-            self._stats_error = "manager.log write failed: %s" % exc
+            self._record_stats_error(
+                "manager.log write failed: %s" % exc)
             return False
 
     def _stats_loop(self) -> None:
         try:
-            if (not math.isfinite(self.feedback_stats_interval_sec)
-                    or self.feedback_stats_interval_sec <= 0):
-                self._stats_error = "manager.log interval is invalid"
+            interval = self.feedback_stats_interval_sec
+            if interval == 0:
+                return
+            if not valid_feedback_stats_interval(interval):
+                self._record_stats_error("manager.log interval is invalid")
                 return
             if not self._write_manager_line():
                 return
-            while not self._stats_stop.wait(
-                    self.feedback_stats_interval_sec):
+            while not self._stats_stop.wait(interval):
                 if not self._write_manager_line():
                     return
         except Exception as exc:
-            self._stats_error = "manager.log thread failed: %s" % exc
+            self._record_stats_error(
+                "manager.log thread failed: %s" % exc)
 
     def _start_stats_thread(self) -> None:
         if not self.enabled or self.feedback_stats_interval_sec <= 0:
@@ -218,7 +255,8 @@ class FeedbackSession:
             )
             self._stats_thread.start()
         except Exception as exc:
-            self._stats_error = "manager.log thread start failed: %s" % exc
+            self._record_stats_error(
+                "manager.log thread start failed: %s" % exc)
             self._stats_thread = None
 
     def _stop_stats_thread(self) -> None:
@@ -231,15 +269,14 @@ class FeedbackSession:
             try:
                 thread.join(timeout=5.0)
             except Exception as exc:
-                self._stats_error = (
+                self._record_stats_error(
                     "manager.log thread join failed: %s" % exc)
             if thread.is_alive() and not self._stats_error:
-                self._stats_error = "manager.log thread did not stop"
+                self._record_stats_error(
+                    "manager.log thread did not stop")
         self._stats_thread = None
         if not self._stats_error:
             self._write_manager_line()
-        if self._stats_error:
-            self.diags.append(self._stats_error)
 
     # ------------------------------------------------------------------
     # round lifecycle
@@ -545,26 +582,40 @@ class FeedbackSession:
     def _diag_exc(self, where: str, exc: BaseException) -> None:
         self.diags.append("%s: %s" % (where, exc))
 
-    def _flush_diags(self) -> None:
-        """Persist close-time diagnostics that would otherwise be lost."""
-        if not self.enabled or not self.diags:
-            return
-        path = os.path.join(self.run_dir, "feedback_diags.jsonl")
-        pending = list(self.diags)
+    def _diag_record(self, message: str, source: str) -> dict:
+        return {
+            "time": time.strftime("%Y/%m/%d %H:%M:%S"),
+            "round": self.round_id,
+            "source": source,
+            "diag": str(message),
+        }
+
+    def _write_diag_items(self, path: str, items: List[str],
+                          source: str) -> int:
         written = 0
-        for item in pending:
+        for item in items:
             try:
-                append_jsonl(path, {
-                    "time": time.strftime("%Y/%m/%d %H:%M:%S"),
-                    "round": self.round_id,
-                    "source": "close",
-                    "diag": str(item),
-                })
-            except Exception:
+                append_jsonl(path, self._diag_record(item, source))
+            except Exception as exc:
+                self._notify_warning(
+                    "feedback_diags write failed: %s" % exc)
                 break
             written += 1
+        return written
+
+    def _flush_diags(self) -> None:
+        """Persist close-time diagnostics that would otherwise be lost."""
+        if not self.enabled:
+            return
+        path = os.path.join(self.run_dir, "feedback_diags.jsonl")
+        written = self._write_diag_items(
+            path, list(self.diags), "close")
         if written:
             del self.diags[:written]
+        written = self._write_diag_items(
+            path, list(self._stats_warnings), "manager.log")
+        if written:
+            del self._stats_warnings[:written]
 
     def _record_collector_failure(self) -> None:
         if self._collector_failure_recorded:

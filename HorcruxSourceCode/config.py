@@ -22,6 +22,21 @@ from typing import List, Optional
 FILE_SIZES_KB = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
 FILE_SIZE_WEIGHTS = [20, 20, 15, 15, 10, 5, 5, 5, 3, 2]
 
+# Periodic stats are meant for long runs.  Reject absurdly small positive
+# intervals that would turn the writer thread into a busy loop.
+MIN_FEEDBACK_STATS_INTERVAL_SEC = 0.1
+
+
+def valid_feedback_stats_interval(value: object) -> bool:
+    """Return True for 0 (disabled) or a finite interval >= 0.1s."""
+    try:
+        interval = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (math.isfinite(interval) and interval >= 0
+            and (interval == 0
+                 or interval >= MIN_FEEDBACK_STATS_INTERVAL_SEC))
+
 
 def resolve_executable(value: str) -> Optional[str]:
     """Return a usable executable path, or None.
@@ -140,14 +155,16 @@ class Config:
                 % (self.feedback_keep,))
         try:
             stats_interval = float(self.feedback_stats_interval_sec)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 "feedback_stats_interval_sec must be a number"
             ) from exc
-        if not math.isfinite(stats_interval) or stats_interval < 0:
+        if not valid_feedback_stats_interval(stats_interval):
             raise ValueError(
-                "feedback_stats_interval_sec must be finite and >= 0: %r"
-                % (self.feedback_stats_interval_sec,))
+                "feedback_stats_interval_sec must be 0 or a finite value "
+                ">= %.1f: %r"
+                % (MIN_FEEDBACK_STATS_INTERVAL_SEC,
+                   self.feedback_stats_interval_sec))
         self.feedback_stats_interval_sec = stats_interval
 
     def as_dict(self) -> dict:
@@ -299,8 +316,8 @@ def parse_args(argv=None) -> Config:
                              "feedback CSVs/logs and drop successful raw rounds")
     parser.add_argument("--feedback-stats-interval-sec", type=float,
                         default=10.0,
-                        help="periodic manager.log interval; finite and "
-                             ">= 0; 0 disables")
+                        help="periodic manager.log interval; 0 disables; "
+                             "positive values must be >= 0.1")
     parser.add_argument("--dag-bin", default="",
                         help="path to the horcrux-dag helper; resolved and "
                              "validated when feedback is enabled")
@@ -320,10 +337,11 @@ def parse_args(argv=None) -> Config:
 
     args = parser.parse_args(argv)
     mounts = _expand_mounts(args.mounts)
-    if (not math.isfinite(args.feedback_stats_interval_sec)
-            or args.feedback_stats_interval_sec < 0):
+    if not valid_feedback_stats_interval(
+            args.feedback_stats_interval_sec):
         parser.error(
-            "--feedback-stats-interval-sec must be finite and >= 0")
+            "--feedback-stats-interval-sec must be 0 or a finite value "
+            ">= %.1f" % MIN_FEEDBACK_STATS_INTERVAL_SEC)
     if (args.collect_feedback and args.feedback_keep == "summary"
             and not args.dag_bin):
         parser.error("--feedback-keep summary requires --dag-bin")

@@ -2655,6 +2655,7 @@ def run_fuzzing(config):
         glusterfs_trace_root=getattr(config, "glusterfs_trace_root", ""),
         trace_drain_ms=getattr(config, "trace_drain_ms", 100),
         skip_root=config.skip_root,
+        warn=driver_log.warning,
     )
     driver_log.info("starting: %s" % config.as_dict())
     random.seed(config.seed)

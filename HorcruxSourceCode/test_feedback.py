@@ -1131,7 +1131,7 @@ class ManagerLogTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             session = FeedbackSession(
                 root, "nfs", [root], enabled=True,
-                feedback_stats_interval_sec=0.05, trace_drain_ms=0)
+                feedback_stats_interval_sec=0.1, trace_drain_ms=0)
             session.set_progress(3, 1)
             session.coverage_seen.update({1, 2})
             session.server_seen.update({9})
@@ -1170,9 +1170,9 @@ class ManagerLogTest(unittest.TestCase):
             self.assertFalse(os.path.exists(
                 os.path.join(root, "manager.log")))
 
-    def test_non_finite_interval_rejected(self):
+    def test_invalid_interval_rejected(self):
         with tempfile.TemporaryDirectory() as root:
-            for value in (float("nan"), float("inf")):
+            for value in (float("nan"), float("inf"), -1, 0.05, 1e-6):
                 with self.assertRaises(ValueError):
                     FeedbackSession(
                         root, "nfs", [root], enabled=True,
@@ -1181,15 +1181,23 @@ class ManagerLogTest(unittest.TestCase):
     def test_write_failure_flushes_diag(self):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, "manager.log"))
+            messages = []
             session = FeedbackSession(
                 root, "nfs", [root], enabled=True,
-                feedback_stats_interval_sec=10, trace_drain_ms=0)
+                feedback_stats_interval_sec=10, trace_drain_ms=0,
+                warn=messages.append)
+            deadline = time.time() + 2.0
+            while not messages and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(any("manager.log write failed" in message
+                                for message in messages))
             session.close()
             path = os.path.join(root, "feedback_diags.jsonl")
             self.assertTrue(os.path.exists(path))
             with open(path, encoding="utf-8") as handle:
                 rows = [json.loads(line) for line in handle if line.strip()]
             self.assertTrue(any("manager.log write failed" in row["diag"]
+                                and row["source"] == "manager.log"
                                 for row in rows))
 
 

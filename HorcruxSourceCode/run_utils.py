@@ -10,6 +10,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 
 from tree_state import TreeState
@@ -23,12 +24,14 @@ class DriverLog:
     def __init__(self, run_dir: str):
         os.makedirs(run_dir, exist_ok=True)
         self.path = os.path.join(run_dir, "driver.log")
+        self._lock = threading.Lock()
 
     def _write(self, level: str, message: str) -> None:
         line = "[%s] %s: %s" % (now_iso(), level, message)
-        print(line, flush=True)
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        with self._lock:
+            print(line, flush=True)
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
 
     def info(self, message: str) -> None:
         self._write("INFO", message)

@@ -199,14 +199,14 @@ class ConfigDefaultsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Config(dfs_type="nfs", mounts=["/m"], duration_sec=1,
                    seed=1, run_dir="/r", feedback_keep="bogus")
-        for value in (-1, float("nan"), float("inf")):
+        for value in (-1, float("nan"), float("inf"), 0.05, 1e-6):
             with self.assertRaises(ValueError):
                 Config(dfs_type="nfs", mounts=["/m"], duration_sec=1,
                        seed=1, run_dir="/r",
                        feedback_stats_interval_sec=value)
 
-    def test_cli_rejects_non_finite_stats_interval(self):
-        for value in ("nan", "inf"):
+    def test_cli_rejects_invalid_stats_interval(self):
+        for value in ("nan", "inf", "0.05", "0.000001"):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     parse_args([

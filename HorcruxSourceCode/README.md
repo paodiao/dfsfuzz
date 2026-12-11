@@ -234,7 +234,8 @@ Each run creates ``runs/<dfs>_<timestamp>_<seed>/``:
   ``executed`` counts workload rounds that reached ``end_exec`` (including
   aborted/oracle-error rounds, excluding pre-execution skips); ``summary.json``
   records the same count as ``rounds_executed`` and the loop attempt count as
-  ``iterations``.
+  ``iterations``.  A manager.log write failure is reported immediately through
+  ``driver.log`` and recorded in ``feedback_diags.jsonl`` at close.
 
 Optional branch-coverage / event-level DAG collection is **off by default**
 and does not feed the command map.  It is collected only for rounds that pass
@@ -264,7 +265,8 @@ raw round for diagnosis; collector-not-ready or ``end_exec``-missing rounds
 follow the existing discard/``collector_failures.jsonl`` path).  ``summary``
 requires ``--dag-bin``, and a non-empty ``--dag-bin`` is resolved and
 validated at startup.  ``--feedback-stats-interval-sec`` defaults to 10 and
-sets the ``manager.log`` period; 0 disables the periodic log.  The DFS image is
+sets the ``manager.log`` period; 0 disables it, and positive values must be
+at least 0.1 seconds.  The DFS image is
 expected to provide
 KCOV-instrumented HMDFS/NFS and instrumented GlusterFS with ``libucov.so``;
 Horcrux supplies the userspace collectors/loader.  The tracer and NFS

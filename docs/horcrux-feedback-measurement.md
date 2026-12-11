@@ -1293,10 +1293,11 @@ dagPairs 4567, dagSched 89, dagVertices 456, dagHB 789, dagCC 321, bugs 4
 中逐轮 DAG 明细的结构化版本。`executed` 表示跑到 `end_exec` 的 workload
 轮次，包含 aborted/oracle-error 轮，但不包含执行前的 skip；`summary.json`
 的 `rounds_executed` 与它一致，`iterations` 则是循环尝试次数（包含 skip）。
-日志线程只读内存计数，写失败会停止并把诊断放入 feedback 根目录的
-`feedback_diags.jsonl`；`close()` 会停线程、补写最后一行并落盘剩余诊断。
-`dag.csv` 只在配置了 `--dag-bin` 时产生；`--dag-bin` 会在启动时解析并
-校验可执行性。
+日志线程只读内存计数，写失败会停止、立即在 `driver.log` 打警告，并在
+`close()` 时把诊断写入 feedback 根目录的 `feedback_diags.jsonl`；
+`close()` 还会停线程并补写最后一行。`--feedback-stats-interval-sec` 默认
+10 秒，0 关闭周期输出，正数最小 0.1 秒。`dag.csv` 只在配置了 `--dag-bin`
+时产生；`--dag-bin` 会在启动时解析并校验可执行性。
 
 `cli_total/srv_total` 是历史累计 distinct PCS，`cli_new/srv_new` 是本轮
 新增，`cli_pcs/srv_pcs` 是本轮样本数。summary 的 `dag_vertices_total`/
