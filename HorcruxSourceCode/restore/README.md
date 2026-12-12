@@ -296,6 +296,11 @@ FIFOs, so it must not happen during normal per-round restore.
 `--server` is the client mount endpoint; `127.0.0.1` is allowed there, but
 must not be used as the brick host for volume creation.
 
+`--rebootstrap` requires `Type: Replicate` with `Number of Bricks: 1 x 3`,
+three online brick PIDs, the glusterd unit environment
+`UCOV_ROLE=server`, and all `glusterfsd`/shd processes to stop before
+`bootstrap.py` runs.  It fails instead of deleting live ucov shm/FIFO state.
+
 ## NFS
 
 `restore_nfs.sh` restores the **server-side export directory**:

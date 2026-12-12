@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import posixpath
+import re
 import shlex
 import stat
 import subprocess
@@ -132,7 +133,9 @@ def check_pool(fifos: list[str]) -> None:
     if stored_norm != fifo_norm:
         die("--fifos do not match the bootstrap pool: pool=%s requested=%s" %
             (stored_norm, fifo_norm))
-    for path in [AREAS_FIFO, COLLECT_FIFO] + list(fifos):
+    areas_fifo = str(pool.get("areas_fifo") or AREAS_FIFO)
+    collect_fifo = str(pool.get("collect_fifo") or COLLECT_FIFO)
+    for path in [areas_fifo, collect_fifo] + list(fifos):
         try:
             mode = os.stat(path).st_mode
         except OSError as exc:
@@ -145,6 +148,10 @@ def is_service_active(name: str) -> bool:
     result = subprocess.run(
         ["systemctl", "is-active", "--quiet", name], check=False)
     return result.returncode == 0
+
+
+def service_environment(name: str) -> str:
+    return capture(["systemctl", "show", name, "-p", "Environment"])
 
 
 def wait_service(name: str, active: bool, timeout: float = 30.0) -> None:
@@ -172,14 +179,38 @@ def running_brick_pids() -> list[int]:
     return pids
 
 
-def wait_no_bricks(timeout: float = 30.0) -> None:
+def running_glusterfsd_pids() -> list[int]:
+    pids: list[int] = []
+    for name in ("glusterfsd", "glustershd"):
+        pids.extend(int(pid) for pid in
+                    capture(["pgrep", "-x", name]).split()
+                    if pid.isdigit())
+    return sorted(set(pids))
+
+
+def running_fuse_client_pids(fifos: list[str]) -> list[int]:
+    mapping = fuse_processes_by_fifo()
+    return sorted({pid for fifo in fifos for pid in mapping.get(fifo, [])})
+
+
+def wait_no_fuse_clients(fifos: list[str], timeout: float = 30.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not running_brick_pids():
+        if not running_fuse_client_pids(fifos):
             return
         time.sleep(1.0)
-    die("brick processes are still running; stop them before "
-        "re-bootstrapping the ucov pool")
+    die("configured glusterfs FUSE client processes are still running; "
+        "unmount them before re-bootstrapping the ucov pool")
+
+
+def wait_no_glusterfsd(timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not running_glusterfsd_pids():
+            return
+        time.sleep(1.0)
+    die("glusterfsd/brick/shd processes are still running; stop them "
+        "before re-bootstrapping the ucov pool")
 
 
 def fuzzer_running() -> bool:
@@ -224,18 +255,28 @@ def unmount_glusterfs(mount: str) -> None:
         die("failed to unmount GlusterFS mount: %s" % mount)
 
 
-def volume_exists(volume: str) -> None:
-    deadline = time.monotonic() + 30.0
+def volume_info(volume: str, timeout: float = 30.0) -> str:
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if capture(["gluster", "volume", "info", volume]):
-            return
+        info = capture(["gluster", "volume", "info", volume])
+        if info:
+            return info
         time.sleep(1.0)
     die("GlusterFS volume not found or glusterd not ready: %s" % volume)
 
 
+def validate_volume(volume: str) -> None:
+    info = volume_info(volume)
+    if not re.search(r"^Type:\s*Replicate\s*$", info, re.MULTILINE):
+        die("volume %s is not a Replicate volume" % volume)
+    if not re.search(r"^Number of Bricks:\s*1\s*x\s*3(?:\s*=\s*3)?\s*$",
+                     info, re.MULTILINE):
+        die("volume %s is not 1 x 3 replica 3" % volume)
+
+
 def ensure_volume_started(volume: str) -> None:
-    info = capture(["gluster", "volume", "info", volume])
-    if "Status: Started" in info:
+    info = volume_info(volume)
+    if re.search(r"^Status:\s*Started\s*$", info, re.MULTILINE):
         return
     run(["gluster", "volume", "start", volume, "force"])
 
@@ -265,14 +306,15 @@ def check_server_ucov(volume: str) -> None:
     deadline = time.monotonic() + 30.0
     bricks: list[int] = []
     while time.monotonic() < deadline:
-        bricks = brick_pids(volume)
-        if bricks:
+        bricks = sorted(set(brick_pids(volume)))
+        if len(bricks) == 3:
             break
         time.sleep(1.0)
     if not glusterd:
         die("glusterd process not found")
-    if not bricks:
-        die("no brick PIDs found for volume %s" % volume)
+    if len(bricks) != 3:
+        die("volume %s has %d online brick PIDs, expected 3" %
+            (volume, len(bricks)))
     for pid in sorted(set(glusterd + bricks)):
         try:
             with open("/proc/%d/environ" % pid, "rb") as handle:
@@ -349,54 +391,68 @@ def verify_mounts(mounts: list[str], volume: str) -> None:
             % mount)
 
 
-def fuse_pids_for_mount(mount: str) -> list[int]:
-    pids: list[int] = []
+def proc_comm(pid: int) -> str:
+    with open("/proc/%d/comm" % pid, "r", encoding="utf-8",
+              errors="replace") as handle:
+        return handle.read().strip()
+
+
+def proc_environ(pid: int) -> list[bytes]:
+    with open("/proc/%d/environ" % pid, "rb") as handle:
+        return handle.read().split(b"\0")
+
+
+def proc_maps(pid: int) -> str:
+    with open("/proc/%d/maps" % pid, "r", encoding="utf-8",
+              errors="replace") as handle:
+        return handle.read()
+
+
+def fuse_processes_by_fifo() -> dict[str, list[int]]:
+    """Map UCOV_SPEC_FIFO to FUSE client PIDs.
+
+    mountinfo cannot identify a per-mount FUSE client on a single host:
+    every process in the shared mount namespace sees all three mounts, and
+    bricks/shd are named glusterfsd.  The per-mount environment variable is
+    the identity used by libucov itself.
+    """
+    result: dict[str, list[int]] = {}
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
+        pid = int(name)
         try:
-            with open("/proc/%s/mountinfo" % name, "r",
-                      encoding="utf-8", errors="replace") as handle:
-                mountinfo = handle.read()
-            if " %s " % mount not in mountinfo:
+            if proc_comm(pid) != "glusterfs":
                 continue
-            with open("/proc/%s/comm" % name, "r", encoding="utf-8",
-                      errors="replace") as handle:
-                comm = handle.read().strip()
+            environ = proc_environ(pid)
         except OSError:
             continue
-        if comm.startswith("glusterfs"):
-            pids.append(int(name))
-    return pids
+        for entry in environ:
+            if entry.startswith(b"UCOV_SPEC_FIFO="):
+                fifo = entry.split(b"=", 1)[1].decode(
+                    "utf-8", errors="replace")
+                result.setdefault(fifo, []).append(pid)
+                break
+    return result
 
 
 def check_fuse_fifos(mounts: list[str], fifos: list[str]) -> None:
+    by_fifo = fuse_processes_by_fifo()
     for mount, fifo in zip(mounts, fifos):
-        pids = fuse_pids_for_mount(mount)
+        pids = by_fifo.get(fifo)
         if not pids:
-            log("warning: cannot find a FUSE client PID for %s; "
-                "verify UCOV_SPEC_FIFO manually" % mount)
-            continue
+            die("no FUSE client process found with UCOV_SPEC_FIFO=%s "
+                "for %s" % (fifo, mount))
         checked = 0
         for pid in pids:
             try:
-                with open("/proc/%d/environ" % pid, "rb") as handle:
-                    environ = handle.read().split(b"\0")
+                environ = proc_environ(pid)
+                maps = proc_maps(pid)
             except OSError:
                 continue
-            marker = ("UCOV_SPEC_FIFO=%s" % fifo).encode()
-            if marker not in environ:
-                die("FUSE process %d for %s is missing %s" %
-                    (pid, mount, marker.decode()))
             if b"UCOV_ROLE=server" in environ:
                 die("FUSE process %d for %s must not have "
                     "UCOV_ROLE=server" % (pid, mount))
-            try:
-                with open("/proc/%d/maps" % pid, "r", encoding="utf-8",
-                          errors="replace") as handle:
-                    maps = handle.read()
-            except OSError:
-                continue
             count = sum(1 for line in maps.splitlines() if "SYSV" in line)
             if count != 16:
                 die("FUSE process %d for %s has %d ucov SYSV client "
@@ -404,7 +460,8 @@ def check_fuse_fifos(mounts: list[str], fifos: list[str]) -> None:
             checked += 1
         if not checked:
             die("cannot inspect any FUSE client process for %s" % mount)
-        log("FUSE fifo ok: %s -> %s" % (mount, fifo))
+        log("FUSE fifo ok: %s -> %s (pid %s)" %
+            (mount, fifo, ",".join(str(pid) for pid in pids)))
 
 
 def count_tree(path: str) -> tuple[int, int]:
@@ -576,7 +633,8 @@ def main(argv: list[str] | None = None) -> int:
                 "valid for a client mount")
 
     if not args.rebootstrap:
-        volume_exists(args.volume)
+        validate_volume(args.volume)
+        ensure_volume_started(args.volume)
 
     bootstrap = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -586,12 +644,18 @@ def main(argv: list[str] | None = None) -> int:
             die("ucov bootstrap helper not found: %s" % bootstrap)
         if fuzzer_running():
             die("dfsFuzzer.py is running; stop it before --rebootstrap")
+        if is_service_active("glusterd"):
+            validate_volume(args.volume)
+        if "UCOV_ROLE=server" not in service_environment("glusterd"):
+            die("glusterd unit is missing UCOV_ROLE=server; configure the "
+                "systemd drop-in and rerun")
         validate_mountpoints(args.mounts)
         for mount in args.mounts:
             unmount_glusterfs(mount)
+        wait_no_fuse_clients(args.fifos)
         run(["systemctl", "stop", "glusterd"])
         wait_service("glusterd", active=False)
-        wait_no_bricks()
+        wait_no_glusterfsd()
         bootstrap_cmd = ["python3", bootstrap, "--spec-fifos"]
         bootstrap_cmd.extend(args.fifos)
         if args.reset_ucov:
@@ -599,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
         run(bootstrap_cmd)
         run(["systemctl", "start", "glusterd"])
         wait_service("glusterd", active=True)
-        volume_exists(args.volume)
+        validate_volume(args.volume)
         ensure_volume_started(args.volume)
         check_pool(args.fifos)
         check_server_ucov(args.volume)
