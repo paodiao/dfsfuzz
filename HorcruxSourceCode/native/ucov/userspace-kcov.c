@@ -73,7 +73,7 @@ static pthread_key_t key1, key2;
 static int value = 1, value2 = 2;
 
 void write_log(const char *out){
-    int fd = open("/root/log", O_RDWR | O_CREAT | O_APPEND);
+    int fd = open("/root/log", O_RDWR | O_CREAT | O_APPEND, 0600);
     write(fd, out, strlen(out));
     close(fd);
 }
