@@ -50,16 +50,9 @@ def die(message: str) -> None:
 
 
 def command_path(command: str) -> str | None:
-    directories = os.environ.get("PATH", "").split(os.pathsep)
-    directories.extend([
-        "/usr/local/sbin", "/usr/local/bin",
-        "/usr/sbin", "/usr/bin", "/sbin", "/bin",
-    ])
-    seen: set[str] = set()
-    for directory in directories:
-        if not directory or directory in seen:
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
             continue
-        seen.add(directory)
         candidate = os.path.join(directory, command)
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
@@ -68,7 +61,7 @@ def command_path(command: str) -> str | None:
 
 def require_command(command: str) -> None:
     if not command_path(command):
-        die("required command not found: %s" % command)
+        die("required command not found in PATH: %s" % command)
 
 
 def run(command: list[str], *, check: bool = True) -> subprocess.CompletedProcess:

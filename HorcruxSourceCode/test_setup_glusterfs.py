@@ -158,6 +158,19 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     setup.validate_volume("horcrux-test-volume")
 
+    def test_command_path_does_not_search_fallback_dirs(self):
+        fake_foo = os.path.join("/tmp/fake", "foo")
+        fallback_bar = os.path.join("/usr/local/sbin", "bar")
+        with mock.patch.dict(
+                setup.os.environ, {"PATH": "/tmp/fake"}, clear=False), \
+                mock.patch.object(
+                    setup.os.path, "isfile",
+                    side_effect=lambda path: path in (
+                        fake_foo, fallback_bar)), \
+                mock.patch.object(setup.os, "access", return_value=True):
+            self.assertEqual(setup.command_path("foo"), fake_foo)
+            self.assertIsNone(setup.command_path("bar"))
+
     def test_ldd_libucov_path_parses_resolved_and_missing(self):
         output = "\n".join([
             "linux-vdso.so.1 (0x00007fff)",

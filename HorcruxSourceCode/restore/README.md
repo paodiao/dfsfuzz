@@ -26,6 +26,9 @@ restore_nfs.sh         # server-side export-directory restore, no unmount
 - Linux, run as root.
 - Bash 4.3+ (arrays, `mapfile`, nameref in the helper).
 - Python 3.8+ for `restore/setup_glusterfs.py`.
+- `PATH` must include the GlusterFS sbin directory (normally
+  `/usr/local/sbin`), so `require_command`, the ucov preflight and the
+  actual mount/gluster commands resolve the same binaries.
 - `rsync`, coreutils (`timeout`, `sync`, `realpath`), util-linux
   (`mount`, `umount`, `unshare`, `findmnt`), procps (`pgrep`, `pkill`),
   `awk`.
