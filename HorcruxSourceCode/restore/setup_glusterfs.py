@@ -135,6 +135,10 @@ def path_is_absolute(label: str, value: str) -> None:
         die("%s must not be /" % label)
 
 
+def fuzzer_mounts(mounts: list[str], top_name: str) -> list[str]:
+    return [posixpath.join(mount, top_name) for mount in mounts]
+
+
 def check_pool(fifos: list[str]) -> None:
     if not os.path.isfile(POOL_FILE):
         die("ucov pool not found: %s; run native/ucov/bootstrap.py first" %
@@ -675,6 +679,8 @@ def dry_run_plan(args: argparse.Namespace) -> None:
     log("dry-run: fifos=%s" % " ".join(args.fifos))
     log("dry-run: baseline=%s top=%s/%s" %
         (args.baseline, args.mounts[0], args.top_name))
+    log("dry-run: fuzzer --mounts=%s" %
+        " ".join(fuzzer_mounts(args.mounts, args.top_name)))
     if args.rebootstrap:
         log("dry-run: would require glusterfs/glusterfsd to resolve a "
             "Horcrux libucov (UCOV_ROLE/UCOV_SPEC_FIFO) before teardown")
@@ -777,7 +783,8 @@ def main(argv: list[str] | None = None) -> int:
                   args.seed_source, args.volume)
 
     log("setup complete")
-    log("fuzzer --mounts: %s" % " ".join(args.mounts))
+    log("fuzzer --mounts: %s" %
+        " ".join(fuzzer_mounts(args.mounts, args.top_name)))
     log("TOP: %s" % os.path.join(args.mounts[0], args.top_name))
     log("baseline: %s" % args.baseline)
     return 0

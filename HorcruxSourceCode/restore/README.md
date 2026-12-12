@@ -296,6 +296,11 @@ The setup script creates the FUSE mountpoints, remounts with
 `UCOV_SPEC_FIFO`, and optionally seeds TOP/baseline.  It is intentionally
 separate from `restore_glusterfs.sh`: a remount consumes the ucov spec
 FIFOs, so it must not happen during normal per-round restore.
+`setup_glusterfs.py --mounts` are the three FUSE mount roots
+(`/mnt/gfsA`, `/mnt/gfsB`, `/mnt/gfsC`).  The fuzzer `--mounts` must be
+the TOP paths (`<root>/test_dfs_fuzzer`); using the mount roots bypasses
+the cleanup guard and makes the restore script's default TOP the volume
+root.
 `--server` is the client mount endpoint; `127.0.0.1` is allowed there, but
 must not be used as the brick host for volume creation.
 

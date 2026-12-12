@@ -220,6 +220,11 @@ glusterd 之前，它还会解析 `glusterfs`/`glusterfsd` 实际加载的
 `libucov.so`，要求包含 Horcrux 的 `UCOV_ROLE`/`UCOV_SPEC_FIFO`；stock
 GlusterFS 或 EIFuzz 原版库会直接失败，不会先拆环境。
 
+`setup_glusterfs.py --mounts` 是三个 FUSE 挂载根
+（`/mnt/gfsA`、`/mnt/gfsB`、`/mnt/gfsC`）；fuzzer 的 `--mounts` 必须是
+TOP（`<root>/test_dfs_fuzzer`）。传挂载根会绕过 cleanup guard，并让
+restore 默认把整个 volume 根当 TOP。
+
 ### 3.6 注意
 
 - 三个 brick 在同一台机器上，不构成真实主机/磁盘故障域。

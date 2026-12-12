@@ -16,6 +16,12 @@ documented in
 - No `tree` binary is required; the in-memory tree uses `os.scandir`.
 - The initial tree must already be present under each mount before start.
 
+The Python fuzzer scans the mounted TOP; the `shared.file`/`shared.dir`/
+`shared.tmpdir`/`empty_dirs.info` manifests used by the EIFuzz/Monarch Go
+pipeline are not read here.  For GlusterFS, the fuzzer `--mounts` paths
+must be the TOPs (`<mount>/test_dfs_fuzzer`), while
+`setup_glusterfs.py --mounts` takes the FUSE mount roots.
+
 ## Initial tree
 
 The default mode uses an externally provisioned tree:

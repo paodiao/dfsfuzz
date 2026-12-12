@@ -1,4 +1,5 @@
 import os
+import posixpath
 import sys
 import tempfile
 import unittest
@@ -79,6 +80,33 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
         ])
         self.assertEqual(args.mounts[0], "/mnt/gfsA")
         self.assertTrue(args.dry_run)
+
+    def test_fuzzer_mounts_appends_top_name(self):
+        mounts = ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"]
+        self.assertEqual(
+            setup.fuzzer_mounts(mounts, "test_dfs_fuzzer"),
+            [posixpath.join(mount, "test_dfs_fuzzer") for mount in mounts])
+
+    def test_dry_run_prints_fuzzer_top_mounts(self):
+        args = mock.Mock()
+        args.server = "192.168.0.59"
+        args.volume = "horcrux-test-volume"
+        args.mounts = ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"]
+        args.fifos = [
+            "/root/shmID-tid-A", "/root/shmID-tid-B",
+            "/root/shmID-tid-C",
+        ]
+        args.baseline = "/home/baseline/glusterfs"
+        args.top_name = "test_dfs_fuzzer"
+        args.rebootstrap = True
+        args.reset_ucov = False
+        args.seed_source = ""
+        with mock.patch.object(setup, "log") as log:
+            setup.dry_run_plan(args)
+        messages = [call.args[0] for call in log.call_args_list]
+        expected = "dry-run: fuzzer --mounts=%s" % " ".join(
+            setup.fuzzer_mounts(args.mounts, args.top_name))
+        self.assertIn(expected, messages)
 
     def test_fuse_processes_use_fifo_identity_not_mountinfo(self):
         comms = {
