@@ -133,9 +133,7 @@ def check_pool(fifos: list[str]) -> None:
     if stored_norm != fifo_norm:
         die("--fifos do not match the bootstrap pool: pool=%s requested=%s" %
             (stored_norm, fifo_norm))
-    areas_fifo = str(pool.get("areas_fifo") or AREAS_FIFO)
-    collect_fifo = str(pool.get("collect_fifo") or COLLECT_FIFO)
-    for path in [areas_fifo, collect_fifo] + list(fifos):
+    for path in [AREAS_FIFO, COLLECT_FIFO] + list(fifos):
         try:
             mode = os.stat(path).st_mode
         except OSError as exc:
