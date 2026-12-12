@@ -37,6 +37,7 @@ POOL_FILE = "/root/horcrux-ucov-pool.json"
 AREAS_FIFO = "/root/areas"
 COLLECT_FIFO = "/root/areas-collect"
 GLUSTER_FSTYPES = ("fuse.glusterfs", "glusterfs")
+LIBUCOV_MARKERS = ("UCOV_ROLE", "UCOV_SPEC_FIFO")
 
 
 def log(message: str) -> None:
@@ -48,10 +49,25 @@ def die(message: str) -> None:
     raise SystemExit(1)
 
 
+def command_path(command: str) -> str | None:
+    directories = os.environ.get("PATH", "").split(os.pathsep)
+    directories.extend([
+        "/usr/local/sbin", "/usr/local/bin",
+        "/usr/sbin", "/usr/bin", "/sbin", "/bin",
+    ])
+    seen: set[str] = set()
+    for directory in directories:
+        if not directory or directory in seen:
+            continue
+        seen.add(directory)
+        candidate = os.path.join(directory, command)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def require_command(command: str) -> None:
-    if not any(os.access(os.path.join(path, command), os.X_OK)
-               for path in os.environ.get("PATH", "").split(os.pathsep)
-               if path):
+    if not command_path(command):
         die("required command not found: %s" % command)
 
 
@@ -70,6 +86,16 @@ def capture(command: list[str]) -> str:
     if result.returncode != 0:
         return ""
     return result.stdout.strip()
+
+
+def capture_merged(command: list[str]) -> str:
+    try:
+        result = subprocess.run(
+            command, check=False, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError:
+        return ""
+    return (result.stdout or "").strip()
 
 
 def findmnt_info(path: str) -> dict | None:
@@ -140,6 +166,75 @@ def check_pool(fifos: list[str]) -> None:
             die("ucov FIFO missing: %s (%s)" % (path, exc))
         if not stat.S_ISFIFO(mode):
             die("ucov path is not a FIFO: %s" % path)
+
+
+def ldd_libucov_path(output: str) -> str | None:
+    for line in output.splitlines():
+        line = line.strip()
+        if "libucov.so" not in line or "=>" not in line:
+            continue
+        value = line.split("=>", 1)[1].strip()
+        if value.startswith("not found"):
+            return "not found"
+        path = value.split(" (", 1)[0].strip()
+        if path:
+            return path
+    return None
+
+
+def libucov_missing_markers(path: str) -> list[str]:
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        die("cannot read resolved libucov %s: %s" % (path, exc))
+    return [marker for marker in LIBUCOV_MARKERS
+            if marker.encode("ascii") not in data]
+
+
+def check_ucov_binaries() -> None:
+    """Reject stock/EIFuzz-original ucov before tearing down the setup.
+
+    ``check_server_ucov`` runs after the restart and only checks that the
+    bricks mapped some file named libucov.  The EIFuzz-original library also
+    passes that check but ignores ``UCOV_ROLE``/``UCOV_SPEC_FIFO``.  Resolve
+    the library used by the FUSE and brick binaries first, and require the
+    Horcrux markers before unmounting or stopping glusterd.
+    """
+    require_command("ldd")
+    resolved: dict[str, str] = {}
+    for name in ("glusterfs", "glusterfsd"):
+        binary = command_path(name)
+        if not binary:
+            die("required command not found: %s; install the instrumented "
+                "GlusterFS build or add its sbin directory to PATH" % name)
+        output = capture_merged(["ldd", binary])
+        lib = ldd_libucov_path(output)
+        if lib is None:
+            die("%s is not linked with libucov; use the instrumented "
+                "GlusterFS build" % binary)
+        if lib == "not found":
+            die("%s needs libucov.so but it is not resolvable; deploy the "
+                "Horcrux libucov and run ldconfig" % binary)
+        path = os.path.realpath(lib)
+        if not os.path.isfile(path):
+            die("%s resolves libucov to missing file %s" % (binary, path))
+        resolved[name] = path
+
+    paths = sorted(set(resolved.values()))
+    if len(paths) != 1:
+        detail = ", ".join("%s=%s" % (name, path)
+                           for name, path in sorted(resolved.items()))
+        die("glusterfs and glusterfsd resolve different libucov copies: %s"
+            % detail)
+
+    lib = paths[0]
+    missing = libucov_missing_markers(lib)
+    if missing:
+        die("libucov %s is missing Horcrux markers %s; install "
+            "HorcruxSourceCode/native/ucov/libucov.so before --rebootstrap"
+            % (lib, ", ".join(missing)))
+    log("ucov preflight ok: %s" % lib)
 
 
 def is_service_active(name: str) -> bool:
@@ -588,6 +683,8 @@ def dry_run_plan(args: argparse.Namespace) -> None:
     log("dry-run: baseline=%s top=%s/%s" %
         (args.baseline, args.mounts[0], args.top_name))
     if args.rebootstrap:
+        log("dry-run: would require glusterfs/glusterfsd to resolve a "
+            "Horcrux libucov (UCOV_ROLE/UCOV_SPEC_FIFO) before teardown")
         log("dry-run: would unmount A/B/C, stop glusterd, run bootstrap.py%s, "
             "start glusterd, start volume, then mount" %
             (" --reset" if args.reset_ucov else ""))
@@ -642,6 +739,7 @@ def main(argv: list[str] | None = None) -> int:
             die("ucov bootstrap helper not found: %s" % bootstrap)
         if fuzzer_running():
             die("dfsFuzzer.py is running; stop it before --rebootstrap")
+        check_ucov_binaries()
         if is_service_active("glusterd"):
             validate_volume(args.volume)
         if "UCOV_ROLE=server" not in service_environment("glusterd"):

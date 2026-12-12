@@ -1,5 +1,8 @@
+import os
 import sys
+import tempfile
 import unittest
+from contextlib import ExitStack
 from unittest import mock
 
 from restore import setup_glusterfs as setup
@@ -154,6 +157,180 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                     mock.patch.object(setup, "log"):
                 with self.assertRaises(SystemExit):
                     setup.validate_volume("horcrux-test-volume")
+
+    def test_ldd_libucov_path_parses_resolved_and_missing(self):
+        output = "\n".join([
+            "linux-vdso.so.1 (0x00007fff)",
+            "\tlibucov.so => /root/dfs-fuzzing/libucov.so (0x00007f00)",
+        ])
+        self.assertEqual(setup.ldd_libucov_path(output),
+                         "/root/dfs-fuzzing/libucov.so")
+        self.assertEqual(setup.ldd_libucov_path("libucov.so => not found\n"),
+                         "not found")
+        self.assertIsNone(
+            setup.ldd_libucov_path("libc.so.6 => /lib/libc.so.6\n"))
+
+    def test_libucov_missing_markers_requires_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "libucov.so")
+            with open(path, "wb") as handle:
+                handle.write(b"UCOV_ROLE")
+            self.assertEqual(setup.libucov_missing_markers(path),
+                             ["UCOV_SPEC_FIFO"])
+            with open(path, "ab") as handle:
+                handle.write(b"\0UCOV_SPEC_FIFO")
+            self.assertEqual(setup.libucov_missing_markers(path), [])
+
+    def test_check_ucov_binaries_accepts_horcrux_runtime(self):
+        ldd = "libucov.so => /root/dfs-fuzzing/libucov.so (0x00007f)\n"
+        with mock.patch.object(setup, "require_command"), \
+                mock.patch.object(
+                    setup, "command_path",
+                    side_effect=lambda name: "/usr/local/sbin/" + name), \
+                mock.patch.object(setup, "capture_merged", return_value=ldd), \
+                mock.patch.object(setup.os.path, "isfile", return_value=True), \
+                mock.patch.object(setup.os.path, "realpath",
+                                  side_effect=lambda path: path), \
+                mock.patch.object(setup, "libucov_missing_markers",
+                                  return_value=[]), \
+                mock.patch.object(setup, "log"):
+            setup.check_ucov_binaries()
+
+    def test_check_ucov_binaries_rejects_stock_binary(self):
+        ldd = "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6\n"
+        with mock.patch.object(setup, "require_command"), \
+                mock.patch.object(
+                    setup, "command_path",
+                    side_effect=lambda name: "/usr/local/sbin/" + name), \
+                mock.patch.object(setup, "capture_merged", return_value=ldd), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.check_ucov_binaries()
+
+    def test_check_ucov_binaries_rejects_unresolved_libucov(self):
+        ldd = "libucov.so => not found\n"
+        with mock.patch.object(setup, "require_command"), \
+                mock.patch.object(
+                    setup, "command_path",
+                    side_effect=lambda name: "/usr/local/sbin/" + name), \
+                mock.patch.object(setup, "capture_merged", return_value=ldd), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.check_ucov_binaries()
+
+    def test_check_ucov_binaries_rejects_eifuzz_libucov(self):
+        ldd = "libucov.so => /root/dfs-fuzzing/libucov.so (0x00007f)\n"
+        with mock.patch.object(setup, "require_command"), \
+                mock.patch.object(
+                    setup, "command_path",
+                    side_effect=lambda name: "/usr/local/sbin/" + name), \
+                mock.patch.object(setup, "capture_merged", return_value=ldd), \
+                mock.patch.object(setup.os.path, "isfile", return_value=True), \
+                mock.patch.object(setup.os.path, "realpath",
+                                  side_effect=lambda path: path), \
+                mock.patch.object(
+                    setup, "libucov_missing_markers",
+                    return_value=["UCOV_ROLE", "UCOV_SPEC_FIFO"]), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.check_ucov_binaries()
+
+    def test_check_ucov_binaries_rejects_mixed_libraries(self):
+        def ldd_for(command):
+            name = os.path.basename(command[-1])
+            return "libucov.so => /%s/libucov.so (0x00007f)\n" % name
+
+        with mock.patch.object(setup, "require_command"), \
+                mock.patch.object(
+                    setup, "command_path",
+                    side_effect=lambda name: "/usr/local/sbin/" + name), \
+                mock.patch.object(setup, "capture_merged",
+                                  side_effect=ldd_for), \
+                mock.patch.object(setup.os.path, "isfile", return_value=True), \
+                mock.patch.object(setup.os.path, "realpath",
+                                  side_effect=lambda path: path), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.check_ucov_binaries()
+
+    def test_check_ucov_binaries_rejects_missing_glusterfsd(self):
+        with mock.patch.object(setup, "require_command"), \
+                mock.patch.object(
+                    setup, "command_path",
+                    side_effect=lambda name: (
+                        "/usr/local/sbin/glusterfs"
+                        if name == "glusterfs" else None)), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.check_ucov_binaries()
+
+    def test_rebootstrap_preflights_ucov_before_unmount(self):
+        args = mock.Mock()
+        args.dry_run = False
+        args.server = "192.168.0.59"
+        args.volume = "horcrux-test-volume"
+        args.mounts = ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"]
+        args.fifos = [
+            "/root/shmID-tid-A", "/root/shmID-tid-B",
+            "/root/shmID-tid-C",
+        ]
+        args.baseline = "/home/baseline/glusterfs"
+        args.top_name = "test_dfs_fuzzer"
+        args.rebootstrap = True
+        args.reset_ucov = False
+        args.seed_source = None
+        order = []
+        with ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(setup, "parse_args", return_value=args))
+            stack.enter_context(
+                mock.patch.object(setup.os, "geteuid", return_value=0,
+                                  create=True))
+            stack.enter_context(mock.patch.object(setup.os, "chdir"))
+            stack.enter_context(mock.patch.object(setup, "require_command"))
+            stack.enter_context(
+                mock.patch.object(setup.os.path, "isfile", return_value=True))
+            stack.enter_context(
+                mock.patch.object(setup, "fuzzer_running", return_value=False))
+            stack.enter_context(
+                mock.patch.object(
+                    setup, "check_ucov_binaries",
+                    side_effect=lambda: order.append("preflight")))
+            stack.enter_context(
+                mock.patch.object(
+                    setup, "is_service_active", return_value=False))
+            stack.enter_context(
+                mock.patch.object(
+                    setup, "service_environment",
+                    return_value="Environment=UCOV_ROLE=server"))
+            stack.enter_context(
+                mock.patch.object(setup, "validate_mountpoints"))
+            stack.enter_context(
+                mock.patch.object(
+                    setup, "unmount_glusterfs",
+                    side_effect=lambda mount: order.append("unmount")))
+            stack.enter_context(
+                mock.patch.object(setup, "wait_no_fuse_clients"))
+            stack.enter_context(mock.patch.object(setup, "run"))
+            stack.enter_context(mock.patch.object(setup, "wait_service"))
+            stack.enter_context(
+                mock.patch.object(setup, "wait_no_glusterfsd"))
+            stack.enter_context(
+                mock.patch.object(setup, "validate_volume"))
+            stack.enter_context(
+                mock.patch.object(setup, "ensure_volume_started"))
+            stack.enter_context(mock.patch.object(setup, "check_pool"))
+            stack.enter_context(
+                mock.patch.object(setup, "check_server_ucov"))
+            stack.enter_context(mock.patch.object(setup, "mount_one"))
+            stack.enter_context(mock.patch.object(setup, "verify_mounts"))
+            stack.enter_context(
+                mock.patch.object(setup, "check_fuse_fifos"))
+            stack.enter_context(mock.patch.object(setup, "log"))
+            self.assertEqual(setup.main([]), 0)
+        self.assertIn("preflight", order)
+        self.assertIn("unmount", order)
+        self.assertLess(order.index("preflight"), order.index("unmount"))
 
 
 if __name__ == "__main__":

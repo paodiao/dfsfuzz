@@ -300,6 +300,10 @@ must not be used as the brick host for volume creation.
 three online brick PIDs, the glusterd unit environment
 `UCOV_ROLE=server`, and all `glusterfsd`/shd processes to stop before
 `bootstrap.py` runs.  It fails instead of deleting live ucov shm/FIFO state.
+Before unmounting or stopping glusterd it also resolves the `libucov.so`
+used by `glusterfs` and `glusterfsd` and requires the Horcrux markers
+`UCOV_ROLE`/`UCOV_SPEC_FIFO`; a stock GlusterFS or the EIFuzz-original
+library is rejected without changing the running setup.
 
 ## NFS
 

@@ -215,7 +215,10 @@ sudo python3 restore/setup_glusterfs.py --rebootstrap \
 这个脚本不参与每轮 restore。`--rebootstrap` 会重新 bootstrap ucov FIFO，
 所以不能被塞进 `restore_glusterfs.sh`。它要求 volume 是 replica 3 /
 `1 x 3`、三个 brick online，并等待所有 `glusterfsd`/shd 停止后才重建
-ucov shm/FIFO；不会在 shd 还映射旧 shm 时执行 `--reset`。
+ucov shm/FIFO；不会在 shd 还映射旧 shm 时执行 `--reset`。在卸载或停
+glusterd 之前，它还会解析 `glusterfs`/`glusterfsd` 实际加载的
+`libucov.so`，要求包含 Horcrux 的 `UCOV_ROLE`/`UCOV_SPEC_FIFO`；stock
+GlusterFS 或 EIFuzz 原版库会直接失败，不会先拆环境。
 
 ### 3.6 注意
 
