@@ -1,0 +1,757 @@
+# Horcrux 单机 GlusterFS 手动准备与启动
+
+本文记录 Horcrux 单机 GlusterFS 实验中，**必须手动完成**的准备工作，以及
+`setup_glusterfs.py` 和后续 fuzzer 各自负责的边界。
+
+适用范围：
+
+```text
+1 台 VM
+1 个 glusterd
+3 个本地 brick
+1 个 replica 3 volume
+3 个 FUSE client，挂载到 /mnt/gfsA、/mnt/gfsB、/mnt/gfsC
+```
+
+不适用于 EIFuzz 原版的 3 server VM + 3 client VM 拓扑。
+
+## 1. 固定路径
+
+| 路径 | 用途 |
+|---|---|
+| `/home/HorcruxSourceCode` | Horcrux 源码和脚本 |
+| `/home/baseline/glusterfs` | 每轮 restore 的 baseline，内容是 TOP 的内容 |
+| `/mnt/gfsA` `/mnt/gfsB` `/mnt/gfsC` | 三个 FUSE 挂载根 |
+| `/mnt/gfsA/test_dfs_fuzzer` | fuzzer 的第一个 TOP |
+| `/mnt/gfsB/test_dfs_fuzzer` | 第二个 TOP |
+| `/mnt/gfsC/test_dfs_fuzzer` | 第三个 TOP |
+| `/root/dfs-fuzzing/libucov.so` | Horcrux 版 ucov 运行时 |
+| `/root/shmID-tid-A/B/C` | 三个 FUSE 各自的 spec FIFO |
+| `/root/areas` | 210 个 server unspec area 的 FIFO |
+| `/root/areas-collect` | server area 回收 FIFO |
+| `/root/horcrux-ucov-pool.json` | ucov pool 元数据 |
+| `/etc/systemd/system/glusterd.service.d/ucov-role.conf` | glusterd 的 server role |
+| `/home/HorcruxSourceCode/restore/restore.conf` | 每轮 restore 配置 |
+
+## 2. 职责边界
+
+| 工作 | 手动 | `setup_glusterfs.py` | fuzzer / restore |
+|---|---|---|---|
+| 创建 volume / brick | 是 | 否 | 否 |
+| 设置 EIFuzz 对齐的 volume 参数 | 是 | 否 | 否 |
+| 编译/替换 Horcrux `libucov.so` | 是 | 否 | 否 |
+| 写 glusterd `UCOV_ROLE=server` drop-in | 是 | 否 | 否 |
+| 准备 baseline 实际文件树 | 是 | 否 | 否 |
+| 准备 seed source | 是 | 否 | 否 |
+| 创建空的 mountpoint | 可选 | 会 `mkdir -p` | 否 |
+| 停旧 FUSE / glusterd / brick | 否 | 是 | 否 |
+| 创建 ucov shm / FIFO / pool | 否 | 是 | 否 |
+| 启动 glusterd / volume | 否 | 是 | 否 |
+| 挂载 A/B/C | 否 | 是 | 否 |
+| 校验 server role 和 FUSE FIFO | 否 | 是 | 否 |
+| 铺 TOP / baseline | 可选 | 仅 `--seed-source` | 否 |
+| 启动 fuzzer | 是 | 否 | 否 |
+| 每轮逻辑恢复 | 否 | 否 | `restore_glusterfs.sh` |
+
+一句话：
+
+```text
+手动准备“环境和数据”；
+setup 负责“停旧服务 + bootstrap ucov + 启动 glusterd + 挂三个 FUSE + 校验”；
+fuzzer 负责“扫描 TOP + 开始 fuzz”；
+restore_glusterfs.sh 负责“每轮清 TOP + rsync baseline”，不 remount。
+```
+
+## 3. 手动准备 GlusterFS volume
+
+### 3.1 创建 volume
+
+如果 volume 已经存在，跳过本节。
+
+```bash
+BRICK_HOST=$(hostname -I | awk '{print $1}')
+BRICK_ROOT=/root/horcrux-bricks
+
+sudo mkdir -p "$BRICK_ROOT"/gfs1 "$BRICK_ROOT"/gfs2 "$BRICK_ROOT"/gfs3
+
+sudo gluster volume create horcrux-test-volume replica 3 \
+  "$BRICK_HOST":"$BRICK_ROOT"/gfs1 \
+  "$BRICK_HOST":"$BRICK_ROOT"/gfs2 \
+  "$BRICK_HOST":"$BRICK_ROOT"/gfs3 force
+
+sudo gluster volume start horcrux-test-volume
+```
+
+要求：
+
+```text
+Type: Replicate
+Number of Bricks: 1 x 3
+3 个 brick 都是 Online
+```
+
+注意：
+
+- `gluster volume create` 的 brick host 不能是 `127.0.0.1`；
+  取主网卡的非回环 IP 或 hostname。
+- FUSE client mount 可以使用 `127.0.0.1`，这两件事不要混。
+- 三个 brick 在同一台机器上时通常需要 `force`。
+- 不要用 `disperse` 代替 `replica 3`。
+
+### 3.2 对齐 EIFuzz 的 volume 参数
+
+`setup_glusterfs.py` 只校验 volume 类型和 brick 数，**不会设置**这些参数。
+如果你要和 EIFuzz 的缓存/写回行为对齐，需要手动补：
+
+```bash
+VOL=horcrux-test-volume
+
+gluster volume set "$VOL" network.ping-timeout 1
+
+gluster volume set "$VOL" performance.open-behind off
+gluster volume set "$VOL" performance.quick-read off
+gluster volume set "$VOL" performance.write-behind off
+gluster volume set "$VOL" performance.md-cache off
+gluster volume set "$VOL" performance.flush-behind off
+gluster volume set "$VOL" performance.stat-prefetch off
+gluster volume set "$VOL" performance.cache-capability-xattrs off
+gluster volume set "$VOL" performance.write-behind-trickling-writes off
+gluster volume set "$VOL" performance.lazy-open off
+gluster volume set "$VOL" performance.read-after-open off
+gluster volume set "$VOL" performance.client-io-threads off
+gluster volume set "$VOL" performance.force-readdirp off
+gluster volume set "$VOL" performance.enable-least-priority off
+
+gluster volume set "$VOL" features.cache-invalidation on
+gluster volume set "$VOL" performance.cache-invalidation on
+```
+
+说明：
+
+- EIFuzz 的 `glusterfs-config.sh` 里 `performance.flush-behind off` 写了两遍，实际设一次即可。
+- 这些参数不是 `setup_glusterfs.py` 的硬性校验项；不设也能挂载，但行为不和 EIFuzz 对齐。
+- 这些参数应在 volume 启动后设置。
+
+验证：
+
+```bash
+gluster volume info "$VOL"
+gluster volume status "$VOL"
+gluster volume get "$VOL" all | \
+  grep -E 'network.ping-timeout|open-behind|quick-read|write-behind|md-cache|stat-prefetch|cache-invalidation'
+```
+
+## 4. 编译并替换 Horcrux `libucov.so`
+
+### 4.1 不要在 host glibc 2.35 上编给 focal 镜像用
+
+如果 host 是 Ubuntu 22.04/24.04，而镜像是 focal/20.04，不要直接把 host 编的
+`libucov.so` 放进去。focal 的 glibc 是 2.31，host 编的库可能引用
+`GLIBC_2.34`，加载会失败。
+
+检查：
+
+```bash
+# host
+ldd --version | head -1
+
+# 镜像/VM
+ldd --version | head -1
+```
+
+### 4.2 在 VM 或 focal 容器里编译
+
+在 VM/focal 内：
+
+```bash
+cd /home/HorcruxSourceCode/native/ucov
+
+make clean
+make
+
+strings libucov.so | grep -E 'UCOV_ROLE|UCOV_SPEC_FIFO'
+objdump -T libucov.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail
+```
+
+`GLIBC_*` 不应该出现 `2.34` 或更高。
+
+如果 VM 里没有编译工具：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential
+```
+
+或者在 host 上用 Ubuntu 20.04 容器：
+
+```bash
+cd /home/HorcruxSourceCode/native/ucov
+
+docker run --rm \
+  -v "$PWD":/src -w /src \
+  ubuntu:20.04 \
+  bash -lc 'apt-get update && apt-get install -y build-essential && make clean && make'
+```
+
+源码中的 `userspace-kcov.c` 必须包含：
+
+```c
+open("/root/log", O_RDWR | O_CREAT | O_APPEND, 0600)
+```
+
+不能是缺少 `mode` 参数的旧写法，否则较新的 GCC/glibc 会直接编译失败。
+
+### 4.3 备份并替换
+
+```bash
+sudo cp -a /root/dfs-fuzzing/libucov.so \
+           /root/dfs-fuzzing/libucov.eifuzz.so
+
+sudo install -m 0755 /home/HorcruxSourceCode/native/ucov/libucov.so \
+  /root/dfs-fuzzing/libucov.so
+
+sudo chown root:root /root/dfs-fuzzing/libucov.so
+sudo chmod 0755 /root/dfs-fuzzing/libucov.so
+sudo ldconfig
+```
+
+验证：
+
+```bash
+strings /root/dfs-fuzzing/libucov.so | \
+  grep -E 'UCOV_ROLE|UCOV_SPEC_FIFO'
+
+export PATH=/usr/local/sbin:$PATH
+ldd "$(command -v glusterfs)"  | grep libucov
+ldd "$(command -v glusterfsd)" | grep libucov
+```
+
+期望：
+
+```text
+libucov.so => /root/dfs-fuzzing/libucov.so
+```
+
+如果 `glusterfs`/`glusterfsd` 不在 PATH 里，`setup_glusterfs.py` 的预检会失败；
+先保证 PATH 包含 `/usr/local/sbin`。
+
+## 5. glusterd 的 server role
+
+单机 3 brick 只需要在 `glusterd` 上设置，brick 继承：
+
+```bash
+sudo mkdir -p /etc/systemd/system/glusterd.service.d
+
+sudo tee /etc/systemd/system/glusterd.service.d/ucov-role.conf >/dev/null <<'EOF'
+[Service]
+Environment=UCOV_ROLE=server
+EOF
+
+sudo chown root:root \
+  /etc/systemd/system/glusterd.service.d/ucov-role.conf
+sudo chmod 644 \
+  /etc/systemd/system/glusterd.service.d/ucov-role.conf
+
+sudo systemctl daemon-reload
+```
+
+验证 unit 环境：
+
+```bash
+systemctl show glusterd -p Environment
+systemctl cat glusterd
+```
+
+期望：
+
+```text
+Environment=UCOV_ROLE=server
+```
+
+注意：
+
+- 不要给 FUSE mount 设置 `UCOV_ROLE=server`；`setup_glusterfs.py` 挂载时会
+  显式 `env -u UCOV_ROLE`。
+- 如果 brick 或 `glustershd` 是从独立 systemd unit 启动的，对应 unit 也要加
+  同样的环境；当前单机方案通常由 glusterd 启动，所以一个 drop-in 足够。
+- `UCOV_ROLE=server` 不是 GlusterFS 拓扑配置，只影响 `libucov` 的覆盖率路径。
+
+## 6. baseline、seed source 和 mountpoint
+
+### 6.1 baseline
+
+`/home/baseline/glusterfs` 里放实际文件树：
+
+```text
+/home/baseline/glusterfs/
+  Eris_xxx_123.txt
+  Eris_yyy_456.d/
+  ...
+```
+
+不要多一层：
+
+```text
+/home/baseline/glusterfs/shared/...   # 错误
+```
+
+检查：
+
+```bash
+ls /home/baseline/glusterfs
+```
+
+应该直接看到文件/目录，而不是只有一个 `shared` 目录。
+
+### 6.2 seed source
+
+可选：
+
+```text
+/home/HorcruxSourceCode/shared/
+```
+
+它用于：
+
+```bash
+--seed-source /home/HorcruxSourceCode/shared
+```
+
+`setup_glusterfs.py` 会复制它的**内容**到 TOP 和 baseline，不会带
+`shared/` 这一层。
+
+重要：
+
+- `--seed-source` 使用 `rsync --delete`，会覆盖/删除 baseline 中多余的文件。
+- seed source 和 baseline 必须是两个不同路径；不能直接传
+  `/home/baseline/glusterfs`。
+- 如果 baseline 才是唯一标准，可以复制一份：
+
+```bash
+sudo cp -a /home/baseline/glusterfs /home/seed-glusterfs
+```
+
+然后 `--seed-source /home/seed-glusterfs`。
+
+### 6.3 mountpoint
+
+可以手动创建：
+
+```bash
+sudo mkdir -p /mnt/gfsA /mnt/gfsB /mnt/gfsC
+```
+
+只建到挂载根，不要提前创建：
+
+```text
+/mnt/gfsA/test_dfs_fuzzer    # 未挂载时创建会导致 mountpoint 非空
+```
+
+如果未挂载时 mountpoint 非空，`setup_glusterfs.py` 会拒绝挂载：
+
+```text
+mountpoint is not empty and is not mounted: /mnt/gfsA
+```
+
+### 6.4 manifest 说明
+
+`shared.file`、`shared.dir`、`shared.tmpdir`、`empty_dirs.info` 是
+EIFuzz/Monarch Go fuzzer 使用的 manifest。
+
+Horcrux 的 Python fuzzer 启动时扫描实际 TOP，不读这些 manifest。它们放在
+`HorcruxSourceCode` 下不会影响 Horcrux 启动，但也不是 Horcrux 的启动前提。
+
+## 7. restore.conf
+
+```bash
+cd /home/HorcruxSourceCode/restore
+cp restore.conf.example restore.conf
+```
+
+至少设置：
+
+```bash
+TOP_GUARD_MARKER="test_dfs_fuzzer"
+GLUSTER_BASELINE="/home/baseline/glusterfs"
+GLUSTER_TOP_OVERRIDE=""
+```
+
+说明：
+
+- `GLUSTER_TOP_OVERRIDE=""` 表示使用 fuzzer 的第一个 `--mounts`（TOP）作为 restore TOP。
+- 如果设成挂载根，restore 会清空整个 volume 根，不要这样做。
+- `restore_glusterfs.sh` 不 remount、不重启 volume、不重启 glusterd。
+
+## 8. 执行 setup_glusterfs.py
+
+### 8.1 dry-run
+
+```bash
+sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
+  --dry-run --rebootstrap \
+  --server 192.168.0.59 \
+  --volume horcrux-test-volume
+```
+
+确认输出里包含正确的 fuzzer mounts：
+
+```text
+fuzzer --mounts=/mnt/gfsA/test_dfs_fuzzer /mnt/gfsB/test_dfs_fuzzer /mnt/gfsC/test_dfs_fuzzer
+```
+
+### 8.2 正式执行
+
+首次在新镜像上，或旧 ucov pool 不确定时：
+
+```bash
+sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
+  --rebootstrap --reset-ucov \
+  --server 192.168.0.59 \
+  --volume horcrux-test-volume
+```
+
+如果已有有效 pool，可以省略 `--reset-ucov`。
+
+如果让 setup 自动铺 TOP 和 baseline：
+
+```bash
+sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
+  --rebootstrap --reset-ucov \
+  --server 192.168.0.59 \
+  --volume horcrux-test-volume \
+  --seed-source /home/HorcruxSourceCode/shared
+```
+
+### 8.3 setup 实际做什么
+
+1. 检查 root、PATH、`gluster`、`systemctl`、`mount`、`umount`、`rsync`、`pgrep`。
+2. 检查 `native/ucov/bootstrap.py` 存在。
+3. 检查 `dfsFuzzer.py` 没在运行。
+4. 用 `ldd` 检查 `glusterfs`/`glusterfsd` 加载的是 Horcrux 版 `libucov`，
+   并检查 `UCOV_ROLE`/`UCOV_SPEC_FIFO` 标记。
+5. 如果 glusterd 在运行，校验 volume 是 `Replicate` 且 `1 x 3`。
+6. 检查 glusterd unit 环境包含 `UCOV_ROLE=server`。
+7. 检查 `/mnt/gfsA/B/C` 是空目录或已挂载。
+8. 卸载旧的三个 FUSE。
+9. 等配置的 FUSE client 退出。
+10. 停 glusterd。
+11. 等 glusterd inactive，等所有 `glusterfsd`/`glustershd` 退出。
+12. 运行 `bootstrap.py`：
+    - 210 个 server shm
+    - 16 个 client shm
+    - `/root/areas`、`/root/areas-collect`
+    - `/root/shmID-tid-A/B/C`
+    - `/root/horcrux-ucov-pool.json`
+13. 启动 glusterd。
+14. 校验 volume，必要时启动 volume。
+15. 检查 ucov pool 和 server brick 的 `UCOV_ROLE=server`。
+16. 用 `env -u UCOV_ROLE UCOV_SPEC_FIFO=A/B/C` 挂载三个 FUSE，
+    `attribute-timeout=0,entry-timeout=0`。
+17. 校验三个 mount 是同一个 volume。
+18. 校验每个 FUSE：
+    - 自己的 `UCOV_SPEC_FIFO`
+    - 没有 `UCOV_ROLE=server`
+    - 16 个 SYSV client area
+19. 如果传了 `--seed-source`：
+    - 铺 TOP
+    - 铺 baseline
+    - 校验 A/B/C 三视图一致
+20. 打印 fuzzer 应使用的 `--mounts`（三个 TOP）。
+
+### 8.4 setup 不做什么
+
+```text
+不创建 volume / brick
+不设置 EIFuzz volume 参数
+不安装/替换 libucov
+不写 glusterd drop-in
+不生成实际文件树
+不生成 manifest
+不创建 restore.conf
+不启动 fuzzer
+不做每轮 restore
+```
+
+没有 `--seed-source` 时，setup **不会**创建 TOP 或填充 baseline。
+
+## 9. 手动铺 TOP
+
+如果 setup 没有用 `--seed-source`，挂载完成后手动铺：
+
+```bash
+sudo mkdir -p /mnt/gfsA/test_dfs_fuzzer
+
+sudo rsync -a --numeric-ids --delete \
+  /home/baseline/glusterfs/ \
+  /mnt/gfsA/test_dfs_fuzzer/
+
+sudo sync
+```
+
+确认三个 mount：
+
+```bash
+for m in /mnt/gfsA /mnt/gfsB /mnt/gfsC; do
+  echo -n "$m: "
+  find "$m/test_dfs_fuzzer" -type f | wc -l
+done
+```
+
+三个文件数应一致。
+
+首轮 `restore_glusterfs.sh` 也可以把 baseline 当作 prefill，但前提是
+TOP 目录已经存在；建议首次直接铺好，避免启动时树为空。
+
+## 10. 启动后验证
+
+### 10.1 server role
+
+```bash
+for p in $(pgrep -x glusterd) $(pgrep -x glusterfsd) $(pgrep -x glustershd); do
+  echo "== $p $(cat /proc/$p/comm)"
+  tr '\0' '\n' < /proc/$p/environ | grep UCOV_ROLE=server || echo MISSING
+done
+```
+
+三个 brick 都应该是 `UCOV_ROLE=server`。`glustershd` 如果由 glusterd 启动，
+也应该继承；如果 shd 是独立 unit，单独检查。
+
+### 10.2 FUSE
+
+```bash
+for p in $(pgrep -x glusterfs); do
+  echo "== $p"
+  tr '\0' '\n' < /proc/$p/environ | grep UCOV_SPEC_FIFO
+  tr '\0' '\n' < /proc/$p/environ | grep UCOV_ROLE=server && echo BAD
+  grep -c SYSV /proc/$p/maps
+done
+```
+
+期望：
+
+```text
+UCOV_SPEC_FIFO=/root/shmID-tid-A / B / C
+没有 UCOV_ROLE=server
+每个 FUSE 16 个 SYSV
+```
+
+### 10.3 ucov pool
+
+```bash
+ls -l /root/areas /root/areas-collect \
+      /root/shmID-tid-A /root/shmID-tid-B /root/shmID-tid-C
+
+python3 -m json.tool /root/horcrux-ucov-pool.json
+ipcs -m | grep 262144 | wc -l      # 期望 226
+```
+
+### 10.4 mount
+
+```bash
+for m in /mnt/gfsA /mnt/gfsB /mnt/gfsC; do
+  findmnt -T "$m" -no TARGET,FSTYPE,SOURCE,OPTIONS
+done
+```
+
+期望三个都是 `fuse.glusterfs` 或 `glusterfs`，且是同一个 volume。
+
+## 11. 启动 fuzzer
+
+fuzzer 的 `--mounts` 必须是 TOP：
+
+```bash
+sudo python3 /home/HorcruxSourceCode/dfsFuzzer.py \
+  --dfs-type glusterfs \
+  --mounts /mnt/gfsA/test_dfs_fuzzer \
+           /mnt/gfsB/test_dfs_fuzzer \
+           /mnt/gfsC/test_dfs_fuzzer \
+  --initial-tree generated \
+  --duration 5m \
+  --seed 1 \
+  --restore-cmd 'bash /home/HorcruxSourceCode/restore/restore_glusterfs.sh' \
+  --restore-conf /home/HorcruxSourceCode/restore/restore.conf
+```
+
+不要用：
+
+```text
+--mounts /mnt/gfsA /mnt/gfsB /mnt/gfsC
+```
+
+原因：
+
+- fuzzer 的 cleanup guard 要求每个 mount 路径包含 `test_dfs_fuzzer`；
+- `restore_glusterfs.sh` 默认把第一个 mount 当 TOP，传挂载根可能清空整个
+  volume 根。
+
+`--initial-tree generated` 会扫描实际 TOP，要求 TOP 非空。Horcrux Python
+fuzzer 不读 `shared.file` 等 manifest。
+
+## 12. Feedback 模式
+
+### 12.1 最小 ucov smoke
+
+只看 `cliCover` / `srvCover` 和 `manager.log`：
+
+```bash
+--collect-feedback
+# 不传 --dag-bin，也不传 --trace-bin/--trace-bpf
+```
+
+结果：
+
+```text
+coverage.csv
+manager.log
+feedback/round-* 原始数据（默认 --feedback-keep raw）
+没有 dag.csv
+```
+
+### 12.2 summary 模式
+
+只保留汇总 CSV/日志，成功轮次删除 raw round：
+
+```bash
+--collect-feedback \
+--feedback-keep summary \
+--dag-bin /home/HorcruxSourceCode/bin/horcrux-dag
+```
+
+`--feedback-keep summary` **要求 `--dag-bin`**；否则 fuzzer 启动时报错：
+
+```text
+--feedback-keep summary requires --dag-bin
+```
+
+summary 模式保留：
+
+```text
+coverage.csv
+dag.csv
+manager.log
+feedback_diags.jsonl
+```
+
+成功轮次的 `feedback/round-*` 会在 raw、coverage、DAG 都成功后删除；失败轮次
+保留 raw 供诊断。
+
+### 12.3 编译 Go DAG helper
+
+```bash
+cd /home/HorcruxSourceCode/dag_baseline
+mkdir -p ../bin
+
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -o ../bin/horcrux-dag ./cmd/horcrux-dag
+```
+
+Go helper 可以跨平台编译，产物是静态 Go 二进制，不受镜像 glibc 版本影响。
+
+### 12.4 完整事件 DAG：再加 BPF tracer
+
+summary 模式不强制 BPF tracer。如果不传 `--trace-bin`，DAG helper 会看到空
+event stream，`dag.csv` 里主要是 call/fsMd 诊断，没有真正的事件 pair。
+
+要采集 GlusterFS 事件级 DAG，需要在 VM/focal 里编译：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y clang libbpf-dev libelf-dev zlib1g-dev \
+  build-essential
+
+cd /home/HorcruxSourceCode/native
+make bpf
+make gfs
+```
+
+生成：
+
+```text
+native/bpf/glusterfs_nfs/glusterfs_trace.bpf.o
+native/trace/horcrux-trace-gfs
+```
+
+然后 fuzzer 加：
+
+```bash
+--trace-bin /home/HorcruxSourceCode/native/trace/horcrux-trace-gfs
+--trace-bpf /home/HorcruxSourceCode/native/bpf/glusterfs_nfs/glusterfs_trace.bpf.o
+--glusterfs-fuse-so /usr/local/lib/glusterfs/11dev/xlator/mount/fuse.so
+```
+
+`fuse.so` 路径以镜像实际版本为准：
+
+```bash
+find /usr/local/lib/glusterfs -name fuse.so
+```
+
+`--server-cov-bin` 是 NFS server 的远程 KCOV collector，GlusterFS 不需要。
+
+### 12.5 Feedback 模式对照
+
+| 模式 | 必需组件 | 产物 |
+|---|---|---|
+| 最小 ucov | `libucov` + bootstrap | `coverage.csv`、`manager.log`、raw rounds |
+| summary | + `horcrux-dag` | `coverage.csv`、`dag.csv`、`manager.log`、`feedback_diags.jsonl` |
+| 完整事件 DAG | + `horcrux-trace-gfs` + BPF object + `fuse.so` | 上述产物 + 事件级 DAG |
+
+## 13. EIFuzz 原版脚本的关系
+
+`src/dfs-config/glusterfs/glusterfs-config.sh` 和
+`glusterfs-node-up.sh` 是 EIFuzz 多 VM 3-3 方案：
+
+```text
+3 server VM + 3 client VM
+peer probe
+volume test-volume
+/root/glusterfs-client
+```
+
+Horcrux 单机使用：
+
+```text
+1 glusterd + 3 本地 brick
+3 FUSE mount
+setup_glusterfs.py
+restore_glusterfs.sh
+```
+
+原版脚本只作参考，不是单机启动路径：
+
+- `glusterfs-config.sh` 会创建/启动 `test-volume`、probe 多个 server、挂载单个
+  client；不处理单机 3 个 FUSE 和 per-mount `UCOV_SPEC_FIFO`。
+- `glusterfs-node-up.sh` 会 remount `/root/glusterfs-client`；正常 restore
+  不能 remount，否则会消耗 ucov spec FIFO。
+- `glusterfs-node-down.sh` 只在 failure/crash 场景使用，normal restore 不调用。
+
+## 14. 常见错误
+
+| 错误 | 原因 | 处理 |
+|---|---|---|
+| `libucov ... missing UCOV_ROLE/UCOV_SPEC_FIFO` | 还是 EIFuzz 原版库 | 在 focal 环境重编并替换 |
+| `GLIBC_2.34 not found` | host 2.35 编的库放进 2.31 镜像 | 用 focal 容器/VM 重编 |
+| `required command not found in PATH: glusterfs` | PATH 缺少 `/usr/local/sbin` | `export PATH=/usr/local/sbin:$PATH` |
+| `mountpoint is not empty and is not mounted` | `/mnt/gfsA` 里有文件或提前建了 `test_dfs_fuzzer` | 清空本地目录或删除；只保留空挂载根 |
+| `seed source and baseline must be separate paths` | `--seed-source` 和 baseline 相同 | 用 `shared/` 或复制一份 seed |
+| `--feedback-keep summary requires --dag-bin` | summary 模式没编/没传 DAG | 编译 `horcrux-dag`，传 `--dag-bin` |
+| `initial tree is empty` | TOP 没铺 | setup `--seed-source` 或手动 rsync baseline |
+| `cleanup refused ... test_dfs_fuzzer` | fuzzer `--mounts` 用了挂载根 | 改成三个 TOP |
+| FUSE 的 SYSV 不是 16 | FIFO 未消费/旧 mount/库不对 | 重跑 rebootstrap，确认 `UCOV_SPEC_FIFO` |
+| brick 没有 `UCOV_ROLE=server` | drop-in 未生效或 brick 不是 glusterd 启动 | `daemon-reload`，重启 glusterd，检查 brick 单位 |
+
+## 15. 启动前检查清单
+
+```text
+[ ] volume 存在、Replicate、1 x 3、3 brick Online
+[ ] EIFuzz 对齐 volume 参数已设置
+[ ] Horcrux libucov 已编译/替换，ldd 能看到
+[ ] glusterd unit 有 UCOV_ROLE=server
+[ ] baseline 没有 shared/ 这一层
+[ ] /mnt/gfsA/B/C 是空目录或已正确挂载
+[ ] 没有提前放 test_dfs_fuzzer
+[ ] restore.conf 的 GLUSTER_BASELINE/GLUSTER_TOP_OVERRIDE 正确
+[ ] 没有 dfsFuzzer.py 在跑
+[ ] 如果开了 summary，horcrux-dag 已编译
+[ ] 如果要事件 DAG，horcrux-trace-gfs 和 BPF object 已编译
+[ ] fuzzer --mounts 使用 TOP，不是挂载根
+```

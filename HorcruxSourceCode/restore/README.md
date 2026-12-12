@@ -258,6 +258,8 @@ mount is a separate `glusterfs` client process; the three mounts share the
 same volume.  Do not start three `glusterd` daemons.  The complete setup and
 verification sequence is in
 [`../../docs/single-host-multi-client.md`](../../docs/single-host-multi-client.md).
+The manual prerequisites and the exact setup/fuzzer responsibility split are
+also collected in [`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md).
 
 `restore_glusterfs.sh` performs one **client-side logical** restore:
 
