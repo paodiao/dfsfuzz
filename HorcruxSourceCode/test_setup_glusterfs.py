@@ -71,6 +71,66 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
             self.assertEqual(setup.brick_pids("horcrux-test-volume"),
                              [6532, 6548, 6563])
 
+    def _check_server_ucov(self, shd_pid=None, shd_environ=None,
+                           shd_maps="libucov"):
+        envs = {
+            100: [b"UCOV_ROLE=server"],
+            200: [b"UCOV_ROLE=server"],
+            201: [b"UCOV_ROLE=server"],
+            202: [b"UCOV_ROLE=server"],
+        }
+        maps = {
+            100: "libucov",
+            200: "libucov",
+            201: "libucov",
+            202: "libucov",
+        }
+        if shd_pid is not None:
+            envs[shd_pid] = (shd_environ
+                             if shd_environ is not None
+                             else [b"UCOV_ROLE=server"])
+            maps[shd_pid] = shd_maps
+
+        def fake_capture(command):
+            if command == ["pgrep", "-x", "glusterd"]:
+                return "100"
+            if command == ["pgrep", "-x", "glustershd"]:
+                return str(shd_pid) if shd_pid is not None else ""
+            return ""
+
+        with mock.patch.object(setup, "capture",
+                               side_effect=fake_capture), \
+                mock.patch.object(setup, "brick_pids",
+                                  return_value=[200, 201, 202]), \
+                mock.patch.object(setup, "proc_environ",
+                                  side_effect=lambda pid: envs[pid]), \
+                mock.patch.object(setup, "proc_maps",
+                                  side_effect=lambda pid: maps[pid]), \
+                mock.patch.object(setup, "log") as log:
+            setup.check_server_ucov("horcrux-test-volume")
+        return log
+
+    def test_check_server_ucov_accepts_glustershd_server(self):
+        self._check_server_ucov(shd_pid=101)
+
+    def test_check_server_ucov_rejects_shd_without_server_role(self):
+        with self.assertRaises(SystemExit):
+            self._check_server_ucov(
+                shd_pid=101, shd_environ=[b"UCOV_ROLE=client"])
+
+    def test_check_server_ucov_warns_when_shd_absent(self):
+        log = self._check_server_ucov(shd_pid=None)
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any("glustershd not running" in message for message in messages))
+
+    def test_check_server_ucov_warns_when_shd_has_no_libucov(self):
+        log = self._check_server_ucov(shd_pid=101, shd_maps="")
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any("glustershd 101" in message and "libucov" in message
+                for message in messages))
+
     def test_parse_args_normalizes_mount_paths(self):
         args = setup.parse_args([
             "--dry-run",

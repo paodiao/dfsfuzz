@@ -516,6 +516,16 @@ done
 三个 brick 都应该是 `UCOV_ROLE=server`。`glustershd` 如果由 glusterd 启动，
 也应该继承；如果 shd 是独立 unit，单独检查。
 
+`setup_glusterfs.py` 在启动后会检查 glusterd、3 个 brick，以及运行中的
+`glustershd`：
+
+- shd 不存在：warning，不失败；
+- shd 存在但没有 `UCOV_ROLE=server`：失败；
+- shd 存在但没有映射 `libucov`：warning，shd 的 server 覆盖为空。
+
+所以如果 shd 是独立 unit，必须给该 unit 也加同样的
+`Environment=UCOV_ROLE=server`。
+
 ### 10.2 FUSE
 
 ```bash

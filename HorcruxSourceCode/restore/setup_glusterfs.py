@@ -405,20 +405,25 @@ def check_server_ucov(volume: str) -> None:
     if len(bricks) != 3:
         die("volume %s has %d online brick PIDs, expected 3" %
             (volume, len(bricks)))
-    for pid in sorted(set(glusterd + bricks)):
+
+    shd = [int(pid) for pid in
+           capture(["pgrep", "-x", "glustershd"]).split()
+           if pid.isdigit()]
+    if not shd:
+        log("warning: glustershd not running; skipping its "
+            "server-role check")
+
+    for pid in sorted(set(glusterd + bricks + shd)):
         try:
-            with open("/proc/%d/environ" % pid, "rb") as handle:
-                environ = handle.read().split(b"\0")
+            environ = proc_environ(pid)
         except OSError:
             continue
         if b"UCOV_ROLE=server" not in environ:
             die("process %d is missing UCOV_ROLE=server; configure the "
-                "glusterd systemd drop-in and restart" % pid)
+                "glusterd/brick/shd systemd drop-in and restart" % pid)
     for pid in sorted(set(bricks)):
         try:
-            with open("/proc/%d/maps" % pid, "r", encoding="utf-8",
-                      errors="replace") as handle:
-                maps = handle.read()
+            maps = proc_maps(pid)
         except OSError:
             continue
         if "libucov" not in maps:
@@ -428,14 +433,23 @@ def check_server_ucov(volume: str) -> None:
     # file operations itself, but the bricks must carry the runtime.
     for pid in sorted(set(glusterd)):
         try:
-            with open("/proc/%d/maps" % pid, "r", encoding="utf-8",
-                      errors="replace") as handle:
-                maps = handle.read()
+            maps = proc_maps(pid)
         except OSError:
             continue
         if "libucov" not in maps:
             log("warning: glusterd %d is not mapped with libucov; "
                 "brick mappings are authoritative for server coverage" % pid)
+    # The self-heal daemon is a server-side process too.  Its role check is
+    # mandatory when it is running; its coverage is optional because some
+    # images may not instrument shd.
+    for pid in sorted(set(shd)):
+        try:
+            maps = proc_maps(pid)
+        except OSError:
+            continue
+        if "libucov" not in maps:
+            log("warning: glustershd %d is not mapped with libucov; "
+                "shd server coverage will be empty" % pid)
 
 
 def mount_one(server: str, volume: str, mount: str, fifo: str) -> None:
