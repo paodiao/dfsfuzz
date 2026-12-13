@@ -1685,6 +1685,15 @@ class FeedbackResumeTest(unittest.TestCase):
                 load_state(path, dfs_type="nfs", mounts=[root])
             self.assertIn("empty", str(raised.exception))
 
+    def test_state_only_malformed_line_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("not-json\n")
+            with self.assertRaises(StateError) as raised:
+                load_state(path, dfs_type="nfs", mounts=[root])
+            self.assertIn("no complete records", str(raised.exception))
+
     def test_state_meta_only(self):
         with tempfile.TemporaryDirectory() as root:
             path = state_path(root)
