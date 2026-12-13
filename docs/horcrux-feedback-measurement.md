@@ -1285,7 +1285,7 @@ iterations, rounds_executed
 
 feedback_state.jsonl:
 meta / round / progress / coverage / dag records; append-only state used by
---resume-feedback
+--resume-feedback and close-time CSV reconcile
 
 manager.log（feedback 根目录；默认与 run_dir 相同）:
 2026/12/11 13:00:10 executed 123, cliCover 1234, srvCover 0,
@@ -1294,26 +1294,47 @@ dagPairs 4567, dagSched 89, dagVertices 456, dagHB 789, dagCC 321, bugs 4
 
 `feedback_state.jsonl` 记录成功反馈轮的**新增** PC / pair hash / sched bit、
 round/progress 计数、DAG 累计值，以及重建 `coverage.csv`/`dag.csv` 所需的
-每轮样本数（`cli_pcs`/`srv_pcs`/`events`）。它独立于 raw round，所以
-`--feedback-keep summary` 删除 raw 后仍然可以 resume。
+每轮样本数（`cli_pcs`/`srv_pcs`/`events`）和该轮完整 DAG hash 列表
+（`row_pair_hashes`）。它独立于 raw round，所以 `--feedback-keep summary`
+删除 raw 后仍然可以 resume。
 
-提交顺序是 **state -> CSV**：state 先落盘，CSV 后写。如果崩溃发生在两者之间，
-下次 resume 会根据 journal 中比 CSV 新的行自动补写缺失的 CSV 行；缺失行位于
-CSV 中间时按 iteration 排序原子重写 CSV。CSV 中出现 state 还没有的更高
-iteration 时，resume 直接报错，不会静默混入无法由累计状态解释的行。损坏或被
-截断的 UTF-8 尾行按 partial append 处理，不会让 resume 变成 traceback。
+提交顺序是 **state -> CSV**：state 先落盘，CSV 后写。正常 `close()` 会用
+journal 对 `coverage.csv`/`dag.csv` 做一次 reconcile；如果崩溃发生在两者
+之间，下次 resume 会根据 journal 中比 CSV 新的行自动补写缺失的 CSV 行。
+缺失行位于 CSV 中间时按 iteration 排序原子重写 CSV。CSV 中出现 state 还没
+有的更高 iteration 时，resume 直接报错，不会静默混入无法由累计状态解释的
+行。损坏或被截断的 UTF-8 尾行按 partial append 处理，不会让 resume 变成
+traceback。
 
 崩溃重启时复用同一个 `--feedback-dir`（未设置时就是 `--run-dir`）并加
 `--resume-feedback`；fuzzer 从 `next_round` 继续，`coverage.csv`/`dag.csv`
-的 iteration 继续，`manager.log` 的 `executed`/`bugs` 也继续累计。已有
-`feedback_state.jsonl` 但未传 `--resume-feedback` 时拒绝启动，避免新旧 run
-混写；新 campaign 请换新目录。resume 后 `--max-iterations` 是**累计绝对
-轮数**，不是本次重启后的额外轮数。resume 只恢复反馈统计，不恢复 command
-map、RNG、corpus 或搜索轨迹；崩溃后仍需先恢复 mount/TOP/ucov。
+的 iteration 继续，`manager.log` 的 `executed`/`bugs` 也继续累计。feedback
+根目录已有 state、CSV、日志或 raw round 时，未传 `--resume-feedback` 会拒绝
+启动，避免新旧 run 混写；新 campaign 请换新目录。resume 后
+`--max-iterations` 从最后一个已 journal 的 round 继续；该 round 之后、崩溃
+之前的纯 pre-execution skip 不会记录，所以边界可能略有偏差。
+`--duration-sec` 是本次进程的时长，不累计。resume 只恢复反馈统计，不恢复
+command map、RNG、corpus 或搜索轨迹；崩溃后仍需先恢复 mount/TOP/ucov。
 
-重放 `dag.csv` 时，`pair_hashes` 列由 journal 的 distinct 集合重建；原始
-helper 输出中因 32-bit 截断产生的重复 hash 会被合并，`pair_hashes_new/total`
-和 summary 的累计值不受影响。
+### Resume 约束
+
+- **同一套插桩 build / volume**：coverage PC 是地址空间相关的。resume 必须
+  使用同一套 DFS / `libucov` / FUSE / `horcrux-dag` build，以及同一个
+  GlusterFS volume。重建或换 volume 后请使用新的 feedback root；DAG pair
+  hash 是语义 hash，但生成它的 helper 版本也应对应。
+- **state append 失败**：如果 `feedback_state.jsonl` 停止增长，feedback 会
+  降级，coverage/DAG CSV 可能也不再写。检查 `driver.log` 和
+  `feedback_diags.jsonl`，修复磁盘/权限后重启并 `--resume-feedback`。
+- **in-flight round**：crash 正好发生在某轮 state append 期间时，该轮可能
+  没有 coverage/DAG 记录；raw round 可能保留在 `feedback/round-*`，当前
+  resume 不会自动 re-ingest。
+- **旧 journal**：d5f4ea9 格式缺 `cli_pcs`/`srv_pcs`/`events`，d46d0e3
+  格式缺 `row_pair_hashes`；累计统计可以恢复，但旧轮不会补 CSV 行。
+- **单写者**：同一个 feedback root 不要同时跑两个 fuzzer；当前没有锁文件。
+
+新 journal 的 DAG 记录同时保存该轮完整 `row_pair_hashes`，重放 `dag.csv` 时
+`pair_hashes` 列与原始 helper 输出一致；旧格式记录没有该字段，不会补对应
+CSV 行。journal 因此会额外保存每轮 DAG hash 列表，1 万轮规模通常可接受。
 
 `feedback_state.jsonl` 是 append-only journal，没有 compaction；长时间运行会
 持续增长，归档时连同 feedback 根目录一起保留即可。

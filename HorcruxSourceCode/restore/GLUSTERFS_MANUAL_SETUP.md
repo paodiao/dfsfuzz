@@ -619,10 +619,18 @@ coverage/DAG 累计统计、round 编号和 `manager.log` 的 executed/bugs，�
 command map、RNG、corpus 或搜索轨迹。`--feedback-keep summary` 删除 raw
 round 后仍然可以 resume。
 
-journal 先于 `coverage.csv`/`dag.csv` 落盘；如果崩溃发生在两者之间，resume
-会自动补写缺失的 CSV 行。已有 `feedback_state.jsonl` 时如果不加
-`--resume-feedback`，fuzzer 会拒绝启动；新 campaign 请换新的 `--run-dir`。
-resume 后 `--max-iterations` 按累计绝对轮数计算。
+journal 先于 `coverage.csv`/`dag.csv` 落盘；正常 `close()` 会从 journal
+reconcile 两个 CSV，崩溃后则由 resume 自动补写缺失的 CSV 行。已有 state、
+CSV、日志或 raw round 时，如果不加 `--resume-feedback`，fuzzer 会拒绝启动；
+新 campaign 请换新的 `--run-dir`。resume 后 `--max-iterations` 从最后一个
+已 journal 的 round 继续，该 round 之后的纯 pre-execution skip 不会记录；
+`--duration-sec` 是本次进程时长，不累计。
+
+resume 必须使用同一套 DFS / `libucov` / FUSE / `horcrux-dag` build 和同一个
+GlusterFS volume；coverage PC 是地址相关的，重建或换 volume 后请使用新的
+feedback root。同一个 feedback root 也不要同时跑两个 fuzzer。若
+`feedback_state.jsonl` 停止增长，检查 `driver.log` 和
+`feedback_diags.jsonl`。
 
 ## 12. Feedback 模式
 
