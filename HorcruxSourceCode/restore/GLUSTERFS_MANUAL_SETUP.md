@@ -182,6 +182,11 @@ gluster volume get "$VOL" all | \
   grep -E 'network.ping-timeout|open-behind|quick-read|write-behind|md-cache|stat-prefetch|cache-invalidation'
 ```
 
+这些是**持久 volume options**。`setup_glusterfs.py --rebootstrap` 只会
+stop/start volume 和 glusterd，不会重置这些参数；只有
+`gluster volume delete` + 重新 create，或 `gluster volume reset` 才会丢。
+setup 完成后建议再跑一次上面的 `volume get` 抽查。
+
 ## 4. 编译并替换 Horcrux `libucov.so`
 
 ### 4.1 不要在 host glibc 2.35 上编给 focal 镜像用
@@ -1029,6 +1034,7 @@ destr_fn: before unspec_area == NULL, shmid 0 ...
 [ ] 创建 volume 前 glusterd 已运行
 [ ] volume 存在、Replicate、1 x 3、3 brick Online
 [ ] EIFuzz 对齐 volume 参数已设置
+[ ] setup 后抽查 volume options 仍在
 [ ] Horcrux libucov 已编译/替换，ldd 能看到
 [ ] glusterd unit 有 UCOV_ROLE=server
 [ ] pkill 可用（rebootstrap 清理残留 brick/shd）
