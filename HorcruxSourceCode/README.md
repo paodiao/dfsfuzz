@@ -400,7 +400,14 @@ may share one exported tree.
   the non-interleaving baseline when classifying bugs.
 - ``--run-dir`` must be outside every configured mount.  A run directory
   inside a mount would be picked up as part of the fuzzed tree, so the
-  fuzzer rejects it at startup.
+  fuzzer rejects it at startup.  For the GlusterFS single-host layout,
+  prefer a pre-created directory on a large local filesystem, e.g.
+  ``/root/horcrux-runs/<campaign>``; keep it outside the OS mount roots,
+  brick directories and baseline.  The fuzzer creates it if missing;
+  reusing a non-empty feedback root requires ``--resume-feedback``.  The
+  root image is shared by the OS, bricks, baseline and runs, so monitor
+  free space and use ``--feedback-keep summary`` (with ``--dag-bin``) for
+  long campaigns.
 - ``--per-op-delay-sec`` defaults to 1 s.  During fuzzing, every
   ``create``/``mkdir``/``symlink``/``hardlink`` operation sleeps this long;
   use e.g. ``--per-op-delay-sec 0`` to disable it.  Generated-tree mode

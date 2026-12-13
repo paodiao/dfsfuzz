@@ -24,10 +24,12 @@
 |---|---|
 | `/home/HorcruxSourceCode` | Horcrux 源码和脚本 |
 | `/home/baseline/glusterfs` | 每轮 restore 的 baseline，内容是 TOP 的内容 |
+| `/root/horcrux-bricks` | 3 个本地 brick 的根目录 |
 | `/mnt/gfsA` `/mnt/gfsB` `/mnt/gfsC` | 三个 FUSE 挂载根 |
 | `/mnt/gfsA/test_dfs_fuzzer` | fuzzer 的第一个 TOP |
 | `/mnt/gfsB/test_dfs_fuzzer` | 第二个 TOP |
 | `/mnt/gfsC/test_dfs_fuzzer` | 第三个 TOP |
+| `/root/horcrux-runs/<campaign>` | 推荐的 run dir / feedback root 示例 |
 | `/root/dfs-fuzzing/libucov.so` | Horcrux 版 ucov 运行时 |
 | `/root/shmID-tid-A/B/C` | 三个 FUSE 各自的 spec FIFO |
 | `/root/areas` | 210 个 server unspec area 的 FIFO |
@@ -36,6 +38,20 @@
 | `/etc/systemd/system/glusterd.service.d/ucov-role.conf` | glusterd 的 server role |
 | `/home/HorcruxSourceCode/restore/restore.conf` | 每轮 restore 配置 |
 | `<feedback-root>/feedback_state.jsonl` | 崩溃后继续累计 coverage/DAG 的状态 |
+
+推荐目录布局：
+
+```text
+/root/horcrux-bricks/{gfs1,gfs2,gfs3}   # 3 个 brick
+/home/baseline/glusterfs                 # baseline
+/mnt/gfsA, /mnt/gfsB, /mnt/gfsC          # 3 个 FUSE 挂载根
+/mnt/gfsA/B/C/test_dfs_fuzzer            # TOP
+/root/horcrux-runs/<campaign>            # run dir + 默认 feedback root
+```
+
+`/root/horcrux-runs` 在 VM 根盘，不是 GlusterFS mount；它和
+`/root/horcrux-bricks`、`/home/baseline/glusterfs` 可能共用同一块盘。
+长跑前先 `df -h`；`--feedback-keep summary` 会删除成功轮次的 raw round。
 
 ## 2. 职责边界
 
@@ -573,20 +589,38 @@ done
 
 ### 11.1 正常启动
 
+#### Run dir 准备
+
+run dir 放在 VM 根盘的大目录，推荐 `/root/horcrux-runs/<campaign>`。
+不要放 `/mnt/gfsA/B/C`、`/root/horcrux-bricks` 或
+`/home/baseline/glusterfs`。
+
+空目录可以直接用，fuzzer 会自己创建；复用旧目录必须加
+`--resume-feedback`，否则会被 guard 拒绝。每个 campaign 用一个新子目录。
+
+45G 根盘（实际可用空间以 `df` 为准）同时放 OS、3 个 brick、baseline 和
+run dir；长跑建议按第 12 节用 `--feedback-keep summary`，并定期 `df -h`。
+
 fuzzer 的 `--mounts` 必须是 TOP：
 
 ```bash
+sudo mkdir -p /root/horcrux-runs/gfs_campaign1
+
 sudo python3 /home/HorcruxSourceCode/dfsFuzzer.py \
   --dfs-type glusterfs \
   --mounts /mnt/gfsA/test_dfs_fuzzer \
            /mnt/gfsB/test_dfs_fuzzer \
            /mnt/gfsC/test_dfs_fuzzer \
+  --run-dir /root/horcrux-runs/gfs_campaign1 \
   --initial-tree generated \
   --duration 5m \
   --seed 1 \
   --restore-cmd 'bash /home/HorcruxSourceCode/restore/restore_glusterfs.sh' \
   --restore-conf /home/HorcruxSourceCode/restore/restore.conf
 ```
+
+上面只传了 `--run-dir`；feedback root 默认就是它。要开 feedback 时，按第 12
+节加 `--collect-feedback` 等参数。
 
 不要用：
 
@@ -641,7 +675,7 @@ root 已有 state、CSV、日志或 raw round 时，不带 `--resume-feedback` �
 [ ] 同一个 GlusterFS volume
 [ ] feedback_state.jsonl 存在且非空
 [ ] mount / TOP / ucov 已恢复；TOP 与旧 run 的 seed_tree/起始状态一致
-[ ] 输出目录仍在本地盘、不在 GlusterFS mount 内
+[ ] 输出目录仍在本地盘、不在 GlusterFS mount / brick / baseline 内
 [ ] 已备份旧 config.json / seed_tree.json / summary.json
 ```
 
@@ -656,8 +690,8 @@ sudo python3 /home/HorcruxSourceCode/dfsFuzzer.py \
   --mounts /mnt/gfsA/test_dfs_fuzzer \
            /mnt/gfsB/test_dfs_fuzzer \
            /mnt/gfsC/test_dfs_fuzzer \
-  --run-dir /path/to/old-run \
-  --feedback-dir /path/to/old-run \
+  --run-dir /root/horcrux-runs/gfs_campaign1 \
+  --feedback-dir /root/horcrux-runs/gfs_campaign1 \
   --collect-feedback \
   --resume-feedback \
   --initial-tree generated \
