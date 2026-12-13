@@ -1,5 +1,8 @@
 # Horcrux: single-host DFS metadata fuzzer
 
+> Status: current entry point. Last reviewed: 2026-12-13.
+> Documentation map: [`../docs/README.md`](../docs/README.md).
+
 This directory is a port of the Horcrux command engine to a single host
 with one local mount per fuzzing client.  `dfs_type` only selects the
 metadata comparison rules; mount/process handling is identical for HMDFS,
@@ -8,6 +11,22 @@ GlusterFS and NFS.
 Single-host multi-client/multi-peer setups for all three DFS types are
 documented in
 [`../docs/single-host-multi-client.md`](../docs/single-host-multi-client.md).
+
+## Documentation
+
+- GlusterFS single-host setup and resume:
+  [`restore/GLUSTERFS_MANUAL_SETUP.md`](restore/GLUSTERFS_MANUAL_SETUP.md)
+- NFS single-host 3-mount runbook:
+  [`RUN_NFS_48H.md`](RUN_NFS_48H.md)
+- HMDFS/GlusterFS/NFS restore scripts:
+  [`restore/README.md`](restore/README.md)
+- Feedback design, output and resume semantics:
+  [`../docs/horcrux-feedback-measurement.md`](../docs/horcrux-feedback-measurement.md)
+- Native tracer and libucov:
+  [`native/README.md`](native/README.md),
+  [`native/ucov/README.md`](native/ucov/README.md)
+- Historical multi-VM plans and review snapshots are marked in
+  [`../docs/README.md`](../docs/README.md).
 
 ## Requirements
 

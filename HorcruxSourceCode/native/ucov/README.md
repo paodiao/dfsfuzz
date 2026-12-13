@@ -1,5 +1,10 @@
 # libucov (Horcrux copy)
 
+> Status: current libucov build/deploy reference. Last reviewed: 2026-12-13.
+> Related: [`../README.md`](../README.md),
+> [`../../restore/GLUSTERFS_MANUAL_SETUP.md`](../../restore/GLUSTERFS_MANUAL_SETUP.md).
+> Documentation map: [`../../../docs/README.md`](../../../docs/README.md).
+
 This directory is the Horcrux-maintained copy of the GlusterFS userspace
 coverage runtime.  Do not edit the upstream `src/instrument/ucov/` files
 directly; make changes here and keep a short note in this file.

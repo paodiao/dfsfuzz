@@ -1,5 +1,8 @@
 # Native trace daemon contract
 
+> Status: current native reference. Last reviewed: 2026-12-13.
+> Documentation map: [`../../docs/README.md`](../../docs/README.md).
+
 `feedback/tracer.py` can launch a standalone daemon through `--trace-bin`.
 The daemon receives:
 

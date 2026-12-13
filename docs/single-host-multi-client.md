@@ -1,5 +1,12 @@
 # 单机多 client / 多节点 DFS 配置记录
 
+> 状态：拓扑与配置记录，不是完整 runbook；记录日期：2026-11-30。
+> 当前操作入口：GlusterFS 见
+> [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)；
+> NFS 见 [`HorcruxSourceCode/RUN_NFS_48H.md`](../HorcruxSourceCode/RUN_NFS_48H.md)；
+> restore 见 [`HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)。
+> 文档索引：[`README.md`](README.md)。
+
 > 日期：2026-11-30
 > 范围：`HorcruxSourceCode` 的单机 3-mount fuzzing，覆盖 GlusterFS、HMDFS、NFS。
 > 目标：在同一台 Linux 主机上，为每个 mount 提供独立的 client/peer 身份、

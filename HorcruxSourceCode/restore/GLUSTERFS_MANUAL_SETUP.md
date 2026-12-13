@@ -1,5 +1,8 @@
 # Horcrux 单机 GlusterFS 手动准备与启动
 
+> 状态：当前 GlusterFS 单机 runbook；最后核对：2026-12-13。
+> 文档索引：[`../../docs/README.md`](../../docs/README.md)。
+
 本文记录 Horcrux 单机 GlusterFS 实验中，**必须手动完成**的准备工作，以及
 `setup_glusterfs.py` 和后续 fuzzer 各自负责的边界。
 

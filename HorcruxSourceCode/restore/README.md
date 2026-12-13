@@ -1,5 +1,10 @@
 # Horcrux restore scripts
 
+> Status: current restore-script reference. Last reviewed: 2026-12-13.
+> GlusterFS single-host setup/resume:
+> [`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md).
+> Documentation map: [`../../docs/README.md`](../../docs/README.md).
+
 This directory contains the per-DFS restore hooks used by
 `--restore-cmd`.  The fuzzer itself does not unmount, stop agents, restart
 volumes or SSH; the selected script does that, then the fuzzer waits the

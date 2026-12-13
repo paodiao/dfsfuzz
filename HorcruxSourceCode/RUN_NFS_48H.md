@@ -1,5 +1,9 @@
 # NFS 48h 运行记录
 
+> 状态：NFS 单机 3-mount 运行记录/runbook；记录日期：2026-11-30。
+> Restore 脚本参考：[`restore/README.md`](restore/README.md)。
+> 文档索引：[`../docs/README.md`](../docs/README.md)。
+
 本文件记录 NFS 单机 3-mount 的 5 分钟 smoke 和 48 小时正式运行命令。
 
 环境：`xy@eis-CUNW-FPB-R0201:~/HorcruxSourceCode`。

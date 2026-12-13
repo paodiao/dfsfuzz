@@ -1,13 +1,18 @@
 # Horcrux 基线：分支覆盖与 DAG 反馈采集设计
 
+> **Current**：feedback 设计、输出和 resume 语义的当前文档；最后核对
+> 2026-12-13。
 > 状态：设计已实现（Python/Go + native source）；native rebuild 与 Linux
 > smoke pending
 > 日期：2026-12-02
-> 更新：2026-12-04（P2 状态同步）
+> 更新：2026-12-04（P2 状态同步）；2026-12-13（resume/CSV 状态）
 > 范围：`HorcruxSourceCode` 单机 3-mount 配置，覆盖 HMDFS、GlusterFS、NFS。
 > 目标：**measurement only**。Horcrux 继续使用原有的
 > `confirm_period`/command-map 引导，不把分支覆盖或 DAG 反馈接入选择逻辑；
 > 只采集两类指标，用于和 EIFuzz/Monarch 基线对比。
+> 当前操作入口：
+> [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)
+> 11.2；文档索引：[`README.md`](README.md)。
 > 相关：`docs/single-host-multi-client.md`、
 > `HorcruxSourceCode/README.md`、
 > `HorcruxSourceCode/nfssvc.c`、
