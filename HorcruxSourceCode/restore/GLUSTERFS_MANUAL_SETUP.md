@@ -155,6 +155,8 @@ gluster volume set "$VOL" network.ping-timeout 1
 gluster volume set "$VOL" performance.open-behind off
 gluster volume set "$VOL" performance.quick-read off
 gluster volume set "$VOL" performance.write-behind off
+# EIFuzz 原配置；当前 GlusterFS 11dev 没有这个开关，
+# 执行会报 "option : performance.md-cache does not exist"，可忽略。
 gluster volume set "$VOL" performance.md-cache off
 gluster volume set "$VOL" performance.flush-behind off
 gluster volume set "$VOL" performance.stat-prefetch off
@@ -173,6 +175,15 @@ gluster volume set "$VOL" performance.cache-invalidation on
 说明：
 
 - EIFuzz 的 `glusterfs-config.sh` 里 `performance.flush-behind off` 写了两遍，实际设一次即可。
+- `performance.md-cache` 是 EIFuzz 原配置里的开关；当前 11dev 的
+  glusterd 没有注册它，执行会报
+  `option : performance.md-cache does not exist`。这是版本差异，不影响
+  其他 volume option；旧 EIFuzz 日志里也是继续执行。
+- 如果要显式压低 md-cache，可以用 `performance.md-cache-timeout`
+  （默认 `1` 秒，范围 `0..600`）：
+  `gluster volume set "$VOL" performance.md-cache-timeout 0`。
+  `0` 表示缓存立即过期。`performance.stat-prefetch off` 已经会阻止
+  client graph 加载 `performance/md-cache`，所以通常不需要再设。
 - 这些参数不是 `setup_glusterfs.py` 的硬性校验项；不设也能挂载，但行为不和 EIFuzz 对齐。
 - 这些参数应在 volume 启动后设置。
 
@@ -1024,6 +1035,7 @@ restore_glusterfs.sh
 | brick 没有 `UCOV_ROLE=server` | drop-in 未生效或 brick 不是 glusterd 启动 | `daemon-reload`，重启 glusterd，检查 brick 单位 |
 | `glusterfsd/brick/shd processes are still running` | volume 没先停，或 brick 没跟 glusterd 退出 | 新脚本会自动 `volume stop` + TERM/KILL；旧脚本手工 `systemctl start glusterd` -> `gluster volume stop <volume> force` -> `systemctl stop glusterd` -> `pkill -TERM/-KILL -x glusterfsd/glustershd` |
 | `TOP ... missing zero-timeout mount options` | `findmnt` 不显示 GlusterFS 用户态 timeout（旧版 setup 误报） | 更新 `setup_glusterfs.py`；不要用 findmnt 判断 |
+| `option : performance.md-cache does not exist` | 11dev 没注册 md-cache 开关；EIFuzz 原配置遗留 | 可忽略（`stat-prefetch off` 已移除 md-cache）；需要显式控制时用 `performance.md-cache-timeout 0` |
 
 如果同时看到：
 
