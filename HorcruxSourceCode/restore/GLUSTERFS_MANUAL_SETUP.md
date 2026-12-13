@@ -94,7 +94,7 @@ restore_glusterfs.sh 负责“每轮清 TOP + rsync baseline”，不 remount。
 sudo systemctl enable --now glusterd
 sudo systemctl status glusterd --no-pager
 
-BRICK_HOST=$(hostname -I | awk '{print $1}')
+export BRICK_HOST=$(hostname -I | awk '{print $1}')
 BRICK_ROOT=/root/horcrux-bricks
 
 sudo mkdir -p "$BRICK_ROOT"/gfs1 "$BRICK_ROOT"/gfs2 "$BRICK_ROOT"/gfs3
@@ -136,6 +136,9 @@ Number of Bricks: 1 x 3
 - `gluster volume create` 的 brick host 不能是 `127.0.0.1`；
   取主网卡的非回环 IP 或 hostname。
 - FUSE client mount 可以使用 `127.0.0.1`，这两件事不要混。
+- `export BRICK_HOST=...` 是为了后面的 setup 命令继续用 `"$BRICK_HOST"`；
+  换新 shell 要重新 export，或直接填 IP。
+- `hostname -I` 可能返回多个地址或 IPv6；确保 `$BRICK_HOST` 是可用的非回环 IPv4。
 - 三个 brick 在同一台机器上时通常需要 `force`。
 - 不要用 `disperse` 代替 `replica 3`。
 
@@ -435,9 +438,13 @@ GLUSTER_TOP_OVERRIDE=""
 ```bash
 sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
   --dry-run --rebootstrap \
-  --server 192.168.0.59 \
+  --server "$BRICK_HOST" \
   --volume horcrux-test-volume
 ```
+
+`"$BRICK_HOST"` 来自第 3.1 节；如果换了新 shell，先重新
+`export BRICK_HOST=<IPv4>`，或者直接把 IP 填到 `--server`。
+`--server` 也可以填 `127.0.0.1`（仅用于 client mount）。
 
 确认输出里包含正确的 fuzzer mounts：
 
@@ -452,7 +459,7 @@ fuzzer --mounts=/mnt/gfsA/test_dfs_fuzzer /mnt/gfsB/test_dfs_fuzzer /mnt/gfsC/te
 ```bash
 sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
   --rebootstrap --reset-ucov \
-  --server 192.168.0.59 \
+  --server "$BRICK_HOST" \
   --volume horcrux-test-volume
 ```
 
@@ -463,7 +470,7 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
 ```bash
 sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
   --rebootstrap --reset-ucov \
-  --server 192.168.0.59 \
+  --server "$BRICK_HOST" \
   --volume horcrux-test-volume \
   --seed-source /home/HorcruxSourceCode/shared
 ```

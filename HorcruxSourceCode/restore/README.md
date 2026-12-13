@@ -292,11 +292,17 @@ disappeared.
 For the one-time mount/bootstrap setup, use:
 
 ```bash
+export BRICK_HOST=$(hostname -I | awk '{print $1}')
+# or set it explicitly: export BRICK_HOST=192.168.0.59
+
 sudo python3 restore/setup_glusterfs.py --dry-run
 sudo python3 restore/setup_glusterfs.py --rebootstrap \
-  --server 192.168.0.59 \
+  --server "$BRICK_HOST" \
   --seed-source /path/to/shared
 ```
+
+If you open a new shell, re-export `BRICK_HOST` or pass the IP directly
+to `--server`.  `127.0.0.1` is also allowed for the client mount.
 
 The setup script creates the FUSE mountpoints, remounts with
 `attribute-timeout=0,entry-timeout=0`, assigns the per-mount

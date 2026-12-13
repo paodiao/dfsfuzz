@@ -66,7 +66,7 @@ sudo mkdir -p /bricks/gfs1 /bricks/gfs2 /bricks/gfs3
 
 # brick host 不能是 127.0.0.1，gluster volume create 会拒绝；
 # 取主网卡第一个地址；多网卡或为空时手动改成可达的非回环 IP。
-BRICK_HOST=$(hostname -I | awk '{print $1}')
+export BRICK_HOST=$(hostname -I | awk '{print $1}')
 
 sudo gluster volume create test-volume replica 3 \
   "$BRICK_HOST":/bricks/gfs1 \
@@ -216,8 +216,11 @@ warning，实际 restore 失败即退出。
 ```bash
 sudo python3 restore/setup_glusterfs.py --dry-run
 sudo python3 restore/setup_glusterfs.py --rebootstrap \
-  --server 192.168.0.59 --seed-source /path/to/shared
+  --server "$BRICK_HOST" --seed-source /path/to/shared
 ```
+
+`"$BRICK_HOST"` 来自前面 volume create 的例子；新 shell 先重新
+`export BRICK_HOST=<IPv4>`，或者直接把 IP 填到 `--server`。
 
 这个脚本不参与每轮 restore。`--rebootstrap` 会重新 bootstrap ucov FIFO，
 所以不能被塞进 `restore_glusterfs.sh`。它要求 volume 是 replica 3 /
