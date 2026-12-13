@@ -465,7 +465,7 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
 
 ### 8.3 setup 实际做什么
 
-1. 检查 root、PATH、`gluster`、`systemctl`、`mount`、`umount`、`rsync`、`pgrep`。
+1. 检查 root、PATH、`gluster`、`systemctl`、`mount`、`umount`、`rsync`、`pgrep`、`pkill`。
 2. 检查 `native/ucov/bootstrap.py` 存在。
 3. 检查 `dfsFuzzer.py` 没在运行。
 4. 用 `ldd` 检查 `glusterfs`/`glusterfsd` 加载的是 Horcrux 版 `libucov`，
@@ -475,29 +475,36 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
 7. 检查 `/mnt/gfsA/B/C` 是空目录或已挂载。
 8. 卸载旧的三个 FUSE。
 9. 等配置的 FUSE client 退出。
-10. 停 glusterd。
-11. 等 glusterd inactive，等所有 `glusterfsd`/`glustershd` 退出。
-12. 运行 `bootstrap.py`：
+10. 如果 glusterd 在运行，先执行 `gluster volume stop <volume> force`；
+    已经 stopped 则跳过。
+11. 停 glusterd。
+12. 等 glusterd inactive；等所有 `glusterfsd`/`glustershd` 退出。
+    残留进程先 TERM，再 KILL。
+13. 运行 `bootstrap.py`：
     - 210 个 server shm
     - 16 个 client shm
     - `/root/areas`、`/root/areas-collect`
     - `/root/shmID-tid-A/B/C`
     - `/root/horcrux-ucov-pool.json`
-13. 启动 glusterd。
-14. 校验 volume，必要时启动 volume。
-15. 检查 ucov pool 和 server brick 的 `UCOV_ROLE=server`。
-16. 用 `env -u UCOV_ROLE UCOV_SPEC_FIFO=A/B/C` 挂载三个 FUSE，
+14. 启动 glusterd。
+15. 校验 volume；如果 `Status: Started` 但 brick 不齐，stop force 后重新
+    start force。
+16. 检查 ucov pool 和 server brick 的 `UCOV_ROLE=server`。
+17. 用 `env -u UCOV_ROLE UCOV_SPEC_FIFO=A/B/C` 挂载三个 FUSE，
     `attribute-timeout=0,entry-timeout=0`。
-17. 校验三个 mount 是同一个 volume。
-18. 校验每个 FUSE：
+18. 校验三个 mount 是同一个 volume。
+19. 校验每个 FUSE：
     - 自己的 `UCOV_SPEC_FIFO`
     - 没有 `UCOV_ROLE=server`
     - 16 个 SYSV client area
-19. 如果传了 `--seed-source`：
+20. 如果传了 `--seed-source`：
     - 铺 TOP
     - 铺 baseline
     - 校验 A/B/C 三视图一致
-20. 打印 fuzzer 应使用的 `--mounts`（三个 TOP）。
+21. 打印 fuzzer 应使用的 `--mounts`（三个 TOP）。
+
+`attribute-timeout`/`entry-timeout` 是 GlusterFS 用户态选项，不会出现在
+`findmnt` / `/proc/mounts`；不要用 `findmnt` 判断。
 
 ### 8.4 setup 不做什么
 
@@ -1003,6 +1010,8 @@ restore_glusterfs.sh
 | `cleanup refused ... test_dfs_fuzzer` | fuzzer `--mounts` 用了挂载根 | 改成三个 TOP |
 | FUSE 的 SYSV 不是 16 | FIFO 未消费/旧 mount/库不对 | 重跑 rebootstrap，确认 `UCOV_SPEC_FIFO` |
 | brick 没有 `UCOV_ROLE=server` | drop-in 未生效或 brick 不是 glusterd 启动 | `daemon-reload`，重启 glusterd，检查 brick 单位 |
+| `glusterfsd/brick/shd processes are still running` | volume 没先停，或 brick 没跟 glusterd 退出 | 新脚本会自动 `volume stop` + TERM/KILL；旧脚本手工 `systemctl start glusterd` -> `gluster volume stop <volume> force` -> `systemctl stop glusterd` -> `pkill -TERM/-KILL -x glusterfsd/glustershd` |
+| `TOP ... missing zero-timeout mount options` | `findmnt` 不显示 GlusterFS 用户态 timeout（旧版 setup 误报） | 更新 `setup_glusterfs.py`；不要用 findmnt 判断 |
 
 如果同时看到：
 
@@ -1022,6 +1031,7 @@ destr_fn: before unspec_area == NULL, shmid 0 ...
 [ ] EIFuzz 对齐 volume 参数已设置
 [ ] Horcrux libucov 已编译/替换，ldd 能看到
 [ ] glusterd unit 有 UCOV_ROLE=server
+[ ] pkill 可用（rebootstrap 清理残留 brick/shd）
 [ ] baseline 没有 shared/ 这一层
 [ ] /mnt/gfsA/B/C 是空目录或已正确挂载
 [ ] 没有提前放 test_dfs_fuzzer

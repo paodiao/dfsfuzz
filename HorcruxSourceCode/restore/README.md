@@ -300,7 +300,9 @@ sudo python3 restore/setup_glusterfs.py --rebootstrap \
 
 The setup script creates the FUSE mountpoints, remounts with
 `attribute-timeout=0,entry-timeout=0`, assigns the per-mount
-`UCOV_SPEC_FIFO`, and optionally seeds TOP/baseline.  It is intentionally
+`UCOV_SPEC_FIFO`, and optionally seeds TOP/baseline.  The timeout options
+are GlusterFS userspace options; `findmnt` / `/proc/mounts` do not expose
+them, so do not use findmnt to check them.  It is intentionally
 separate from `restore_glusterfs.sh`: a remount consumes the ucov spec
 FIFOs, so it must not happen during normal per-round restore.
 `setup_glusterfs.py --mounts` are the three FUSE mount roots
