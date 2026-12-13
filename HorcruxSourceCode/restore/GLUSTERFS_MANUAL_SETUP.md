@@ -88,7 +88,12 @@ restore_glusterfs.sh 负责“每轮清 TOP + rsync baseline”，不 remount。
 
 如果 volume 已经存在，跳过本节。
 
+`gluster volume create/start` 都通过 `glusterd`；先启动并确认：
+
 ```bash
+sudo systemctl enable --now glusterd
+sudo systemctl status glusterd --no-pager
+
 BRICK_HOST=$(hostname -I | awk '{print $1}')
 BRICK_ROOT=/root/horcrux-bricks
 
@@ -101,6 +106,22 @@ sudo gluster volume create horcrux-test-volume replica 3 \
 
 sudo gluster volume start horcrux-test-volume
 ```
+
+如果这里报：
+
+```text
+Connection failed. Please check if gluster daemon is operational.
+```
+
+先查 glusterd，不要先怀疑 volume/brick：
+
+```bash
+systemctl status glusterd --no-pager
+journalctl -u glusterd -n 100 --no-pager
+```
+
+常见原因是 glusterd 没启动，或 `setup_glusterfs.py --rebootstrap` 在
+`stop glusterd` 之后失败，把 glusterd 留在了 stopped。
 
 要求：
 
@@ -493,6 +514,14 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
 ```
 
 没有 `--seed-source` 时，setup **不会**创建 TOP 或填充 baseline。
+
+`--rebootstrap` 会先 `stop glusterd`；如果 setup 在 stop 之后失败，glusterd
+可能保持 stopped。重新跑 setup 或手动 create volume 前，先：
+
+```bash
+systemctl status glusterd --no-pager
+sudo systemctl start glusterd
+```
 
 ## 9. 手动铺 TOP
 
@@ -965,6 +994,7 @@ restore_glusterfs.sh
 |---|---|---|
 | `libucov ... missing UCOV_ROLE/UCOV_SPEC_FIFO` | 还是 EIFuzz 原版库 | 在 focal 环境重编并替换 |
 | `GLIBC_2.34 not found` | host 2.35 编的库放进 2.31 镜像 | 用 focal 容器/VM 重编 |
+| `Connection failed. Please check if gluster daemon is operational.` | glusterd 没启动，或 `setup --rebootstrap` 停掉后失败 | `systemctl status glusterd`；`systemctl start glusterd`；`journalctl -u glusterd -n 100 --no-pager` |
 | `required command not found in PATH: glusterfs` | PATH 缺少 `/usr/local/sbin` | `export PATH=/usr/local/sbin:$PATH` |
 | `mountpoint is not empty and is not mounted` | `/mnt/gfsA` 里有文件或提前建了 `test_dfs_fuzzer` | 清空本地目录或删除；只保留空挂载根 |
 | `seed source and baseline must be separate paths` | `--seed-source` 和 baseline 相同 | 用 `shared/` 或复制一份 seed |
@@ -974,9 +1004,20 @@ restore_glusterfs.sh
 | FUSE 的 SYSV 不是 16 | FIFO 未消费/旧 mount/库不对 | 重跑 rebootstrap，确认 `UCOV_SPEC_FIFO` |
 | brick 没有 `UCOV_ROLE=server` | drop-in 未生效或 brick 不是 glusterd 启动 | `daemon-reload`，重启 glusterd，检查 brick 单位 |
 
+如果同时看到：
+
+```text
+execvp hook
+destr_fn: before unspec_area == NULL, shmid 0 ...
+```
+
+那是 `libucov` 的调试输出，不是 glusterd 连接失败的原因；先查
+`glusterd` 状态和日志。
+
 ## 15. 启动前检查清单
 
 ```text
+[ ] 创建 volume 前 glusterd 已运行
 [ ] volume 存在、Replicate、1 x 3、3 brick Online
 [ ] EIFuzz 对齐 volume 参数已设置
 [ ] Horcrux libucov 已编译/替换，ldd 能看到
