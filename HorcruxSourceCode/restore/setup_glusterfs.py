@@ -293,12 +293,40 @@ def wait_no_fuse_clients(fifos: list[str], timeout: float = 30.0) -> None:
         "unmount them before re-bootstrapping the ucov pool")
 
 
-def wait_no_glusterfsd(timeout: float = 30.0) -> None:
+def wait_for_no_glusterfsd(timeout: float) -> bool:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         if not running_glusterfsd_pids():
-            return
-        time.sleep(1.0)
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+
+def stop_leftover_glusterfsd(wait_timeout: float = 30.0,
+                             term_timeout: float = 10.0,
+                             kill_timeout: float = 5.0) -> None:
+    if wait_for_no_glusterfsd(wait_timeout):
+        return
+    log("warning: glusterfsd/glustershd still running; sending TERM")
+    # glustershd may be an independent systemd unit; stop it first so it is
+    # not respawned while we signal the remaining processes.
+    try:
+        subprocess.run(
+            ["systemctl", "stop", "glustershd"],
+            check=False, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log("warning: systemctl stop glustershd failed: %s" % exc)
+    run(["pkill", "-TERM", "-x", "glustershd"], check=False)
+    run(["pkill", "-TERM", "-x", "glusterfsd"], check=False)
+    if wait_for_no_glusterfsd(term_timeout):
+        return
+    log("warning: glusterfsd/glustershd still running; sending KILL")
+    run(["pkill", "-KILL", "-x", "glustershd"], check=False)
+    run(["pkill", "-KILL", "-x", "glusterfsd"], check=False)
+    if wait_for_no_glusterfsd(kill_timeout):
+        return
     die("glusterfsd/brick/shd processes are still running; stop them "
         "before re-bootstrapping the ucov pool")
 
@@ -366,9 +394,40 @@ def validate_volume(volume: str) -> None:
 
 def ensure_volume_started(volume: str) -> None:
     info = volume_info(volume)
-    if re.search(r"^Status:\s*Started\s*$", info, re.MULTILINE):
+    started = bool(re.search(r"^Status:\s*Started\s*$", info, re.MULTILINE))
+    if not started:
+        run(["gluster", "volume", "start", volume, "force"])
         return
+    if wait_for_bricks(volume):
+        return
+    log("volume %s is started but not all bricks are online; restarting"
+        % volume)
+    run(["gluster", "volume", "stop", volume, "force"], check=False)
     run(["gluster", "volume", "start", volume, "force"])
+
+
+def stop_volume(volume: str) -> None:
+    if not is_service_active("glusterd"):
+        log("glusterd inactive; skip graceful volume stop")
+        return
+    log("stopping volume %s before glusterd" % volume)
+    try:
+        result = subprocess.run(
+            ["gluster", "volume", "stop", volume, "force"],
+            check=False, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log("warning: gluster volume stop failed: %s" % exc)
+        return
+    output = (result.stdout or "").strip()
+    if result.returncode == 0:
+        log("volume %s stopped" % volume)
+    elif ("not started" in output.lower() or
+          "not in started" in output.lower() or
+          "already stopped" in output.lower()):
+        log("volume %s already stopped" % volume)
+    else:
+        log("warning: gluster volume stop %s failed: %s" % (volume, output))
 
 
 def brick_pids(volume: str) -> list[int]:
@@ -387,6 +446,16 @@ def brick_pids(volume: str) -> list[int]:
     # Some GlusterFS versions print a different status table.  Fall back
     # to glusterfsd processes that carry a brick name, not the shd.
     return running_brick_pids()
+
+
+def wait_for_bricks(volume: str, timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if len(set(brick_pids(volume))) == 3:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
 
 def check_server_ucov(volume: str) -> None:
@@ -474,11 +543,9 @@ def verify_mounts(mounts: list[str], volume: str) -> None:
         if info["fstype"] not in GLUSTER_FSTYPES:
             die("TOP %s is not a GlusterFS mount (fstype=%s)" %
                 (mount, info["fstype"]))
-        options = info["options"].split(",")
-        if "attribute-timeout=0" not in options or \
-                "entry-timeout=0" not in options:
-            die("TOP %s is missing zero-timeout mount options: %s" %
-                (mount, info["options"]))
+        # attribute-timeout/entry-timeout are GlusterFS userspace mount
+        # options.  They are consumed by mount.glusterfs and are not exposed
+        # by findmnt or /proc/mounts, so do not require them here.
         current_volume = source_volume(info["source"])
         if first_volume is None:
             first_volume = current_volume
@@ -731,6 +798,7 @@ def main(argv: list[str] | None = None) -> int:
     require_command("pgrep")
     if args.rebootstrap:
         require_command("python3")
+        require_command("pkill")
 
     if not args.server:
         info = findmnt_info(args.mounts[0])
@@ -762,9 +830,10 @@ def main(argv: list[str] | None = None) -> int:
         for mount in args.mounts:
             unmount_glusterfs(mount)
         wait_no_fuse_clients(args.fifos)
+        stop_volume(args.volume)
         run(["systemctl", "stop", "glusterd"])
         wait_service("glusterd", active=False)
-        wait_no_glusterfsd()
+        stop_leftover_glusterfsd()
         bootstrap_cmd = ["python3", bootstrap, "--spec-fifos"]
         bootstrap_cmd.extend(args.fifos)
         if args.reset_ucov:

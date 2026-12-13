@@ -24,7 +24,8 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 "target": path,
                 "fstype": "fuse.glusterfs",
                 "source": "192.168.0.59:/horcrux-test-volume",
-                "options": "rw,attribute-timeout=0,entry-timeout=0",
+                "options": ("rw,relatime,user_id=0,group_id=0,"
+                            "default_permissions,allow_other,max_read=131072"),
             }
             for path in ("/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC")
         }
@@ -33,12 +34,27 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 mock.patch.object(setup, "log"):
             setup.verify_mounts(list(infos), "horcrux-test-volume")
 
-    def test_verify_mounts_rejects_missing_zero_timeouts(self):
+    def test_verify_mounts_accepts_userspace_timeout_options(self):
         infos = {
             path: {
                 "target": path,
                 "fstype": "fuse.glusterfs",
                 "source": "192.168.0.59:/horcrux-test-volume",
+                "options": "rw",
+            }
+            for path in ("/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC")
+        }
+        with mock.patch.object(
+                setup, "findmnt_info", side_effect=lambda path: infos[path]), \
+                mock.patch.object(setup, "log"):
+            setup.verify_mounts(list(infos), "horcrux-test-volume")
+
+    def test_verify_mounts_rejects_wrong_volume(self):
+        infos = {
+            path: {
+                "target": path,
+                "fstype": "fuse.glusterfs",
+                "source": "192.168.0.59:/other-volume",
                 "options": "rw",
             }
             for path in ("/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC")
@@ -246,6 +262,105 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     setup.validate_volume("horcrux-test-volume")
 
+    def test_stop_volume_skips_inactive_glusterd(self):
+        with mock.patch.object(setup, "is_service_active",
+                               return_value=False), \
+                mock.patch.object(setup.subprocess, "run") as run, \
+                mock.patch.object(setup, "log"):
+            setup.stop_volume("horcrux-test-volume")
+        run.assert_not_called()
+
+    def test_stop_volume_accepts_already_stopped(self):
+        result = mock.Mock(
+            returncode=1,
+            stdout="volume horcrux-test-volume is not started")
+        logs = []
+        with mock.patch.object(setup, "is_service_active",
+                               return_value=True), \
+                mock.patch.object(setup.subprocess, "run",
+                                  return_value=result), \
+                mock.patch.object(setup, "log", side_effect=logs.append):
+            setup.stop_volume("horcrux-test-volume")
+        self.assertTrue(any("already stopped" in line for line in logs))
+
+    def test_stop_leftover_glusterfsd_terms_then_returns(self):
+        with mock.patch.object(
+                setup, "wait_for_no_glusterfsd",
+                side_effect=[False, True]), \
+                mock.patch.object(setup.subprocess, "run"), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            setup.stop_leftover_glusterfsd()
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["pkill", "-TERM", "-x", "glustershd"], calls)
+        self.assertIn(["pkill", "-TERM", "-x", "glusterfsd"], calls)
+        self.assertFalse(any("-KILL" in call for call in calls))
+
+    def test_stop_leftover_glusterfsd_kills_after_term(self):
+        with mock.patch.object(
+                setup, "wait_for_no_glusterfsd",
+                side_effect=[False, False, True]), \
+                mock.patch.object(setup.subprocess, "run"), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            setup.stop_leftover_glusterfsd()
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["pkill", "-KILL", "-x", "glustershd"], calls)
+        self.assertIn(["pkill", "-KILL", "-x", "glusterfsd"], calls)
+
+    def test_stop_leftover_glusterfsd_dies_if_still_running(self):
+        with mock.patch.object(
+                setup, "wait_for_no_glusterfsd",
+                side_effect=[False, False, False]), \
+                mock.patch.object(setup.subprocess, "run"), \
+                mock.patch.object(setup, "run"), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.stop_leftover_glusterfsd()
+
+    def test_ensure_volume_started_noop_when_started_with_three_bricks(self):
+        info = "\n".join([
+            "Volume Name: horcrux-test-volume",
+            "Status: Started",
+        ])
+        with mock.patch.object(setup, "volume_info", return_value=info), \
+                mock.patch.object(setup, "wait_for_bricks",
+                                  return_value=True), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            setup.ensure_volume_started("horcrux-test-volume")
+        run.assert_not_called()
+
+    def test_ensure_volume_started_restarts_when_bricks_missing(self):
+        info = "\n".join([
+            "Volume Name: horcrux-test-volume",
+            "Status: Started",
+        ])
+        with mock.patch.object(setup, "volume_info", return_value=info), \
+                mock.patch.object(setup, "wait_for_bricks",
+                                  return_value=False), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            setup.ensure_volume_started("horcrux-test-volume")
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["gluster", "volume", "stop",
+                       "horcrux-test-volume", "force"], calls)
+        self.assertIn(["gluster", "volume", "start",
+                       "horcrux-test-volume", "force"], calls)
+
+    def test_ensure_volume_started_starts_when_stopped(self):
+        info = "\n".join([
+            "Volume Name: horcrux-test-volume",
+            "Status: Stopped",
+        ])
+        with mock.patch.object(setup, "volume_info", return_value=info), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            setup.ensure_volume_started("horcrux-test-volume")
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(calls, [["gluster", "volume", "start",
+                                  "horcrux-test-volume", "force"]])
+
     def test_command_path_does_not_search_fallback_dirs(self):
         fake_foo = os.path.join("/tmp/fake", "foo")
         fallback_bar = os.path.join("/usr/local/sbin", "bar")
@@ -415,7 +530,7 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(setup, "run"))
             stack.enter_context(mock.patch.object(setup, "wait_service"))
             stack.enter_context(
-                mock.patch.object(setup, "wait_no_glusterfsd"))
+                mock.patch.object(setup, "stop_leftover_glusterfsd"))
             stack.enter_context(
                 mock.patch.object(setup, "validate_volume"))
             stack.enter_context(
