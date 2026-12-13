@@ -16,6 +16,7 @@ from feedback.callrecorder import CallRecorder
 from feedback.fs_md import project_fs_md, testdir_ino
 from feedback.kcov import KCOV_ENTRIES, KcovSampler
 from feedback.servercov import ServerCovDaemon
+from feedback.report import COVERAGE_HEADER, DAG_HEADER, append_csv
 from feedback.session import FeedbackSession
 from feedback.state import (StateError, append_record, ensure_meta,
                             load_state, repair_trailing_partial, state_path)
@@ -23,7 +24,8 @@ from feedback.tracer import TraceDaemon
 from feedback.ucov import (AREA_BYTES, CLIENT_AREAS, MAX_PCS, SERVER_AREAS,
                            UcovClient, UcovServer, load_pool)
 from config import parse_args
-from dfsFuzzer import _client_index_from_tid, _run_processes
+from dfsFuzzer import (_client_index_from_tid, _load_consistency_signatures,
+                       _open_run_csv, _resume_progress, _run_processes)
 from oracle_generic import FileMeta, snapshot
 from unittest import mock
 
@@ -1453,6 +1455,292 @@ class FeedbackResumeTest(unittest.TestCase):
             self.assertEqual(state.dag_vertices_total, 2)
             session.close()
 
+    def test_state_reconstructs_replay_rows(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            ensure_meta(path, "nfs", [root])
+            append_record(path, {"type": "coverage", "round": 2,
+                                 "cli": [1, 2], "srv": [5],
+                                 "cli_pcs": 4, "srv_pcs": 1})
+            append_record(path, {"type": "coverage", "round": 4,
+                                 "cli": [2, 3], "srv": [],
+                                 "cli_pcs": 2, "srv_pcs": 0})
+            append_record(path, {"type": "dag", "round": 5,
+                                 "pair_hashes": [10, 11], "sched_bit": 7,
+                                 "events": 3, "vertices": 2, "hb": 1,
+                                 "cc": 1, "semantics": "monarch-back"})
+            append_record(path, {"type": "dag", "round": 6,
+                                 "pair_hashes": [11, 12], "sched_bit": 7,
+                                 "events": 1, "vertices": 1, "hb": 1,
+                                 "cc": 0, "semantics": "monarch-back"})
+            state = load_state(path, dfs_type="nfs", mounts=[root])
+            self.assertEqual(state.coverage_rows, [
+                [2, 2, 2, 1, 1, 4, 1],
+                [4, 1, 3, 0, 1, 2, 0],
+            ])
+            self.assertEqual(state.dag_rows, [
+                [5, "monarch-back", 3, 2, 1, 1, "10,11", 2, 2, 1, 1],
+                [6, "monarch-back", 1, 1, 1, 0, "10,11,12", 1, 3, 0, 1],
+            ])
+            self.assertEqual(state.next_round, 7)
+            self.assertEqual(state.dag_vertices_total, 3)
+
+    def test_resume_replays_journal_rows_missing_from_csv(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            ensure_meta(path, "nfs", [root])
+            append_record(path, {"type": "round", "round": 3})
+            append_record(path, {"type": "coverage", "round": 3,
+                                 "cli": [1, 2], "srv": [5],
+                                 "cli_pcs": 2, "srv_pcs": 1})
+            append_record(path, {"type": "coverage", "round": 4,
+                                 "cli": [2, 3], "srv": [],
+                                 "cli_pcs": 2, "srv_pcs": 0})
+            append_record(path, {"type": "dag", "round": 3,
+                                 "pair_hashes": [10, 11], "sched_bit": 7,
+                                 "events": 2, "vertices": 2, "hb": 1,
+                                 "cc": 1, "semantics": "monarch-back"})
+            append_record(path, {"type": "dag", "round": 4,
+                                 "pair_hashes": [11, 12], "events": 1,
+                                 "vertices": 1, "hb": 1, "cc": 0,
+                                 "semantics": "monarch-back"})
+            append_csv(os.path.join(root, "coverage.csv"),
+                       COVERAGE_HEADER, [3, 2, 2, 1, 1, 2, 1])
+            append_csv(os.path.join(root, "dag.csv"), DAG_HEADER,
+                       [3, "monarch-back", 2, 2, 1, 1, "10,11",
+                        2, 2, 1, 1])
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                resume_feedback=True, trace_drain_ms=0)
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([row["iteration"] for row in rows], ["3", "4"])
+            self.assertEqual(rows[1]["cli_new"], "1")
+            self.assertEqual(rows[1]["cli_total"], "3")
+            self.assertEqual(rows[1]["srv_new"], "0")
+            self.assertEqual(rows[1]["srv_total"], "1")
+            self.assertEqual(rows[1]["cli_pcs"], "2")
+            with open(os.path.join(root, "dag.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([row["iteration"] for row in rows], ["3", "4"])
+            self.assertEqual(rows[1]["pair_hashes"], "10,11,12")
+            self.assertEqual(rows[1]["pair_hashes_new"], "1")
+            self.assertEqual(rows[1]["pair_hashes_total"], "3")
+            self.assertEqual(rows[1]["sched_new"], "0")
+            self.assertEqual(rows[1]["sched_total"], "1")
+            self.assertEqual(session.summary()["coverage_cli_total"], 3)
+            self.assertEqual(session.summary()["dag_pair_hashes_total"], 3)
+            session.close()
+
+    def test_resume_rejects_csv_ahead_of_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            ensure_meta(path, "nfs", [root])
+            append_record(path, {"type": "coverage", "round": 2,
+                                 "cli": [1], "srv": [],
+                                 "cli_pcs": 1, "srv_pcs": 0})
+            append_csv(os.path.join(root, "coverage.csv"),
+                       COVERAGE_HEADER, [3, 1, 1, 0, 0, 1, 0])
+            with self.assertRaises(StateError):
+                FeedbackSession(root, "nfs", [root], enabled=True,
+                                resume_feedback=True, trace_drain_ms=0)
+
+    def test_resume_repairs_out_of_order_csv_replay(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            ensure_meta(path, "nfs", [root])
+            for round_id, cli in ((2, [1]), (3, [2]), (4, [3])):
+                append_record(path, {"type": "coverage", "round": round_id,
+                                     "cli": cli, "srv": [],
+                                     "cli_pcs": 1, "srv_pcs": 0})
+            append_csv(os.path.join(root, "coverage.csv"),
+                       COVERAGE_HEADER, [2, 1, 1, 0, 0, 1, 0])
+            append_csv(os.path.join(root, "coverage.csv"),
+                       COVERAGE_HEADER, [4, 1, 3, 0, 0, 1, 0])
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                resume_feedback=True, trace_drain_ms=0)
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([row["iteration"] for row in rows],
+                             ["2", "3", "4"])
+            self.assertEqual([row["cli_total"] for row in rows],
+                             ["1", "2", "3"])
+            self.assertEqual(session.summary()["coverage_cli_total"], 3)
+            session.close()
+
+    def test_resume_repairs_truncated_csv_tail(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            ensure_meta(path, "nfs", [root])
+            append_record(path, {"type": "coverage", "round": 2,
+                                 "cli": [1, 2], "srv": [],
+                                 "cli_pcs": 2, "srv_pcs": 0})
+            with open(os.path.join(root, "coverage.csv"), "w",
+                      encoding="utf-8", newline="") as handle:
+                handle.write(",".join(COVERAGE_HEADER) + "\n")
+                handle.write("2,1")
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                resume_feedback=True, trace_drain_ms=0)
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["iteration"], "2")
+            self.assertEqual(rows[0]["cli_new"], "2")
+            self.assertEqual(rows[0]["cli_total"], "2")
+            session.close()
+
+    def test_resume_rejects_orphaned_malformed_csv_row(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            ensure_meta(path, "nfs", [root])
+            append_record(path, {"type": "coverage", "round": 2,
+                                 "cli": [1], "srv": [],
+                                 "cli_pcs": 1, "srv_pcs": 0})
+            with open(os.path.join(root, "coverage.csv"), "w",
+                      encoding="utf-8", newline="") as handle:
+                handle.write(",".join(COVERAGE_HEADER) + "\n")
+                handle.write("3,1")
+            with self.assertRaises(StateError):
+                FeedbackSession(root, "nfs", [root], enabled=True,
+                                resume_feedback=True, trace_drain_ms=0)
+
+    def test_state_rejects_duplicate_dag_round(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            ensure_meta(path, "nfs", [root])
+            record = {"type": "dag", "round": 3, "pair_hashes": [1],
+                      "events": 1, "vertices": 1, "hb": 0, "cc": 0}
+            append_record(path, record)
+            append_record(path, record)
+            with self.assertRaises(StateError):
+                load_state(path, dfs_type="nfs", mounts=[root])
+
+    def test_state_ignores_truncated_utf8_tail(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self._write_state(root)
+            with open(path, "ab") as handle:
+                handle.write(b'{"type":"coverage","round":8,"cli":["\xff')
+            state = load_state(path, dfs_type="nfs", mounts=[root])
+            self.assertEqual(state.next_round, 8)
+            self.assertEqual(state.coverage_cli, {1, 2})
+
+    def test_coverage_state_failure_skips_csv_and_memory(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            session.round_id = 2
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"source": "kcov",
+                                         "pcs": [1, 2]}) + "\n")
+            with mock.patch("feedback.session.append_record",
+                            side_effect=OSError("state down")):
+                self.assertFalse(session._finish_coverage(final_dir))
+            self.assertFalse(os.path.exists(
+                os.path.join(root, "coverage.csv")))
+            self.assertEqual(session.coverage_seen, set())
+            session.close()
+
+    def test_dag_state_failure_skips_csv_and_memory(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True, dag_bin="fake-dag",
+                trace_drain_ms=0)
+            session.round_id = 2
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+
+            def fake_run(args, **kwargs):
+                with open(args[2], "w", encoding="utf-8") as handle:
+                    json.dump({"pair_hashes": [10, 11], "sched_bit": 7,
+                               "events": 1, "vertices": 2, "hb_pairs": 1,
+                               "cc_pairs": 1}, handle)
+
+            with mock.patch("feedback.session.subprocess.run",
+                            side_effect=fake_run), \
+                    mock.patch("feedback.session.append_record",
+                               side_effect=OSError("state down")):
+                self.assertFalse(session._finish_dag(final_dir))
+            self.assertFalse(os.path.exists(os.path.join(root, "dag.csv")))
+            self.assertEqual(session.pair_seen, set())
+            self.assertEqual(session.dag_vertices_total, 0)
+            session.close()
+
+    def test_coverage_csv_failure_is_replayed_on_resume(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            session.round_id = 2
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"source": "kcov",
+                                         "pcs": [1, 2]}) + "\n")
+            with mock.patch("feedback.session.append_csv",
+                            side_effect=OSError("csv down")):
+                self.assertFalse(session._finish_coverage(final_dir))
+            self.assertEqual(session.coverage_seen, {1, 2})
+            self.assertFalse(os.path.exists(
+                os.path.join(root, "coverage.csv")))
+            session.close()
+            resumed = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                resume_feedback=True, trace_drain_ms=0)
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["iteration"], "2")
+            self.assertEqual(rows[0]["cli_new"], "2")
+            resumed.close()
+
+    def test_dag_csv_failure_is_replayed_on_resume(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True, dag_bin="fake-dag",
+                trace_drain_ms=0)
+            session.round_id = 2
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+
+            def fake_run(args, **kwargs):
+                with open(args[2], "w", encoding="utf-8") as handle:
+                    json.dump({"pair_hashes": [10, 11], "sched_bit": 7,
+                               "events": 1, "vertices": 2, "hb_pairs": 1,
+                               "cc_pairs": 1}, handle)
+
+            with mock.patch("feedback.session.subprocess.run",
+                            side_effect=fake_run), \
+                    mock.patch("feedback.session.append_csv",
+                               side_effect=OSError("csv down")):
+                self.assertFalse(session._finish_dag(final_dir))
+            self.assertEqual(session.pair_seen, {10, 11})
+            self.assertFalse(os.path.exists(os.path.join(root, "dag.csv")))
+            session.close()
+            resumed = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                resume_feedback=True, trace_drain_ms=0)
+            with open(os.path.join(root, "dag.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["iteration"], "2")
+            self.assertEqual(rows[0]["pair_hashes"], "10,11")
+            self.assertEqual(rows[0]["pair_hashes_new"], "2")
+            self.assertEqual(rows[0]["pair_hashes_total"], "2")
+            self.assertEqual(rows[0]["sched_new"], "1")
+            self.assertEqual(rows[0]["sched_total"], "1")
+            resumed.close()
+
     def test_resume_requires_collect_feedback(self):
         with self.assertRaises(SystemExit), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -1464,6 +1752,45 @@ class FeedbackResumeTest(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             parse_args(["--mounts", "/tmp", "--resume-feedback",
                         "--collect-feedback", "--dry-run"])
+
+
+class FuzzerResumeHelpersTest(unittest.TestCase):
+    def test_resume_progress_uses_session_counters(self):
+        feedback_session = SimpleNamespace(
+            next_round=8, resume_executed=6, resume_bugs=2)
+        self.assertEqual(_resume_progress(feedback_session), (7, 6, 2))
+
+    def test_open_run_csv_appends_only_when_resuming(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "consistency.csv")
+            header = "iteration,message\n"
+            with _open_run_csv(path, header, False) as handle:
+                handle.write("1,first\n")
+            with _open_run_csv(path, header, True) as handle:
+                handle.write("2,second\n")
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(
+                    handle.read(), header + "1,first\n2,second\n")
+            with _open_run_csv(path, header, False) as handle:
+                handle.write("3,third\n")
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), header + "3,third\n")
+
+    def test_load_consistency_signatures(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "consistency.csv")
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                handle.write("iteration,result,bug_id,signature\n")
+                handle.write("1,bug,0,abc\n")
+                handle.write("2,ok,,\n")
+            self.assertEqual(_load_consistency_signatures(path), {"abc"})
+            self.assertEqual(
+                _load_consistency_signatures(os.path.join(root, "missing")),
+                set())
+            with open(path, "wb") as handle:
+                handle.write(b"iteration,result,bug_id,signature\n")
+                handle.write(b"1,bug,0,abc\n2,\xff,,\n")
+            self.assertEqual(_load_consistency_signatures(path), {"abc"})
 
 
 class AttributionTest(unittest.TestCase):

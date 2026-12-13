@@ -619,6 +619,11 @@ coverage/DAG 累计统计、round 编号和 `manager.log` 的 executed/bugs，�
 command map、RNG、corpus 或搜索轨迹。`--feedback-keep summary` 删除 raw
 round 后仍然可以 resume。
 
+journal 先于 `coverage.csv`/`dag.csv` 落盘；如果崩溃发生在两者之间，resume
+会自动补写缺失的 CSV 行。已有 `feedback_state.jsonl` 时如果不加
+`--resume-feedback`，fuzzer 会拒绝启动；新 campaign 请换新的 `--run-dir`。
+resume 后 `--max-iterations` 按累计绝对轮数计算。
+
 ## 12. Feedback 模式
 
 ### 12.1 最小 ucov smoke

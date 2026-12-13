@@ -7,6 +7,7 @@ diagnostic instead of aborting the fuzzer.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import shutil
@@ -22,7 +23,7 @@ from .fs_md import project_fs_md, testdir_ino, write_fs_md_json
 from .tracer import TraceDaemon
 from .servercov import ServerCovDaemon
 from .ucov import UcovClientPool, UcovServer
-from .state import (append_record, ensure_meta, load_state,
+from .state import (StateError, append_record, ensure_meta, load_state,
                     repair_trailing_partial, state_path)
 from .report import (
     COVERAGE_HEADER,
@@ -159,6 +160,9 @@ class FeedbackSession:
             self.next_round = state.next_round
             self.resume_executed = state.executed
             self.resume_bugs = state.bugs
+            self._replay_state_csv("coverage.csv", COVERAGE_HEADER,
+                                   state.coverage_rows)
+            self._replay_state_csv("dag.csv", DAG_HEADER, state.dag_rows)
         elif self.enabled and os.path.exists(self.state_path):
             raise RuntimeError(
                 "feedback state already exists at %s; use "
@@ -189,18 +193,152 @@ class FeedbackSession:
     # ------------------------------------------------------------------
     # stats / manager.log
     # ------------------------------------------------------------------
-    def _append_state(self, record: Dict[str, object]) -> None:
+    def _append_state(self, record: Dict[str, object]) -> bool:
         if not self.enabled:
-            return
+            return True
         try:
             ensure_meta(self.state_path, self.dfs_type, self.mounts)
             append_record(self.state_path, record)
+            return True
         except Exception as exc:
+            try:
+                repair_trailing_partial(self.state_path)
+            except Exception as repair_exc:
+                self._diag_exc("feedback state repair", repair_exc)
             self._diag_exc("feedback state append", exc)
             if not self._state_warned:
                 self._state_warned = True
                 if self.warn:
                     self.warn("feedback state append failed: %s" % exc)
+            return False
+
+    def _scan_csv(self, path: str, header: Sequence[str]):
+        iterations = set()
+        malformed = []
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as handle:
+                reader = csv.reader(handle)
+                first = next(reader, None)
+                if first is None:
+                    return iterations, malformed
+                if list(first) != list(header):
+                    raise StateError(
+                        "feedback CSV header does not match %s" % path)
+                for lineno, row in enumerate(reader, 2):
+                    if not row:
+                        continue
+                    try:
+                        iteration = int(row[0])
+                    except (TypeError, ValueError) as exc:
+                        raise StateError(
+                            "invalid iteration in %s:%d: %r" %
+                            (path, lineno, row[0])) from exc
+                    if len(row) != len(header):
+                        malformed.append((iteration, lineno))
+                        continue
+                    iterations.add(iteration)
+        except FileNotFoundError:
+            return iterations, malformed
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
+            raise StateError(
+                "cannot read feedback CSV %s: %s" % (path, exc))
+        return iterations, malformed
+
+    def _replay_state_csv(self, name: str, header: Sequence[str],
+                          rows: Sequence[Sequence[object]]) -> None:
+        """Append or repair CSV rows that the journal committed before a crash."""
+        if not rows:
+            return
+        path = os.path.join(self.run_dir, name)
+        existing, malformed = self._scan_csv(path, header)
+        by_round: Dict[int, List[object]] = {}
+        for row in rows:
+            by_round[int(row[0])] = list(row)
+        newest = max(by_round)
+        ahead = sorted(iteration for iteration in existing
+                       if iteration > newest)
+        if ahead:
+            raise StateError(
+                "%s has iterations newer than feedback state: %s" %
+                (name, ", ".join(str(value) for value in ahead[:5])))
+        orphaned = sorted(iteration for iteration, _ in malformed
+                          if iteration not in by_round)
+        if orphaned:
+            raise StateError(
+                "%s has malformed rows for iterations %s without a "
+                "feedback state row" % (
+                    name, ", ".join(str(value) for value in orphaned[:5])))
+        pending = {iteration: row for iteration, row in by_round.items()
+                   if iteration not in existing}
+        if not pending and not malformed:
+            return
+        highest = max(existing) if existing else 0
+        ordered = sorted(pending)
+        if not malformed and all(iteration > highest
+                                 for iteration in ordered):
+            try:
+                for iteration in ordered:
+                    append_csv(path, header, pending[iteration])
+            except Exception as exc:
+                raise StateError(
+                    "cannot replay feedback CSV %s: %s" % (path, exc))
+            return
+        self._rewrite_csv_with_missing(path, header, pending)
+
+    def _rewrite_csv_with_missing(self, path: str, header: Sequence[str],
+                                  missing: Mapping[int, Sequence[object]]) -> None:
+        """Rewrite a CSV when journal rows fall before its current tail."""
+        rows: Dict[int, List[str]] = {}
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as handle:
+                reader = csv.reader(handle)
+                first = next(reader, None)
+                if first is not None and list(first) != list(header):
+                    raise StateError(
+                        "feedback CSV header does not match %s" % path)
+                for raw in reader:
+                    if not raw:
+                        continue
+                    try:
+                        iteration = int(raw[0])
+                    except (TypeError, ValueError) as exc:
+                        raise StateError(
+                            "invalid iteration in %s: %r" %
+                            (path, raw[0])) from exc
+                    if len(raw) != len(header):
+                        if iteration in missing:
+                            continue
+                        raise StateError(
+                            "malformed CSV row for iteration %d in %s" %
+                            (iteration, path))
+                    if iteration in rows:
+                        raise StateError(
+                            "duplicate iteration %d in %s" % (iteration, path))
+                    rows[iteration] = list(raw)
+        except FileNotFoundError:
+            rows = {}
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
+            raise StateError(
+                "cannot read feedback CSV %s: %s" % (path, exc))
+        rows.update({iteration: list(row)
+                     for iteration, row in missing.items()})
+        tmp_path = path + ".replay.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(header)
+                for iteration in sorted(rows):
+                    writer.writerow(rows[iteration])
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except Exception as exc:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise StateError(
+                "cannot repair feedback CSV %s: %s" % (path, exc))
 
     def set_progress(self, iterations: int, bugs: int) -> None:
         with self._stats_lock:
@@ -868,6 +1006,9 @@ class FeedbackSession:
                     if not isinstance(pcs, (list, tuple)):
                         raise TypeError("pcs is not a list")
                     values = [int(v) for v in pcs]
+                    if any(value < 0 or value > 0xFFFFFFFFFFFFFFFF
+                           for value in values):
+                        raise ValueError("pcs contains an out-of-range value")
                 except (TypeError, ValueError) as exc:
                     # Match EIFuzz/Monarch: a missing or malformed client
                     # sample contributes no coverage, but does not invalidate
@@ -888,6 +1029,20 @@ class FeedbackSession:
         server_total = len(self.server_seen | server_pcs)
         new_cli = sorted(client_pcs - self.coverage_seen)
         new_srv = sorted(server_pcs - self.server_seen)
+        # The journal is authoritative: commit it before the CSV so a crash
+        # between the two can replay the missing CSV row on resume.
+        if not self._append_state({
+                "type": "coverage",
+                "round": self.round_id,
+                "cli": new_cli,
+                "srv": new_srv,
+                "cli_pcs": client_count,
+                "srv_pcs": server_count,
+        }):
+            return False
+        with self._stats_lock:
+            self.coverage_seen.update(client_pcs)
+            self.server_seen.update(server_pcs)
         try:
             append_csv(
                 os.path.join(self.run_dir, "coverage.csv"),
@@ -900,15 +1055,6 @@ class FeedbackSession:
         except Exception as exc:
             self._diag_exc("finish_coverage append_csv", exc)
             return False
-        with self._stats_lock:
-            self.coverage_seen.update(client_pcs)
-            self.server_seen.update(server_pcs)
-        self._append_state({
-            "type": "coverage",
-            "round": self.round_id,
-            "cli": new_cli,
-            "srv": new_srv,
-        })
         return True
 
     def _finish_dag(self, final_dir: str) -> bool:
@@ -952,8 +1098,10 @@ class FeedbackSession:
             return False
         hashes: List[int] = []
         for value in raw_hashes:
-            if isinstance(value, bool) or not isinstance(value, int):
-                self.diags.append("dag pair_hashes contains a non-integer")
+            if (isinstance(value, bool) or not isinstance(value, int) or
+                    value < 0 or value > 0xFFFFFFFF):
+                self.diags.append(
+                    "dag pair_hashes contains an invalid value")
                 return False
             hashes.append(value)
         raw_sched = dag.get("sched_bit", 0)
@@ -985,6 +1133,33 @@ class FeedbackSession:
         vertices_count = int_field("vertices")
         hb_count = int_field("hb_pairs")
         cc_count = int_field("cc_pairs")
+        if min(events_count, vertices_count, hb_count, cc_count) < 0:
+            self.diags.append("dag helper returned a negative count")
+            return False
+        # Commit the journal row before the CSV.  A crash between the two is
+        # repaired by _replay_state_csv() on the next resume.
+        state_record = {
+            "type": "dag",
+            "round": self.round_id,
+            "pair_hashes": sorted(new_hash_set),
+            "events": events_count,
+            "vertices": vertices_count,
+            "hb": hb_count,
+            "cc": cc_count,
+            "semantics": semantics,
+        }
+        if sched_new:
+            state_record["sched_bit"] = sched_bit
+        if not self._append_state(state_record):
+            return False
+        with self._stats_lock:
+            self.dag_semantics = semantics
+            self.dag_vertices_total += vertices_count
+            self.dag_hb_total += hb_count
+            self.dag_cc_total += cc_count
+            self.pair_seen.update(hash_set)
+            if sched_new:
+                self.sched_seen.add(sched_bit)
         try:
             append_csv(
                 os.path.join(self.run_dir, "dag.csv"),
@@ -1006,26 +1181,6 @@ class FeedbackSession:
         except Exception as exc:
             self._diag_exc("finish_dag append_csv", exc)
             return False
-        with self._stats_lock:
-            self.dag_semantics = semantics
-            self.dag_vertices_total += vertices_count
-            self.dag_hb_total += hb_count
-            self.dag_cc_total += cc_count
-            self.pair_seen.update(hash_set)
-            if sched_new:
-                self.sched_seen.add(sched_bit)
-        state_record = {
-            "type": "dag",
-            "round": self.round_id,
-            "pair_hashes": sorted(new_hash_set),
-            "vertices": vertices_count,
-            "hb": hb_count,
-            "cc": cc_count,
-            "semantics": semantics,
-        }
-        if sched_new:
-            state_record["sched_bit"] = sched_bit
-        self._append_state(state_record)
         diag = dag.get("diag")
         if not isinstance(diag, dict):
             diag = {}

@@ -1292,13 +1292,31 @@ manager.log（feedback 根目录；默认与 run_dir 相同）:
 dagPairs 4567, dagSched 89, dagVertices 456, dagHB 789, dagCC 321, bugs 4
 ```
 
-`feedback_state.jsonl` 记录成功反馈轮的**新增** PC / pair hash / sched bit
-以及 round/progress 计数，加载时做 union。它独立于 raw round，所以
-`--feedback-keep summary` 删除 raw 后仍然可以 resume。崩溃重启时复用同一个
-`--feedback-dir`（未设置时就是 `--run-dir`）并加 `--resume-feedback`；
-fuzzer 从 `next_round` 继续，`coverage.csv`/`dag.csv` 的 iteration 继续，
-`manager.log` 的 `executed`/`bugs` 也继续累计。resume 只恢复反馈统计，不恢复
-command map、RNG、corpus 或搜索轨迹；崩溃后仍需先恢复 mount/TOP/ucov。
+`feedback_state.jsonl` 记录成功反馈轮的**新增** PC / pair hash / sched bit、
+round/progress 计数、DAG 累计值，以及重建 `coverage.csv`/`dag.csv` 所需的
+每轮样本数（`cli_pcs`/`srv_pcs`/`events`）。它独立于 raw round，所以
+`--feedback-keep summary` 删除 raw 后仍然可以 resume。
+
+提交顺序是 **state -> CSV**：state 先落盘，CSV 后写。如果崩溃发生在两者之间，
+下次 resume 会根据 journal 中比 CSV 新的行自动补写缺失的 CSV 行；缺失行位于
+CSV 中间时按 iteration 排序原子重写 CSV。CSV 中出现 state 还没有的更高
+iteration 时，resume 直接报错，不会静默混入无法由累计状态解释的行。损坏或被
+截断的 UTF-8 尾行按 partial append 处理，不会让 resume 变成 traceback。
+
+崩溃重启时复用同一个 `--feedback-dir`（未设置时就是 `--run-dir`）并加
+`--resume-feedback`；fuzzer 从 `next_round` 继续，`coverage.csv`/`dag.csv`
+的 iteration 继续，`manager.log` 的 `executed`/`bugs` 也继续累计。已有
+`feedback_state.jsonl` 但未传 `--resume-feedback` 时拒绝启动，避免新旧 run
+混写；新 campaign 请换新目录。resume 后 `--max-iterations` 是**累计绝对
+轮数**，不是本次重启后的额外轮数。resume 只恢复反馈统计，不恢复 command
+map、RNG、corpus 或搜索轨迹；崩溃后仍需先恢复 mount/TOP/ucov。
+
+重放 `dag.csv` 时，`pair_hashes` 列由 journal 的 distinct 集合重建；原始
+helper 输出中因 32-bit 截断产生的重复 hash 会被合并，`pair_hashes_new/total`
+和 summary 的累计值不受影响。
+
+`feedback_state.jsonl` 是 append-only journal，没有 compaction；长时间运行会
+持续增长，归档时连同 feedback 根目录一起保留即可。
 
 `manager.log` 由 `FeedbackSession` 的后台线程按
 `--feedback-stats-interval-sec`（默认 10 秒）追加累计统计，是 EIFuzz

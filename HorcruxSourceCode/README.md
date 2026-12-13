@@ -250,13 +250,19 @@ Each run creates ``runs/<dfs>_<timestamp>_<seed>/``:
   ``driver.log`` and recorded in ``feedback_diags.jsonl`` at close.
   Feedback also appends ``feedback_state.jsonl`` in the feedback root.  It
   stores the distinct client/server PCs, DAG pair hashes, schedule bits,
-  round/progress counters and cumulative DAG totals.  After a crash, start
-  with the same ``--run-dir``/``--feedback-dir`` plus ``--resume-feedback``
-  (which requires ``--collect-feedback``) to continue the cumulative
-  coverage/DAG counters and CSV iteration numbers.  State is retained even
-  with ``--feedback-keep summary``.  This resumes statistics only, not the
-  command map, RNG or corpus; use a new run directory without
-  ``--resume-feedback`` for a fresh campaign.
+  round/progress counters, cumulative DAG totals and the per-round sample
+  counts needed to rebuild ``coverage.csv``/``dag.csv``.  The journal is
+  committed before the CSV; if a crash lands between the two, the next
+  resume replays the missing CSV rows.  After a crash, start with the same
+  ``--run-dir``/``--feedback-dir`` plus ``--resume-feedback`` (which requires
+  ``--collect-feedback``) to continue the cumulative coverage/DAG counters
+  and CSV iteration numbers.  State is retained even with
+  ``--feedback-keep summary``.  A feedback root that already contains
+  ``feedback_state.jsonl`` refuses to start without ``--resume-feedback``;
+  use a new run directory for a fresh campaign.  On resume,
+  ``--max-iterations`` is the absolute cumulative iteration limit, not a
+  per-restart budget.  This resumes statistics only, not the command map,
+  RNG or corpus.
 
 Optional branch-coverage / event-level DAG collection is **off by default**
 and does not feed the command map.  It is collected only for rounds that pass

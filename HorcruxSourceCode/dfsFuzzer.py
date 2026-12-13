@@ -2627,14 +2627,22 @@ def _open_run_csv(path: str, header: str, resume: bool):
 def _load_consistency_signatures(path: str) -> set:
     signatures = set()
     try:
-        with open(path, "r", encoding="utf-8", newline="") as handle:
+        with open(path, "r", encoding="utf-8", errors="replace",
+                  newline="") as handle:
             for row in csv.DictReader(handle):
                 signature = row.get("signature") or ""
                 if signature:
                     signatures.add(signature)
-    except (OSError, csv.Error):
+    except (OSError, UnicodeDecodeError, csv.Error):
         pass
     return signatures
+
+
+def _resume_progress(feedback_session):
+    """Return (loop iteration, executed rounds, bugs) for a resumed run."""
+    return (feedback_session.next_round - 1,
+            feedback_session.resume_executed,
+            feedback_session.resume_bugs)
 
 
 def run_fuzzing(config):
@@ -2785,9 +2793,8 @@ def run_fuzzing(config):
     update_count = 0
     last_update_iteration = -1
     consecutive_oracle_errors = 0
-    iteration = feedback_session.next_round - 1
-    completed_rounds = feedback_session.resume_executed
-    bug_count = feedback_session.resume_bugs
+    iteration, completed_rounds, bug_count = _resume_progress(
+        feedback_session)
     recorded_signatures = set()
     baseline_dirty = False
     cap_warned = set()
