@@ -248,6 +248,15 @@ Each run creates ``runs/<dfs>_<timestamp>_<seed>/``:
   records the same count as ``rounds_executed`` and the loop attempt count as
   ``iterations``.  A manager.log write failure is reported immediately through
   ``driver.log`` and recorded in ``feedback_diags.jsonl`` at close.
+  Feedback also appends ``feedback_state.jsonl`` in the feedback root.  It
+  stores the distinct client/server PCs, DAG pair hashes, schedule bits,
+  round/progress counters and cumulative DAG totals.  After a crash, start
+  with the same ``--run-dir``/``--feedback-dir`` plus ``--resume-feedback``
+  (which requires ``--collect-feedback``) to continue the cumulative
+  coverage/DAG counters and CSV iteration numbers.  State is retained even
+  with ``--feedback-keep summary``.  This resumes statistics only, not the
+  command map, RNG or corpus; use a new run directory without
+  ``--resume-feedback`` for a fresh campaign.
 
 Optional branch-coverage / event-level DAG collection is **off by default**
 and does not feed the command map.  It is collected only for rounds that pass

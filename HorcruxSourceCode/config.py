@@ -122,6 +122,7 @@ class Config:
     feedback_dir: str = ""
     feedback_keep: str = "raw"
     feedback_stats_interval_sec: float = 10.0
+    resume_feedback: bool = False
     dag_bin: str = ""
     trace_bin: str = ""
     server_cov_bin: str = ""
@@ -208,6 +209,7 @@ class Config:
             "feedback_dir": self.feedback_dir,
             "feedback_keep": self.feedback_keep,
             "feedback_stats_interval_sec": self.feedback_stats_interval_sec,
+            "resume_feedback": self.resume_feedback,
             "dag_bin": self.dag_bin,
             "trace_bin": self.trace_bin,
             "server_cov_bin": self.server_cov_bin,
@@ -318,6 +320,9 @@ def parse_args(argv=None) -> Config:
                         default=10.0,
                         help="periodic manager.log interval; 0 disables; "
                              "positive values must be >= 0.1")
+    parser.add_argument("--resume-feedback", action="store_true",
+                        help="resume cumulative coverage/DAG counters from "
+                             "feedback_state.jsonl in the feedback root")
     parser.add_argument("--dag-bin", default="",
                         help="path to the horcrux-dag helper; resolved and "
                              "validated when feedback is enabled")
@@ -345,6 +350,11 @@ def parse_args(argv=None) -> Config:
     if (args.collect_feedback and args.feedback_keep == "summary"
             and not args.dag_bin):
         parser.error("--feedback-keep summary requires --dag-bin")
+    if args.resume_feedback and not args.collect_feedback:
+        parser.error("--resume-feedback requires --collect-feedback")
+    if args.resume_feedback and not args.run_dir and not args.feedback_dir:
+        parser.error(
+            "--resume-feedback requires --run-dir or --feedback-dir")
     if not args.dry_run and args.collect_feedback and args.dag_bin:
         resolved = resolve_executable(args.dag_bin)
         if not resolved:
@@ -450,6 +460,7 @@ def parse_args(argv=None) -> Config:
         feedback_dir=feedback_dir,
         feedback_keep=args.feedback_keep,
         feedback_stats_interval_sec=args.feedback_stats_interval_sec,
+        resume_feedback=args.resume_feedback,
         dag_bin=args.dag_bin,
         trace_bin=args.trace_bin,
         server_cov_bin=args.server_cov_bin,

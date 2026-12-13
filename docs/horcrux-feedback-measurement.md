@@ -155,6 +155,7 @@ Go helper
 report
   ├─ coverage.csv
   ├─ dag.csv
+  ├─ feedback_state.jsonl
   └─ summary.json
 ```
 
@@ -1282,10 +1283,22 @@ dag_pair_hashes_total, dag_sched_total,
 trace_ready_failures, server_cov_ready_failures,
 iterations, rounds_executed
 
+feedback_state.jsonl:
+meta / round / progress / coverage / dag records; append-only state used by
+--resume-feedback
+
 manager.log（feedback 根目录；默认与 run_dir 相同）:
 2026/12/11 13:00:10 executed 123, cliCover 1234, srvCover 0,
 dagPairs 4567, dagSched 89, dagVertices 456, dagHB 789, dagCC 321, bugs 4
 ```
+
+`feedback_state.jsonl` 记录成功反馈轮的**新增** PC / pair hash / sched bit
+以及 round/progress 计数，加载时做 union。它独立于 raw round，所以
+`--feedback-keep summary` 删除 raw 后仍然可以 resume。崩溃重启时复用同一个
+`--feedback-dir`（未设置时就是 `--run-dir`）并加 `--resume-feedback`；
+fuzzer 从 `next_round` 继续，`coverage.csv`/`dag.csv` 的 iteration 继续，
+`manager.log` 的 `executed`/`bugs` 也继续累计。resume 只恢复反馈统计，不恢复
+command map、RNG、corpus 或搜索轨迹；崩溃后仍需先恢复 mount/TOP/ucov。
 
 `manager.log` 由 `FeedbackSession` 的后台线程按
 `--feedback-stats-interval-sec`（默认 10 秒）追加累计统计，是 EIFuzz

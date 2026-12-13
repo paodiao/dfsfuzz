@@ -22,6 +22,8 @@ from .fs_md import project_fs_md, testdir_ino, write_fs_md_json
 from .tracer import TraceDaemon
 from .servercov import ServerCovDaemon
 from .ucov import UcovClientPool, UcovServer
+from .state import (append_record, ensure_meta, load_state,
+                    repair_trailing_partial, state_path)
 from .report import (
     COVERAGE_HEADER,
     DAG_HEADER,
@@ -48,6 +50,7 @@ class FeedbackSession:
         enabled: bool = False,
         feedback_keep: str = "raw",
         feedback_stats_interval_sec: float = 0.0,
+        resume_feedback: bool = False,
         dag_bin: str = "",
         trace_bin: str = "",
         server_cov_bin: str = "",
@@ -130,6 +133,37 @@ class FeedbackSession:
         self._collector_failure_recorded = False
         self.diags: List[str] = []
         self._stats_warnings: List[str] = []
+        self.resume_feedback = bool(resume_feedback)
+        self.state_path = state_path(run_dir)
+        self.next_round = 1
+        self.resume_executed = 0
+        self.resume_bugs = 0
+        self._state_warned = False
+        if self.resume_feedback:
+            if not self.enabled:
+                raise ValueError(
+                    "resume_feedback requires enabled feedback")
+            repair_trailing_partial(self.state_path)
+            state = load_state(
+                self.state_path, dfs_type=self.dfs_type, mounts=self.mounts)
+            self.coverage_seen = state.coverage_cli
+            self.server_seen = state.coverage_srv
+            self.pair_seen = state.pair_hashes
+            self.sched_seen = state.sched_bits
+            self.dag_semantics = state.dag_semantics
+            self.dag_vertices_total = state.dag_vertices_total
+            self.dag_hb_total = state.dag_hb_total
+            self.dag_cc_total = state.dag_cc_total
+            self.iterations = state.executed
+            self.bugs = state.bugs
+            self.next_round = state.next_round
+            self.resume_executed = state.executed
+            self.resume_bugs = state.bugs
+        elif self.enabled and os.path.exists(self.state_path):
+            raise RuntimeError(
+                "feedback state already exists at %s; use "
+                "--resume-feedback or a new --run-dir/--feedback-dir" %
+                self.state_path)
         if self.enabled:
             os.makedirs(self.root, exist_ok=True)
             os.makedirs(self.tmp_root, exist_ok=True)
@@ -155,10 +189,32 @@ class FeedbackSession:
     # ------------------------------------------------------------------
     # stats / manager.log
     # ------------------------------------------------------------------
+    def _append_state(self, record: Dict[str, object]) -> None:
+        if not self.enabled:
+            return
+        try:
+            ensure_meta(self.state_path, self.dfs_type, self.mounts)
+            append_record(self.state_path, record)
+        except Exception as exc:
+            self._diag_exc("feedback state append", exc)
+            if not self._state_warned:
+                self._state_warned = True
+                if self.warn:
+                    self.warn("feedback state append failed: %s" % exc)
+
     def set_progress(self, iterations: int, bugs: int) -> None:
         with self._stats_lock:
+            changed = (self.iterations != int(iterations) or
+                       self.bugs != int(bugs))
             self.iterations = int(iterations)
             self.bugs = int(bugs)
+        if changed:
+            self._append_state({
+                "type": "progress",
+                "round": self.round_id,
+                "executed": self.iterations,
+                "bugs": self.bugs,
+            })
 
     def stats_snapshot(self) -> Dict[str, int]:
         with self._stats_lock:
@@ -342,6 +398,7 @@ class FeedbackSession:
                 self.round_dir = None
                 self._clear_env()
             return None
+        self._append_state({"type": "round", "round": round_id})
         return self.round_dir
 
     def end_exec(self, collect: bool = True) -> None:
@@ -829,6 +886,8 @@ class FeedbackSession:
         server_new = len(server_pcs - self.server_seen)
         client_total = len(self.coverage_seen | client_pcs)
         server_total = len(self.server_seen | server_pcs)
+        new_cli = sorted(client_pcs - self.coverage_seen)
+        new_srv = sorted(server_pcs - self.server_seen)
         try:
             append_csv(
                 os.path.join(self.run_dir, "coverage.csv"),
@@ -844,6 +903,12 @@ class FeedbackSession:
         with self._stats_lock:
             self.coverage_seen.update(client_pcs)
             self.server_seen.update(server_pcs)
+        self._append_state({
+            "type": "coverage",
+            "round": self.round_id,
+            "cli": new_cli,
+            "srv": new_srv,
+        })
         return True
 
     def _finish_dag(self, final_dir: str) -> bool:
@@ -904,7 +969,8 @@ class FeedbackSession:
         sched_new = 1 if sched_bit and sched_bit not in self.sched_seen else 0
         sched_total = len(self.sched_seen) + sched_new
         hash_set = set(hashes)
-        new_hashes = len(hash_set - self.pair_seen)
+        new_hash_set = hash_set - self.pair_seen
+        new_hashes = len(new_hash_set)
         pair_total = len(self.pair_seen | hash_set)
 
         def int_field(name: str) -> int:
@@ -948,6 +1014,18 @@ class FeedbackSession:
             self.pair_seen.update(hash_set)
             if sched_new:
                 self.sched_seen.add(sched_bit)
+        state_record = {
+            "type": "dag",
+            "round": self.round_id,
+            "pair_hashes": sorted(new_hash_set),
+            "vertices": vertices_count,
+            "hb": hb_count,
+            "cc": cc_count,
+            "semantics": semantics,
+        }
+        if sched_new:
+            state_record["sched_bit"] = sched_bit
+        self._append_state(state_record)
         diag = dag.get("diag")
         if not isinstance(diag, dict):
             diag = {}

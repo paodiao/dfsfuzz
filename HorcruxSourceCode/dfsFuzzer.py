@@ -21,6 +21,7 @@
 
 import codecs
 import copy
+import csv
 import ctypes
 import errno
 import json
@@ -2614,6 +2615,28 @@ def _write_aborted_row(csv_file, iteration, exec_start, exec_end,
             dirty_start))
 
 
+def _open_run_csv(path: str, header: str, resume: bool):
+    append = bool(resume and os.path.exists(path) and
+                  os.path.getsize(path) > 0)
+    handle = open(path, "a" if append else "w", encoding="utf-8")
+    if not append:
+        handle.write(header)
+    return handle
+
+
+def _load_consistency_signatures(path: str) -> set:
+    signatures = set()
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                signature = row.get("signature") or ""
+                if signature:
+                    signatures.add(signature)
+    except (OSError, csv.Error):
+        pass
+    return signatures
+
+
 def run_fuzzing(config):
     if config.dry_run:
         print_dry_run(config)
@@ -2639,24 +2662,29 @@ def run_fuzzing(config):
             config.dag_bin = resolved
     write_json(os.path.join(config.run_dir, "config.json"), config)
     feedback_root = getattr(config, "feedback_dir", "") or config.run_dir
-    feedback_session = FeedbackSession(
-        feedback_root,
-        config.dfs_type,
-        mounts,
-        enabled=bool(getattr(config, "collect_feedback", False)),
-        feedback_keep=getattr(config, "feedback_keep", "raw"),
-        feedback_stats_interval_sec=getattr(
-            config, "feedback_stats_interval_sec", 10.0),
-        dag_bin=getattr(config, "dag_bin", ""),
-        trace_bin=getattr(config, "trace_bin", ""),
-        server_cov_bin=getattr(config, "server_cov_bin", ""),
-        trace_bpf=getattr(config, "trace_bpf", ""),
-        glusterfs_fuse_so=getattr(config, "glusterfs_fuse_so", ""),
-        glusterfs_trace_root=getattr(config, "glusterfs_trace_root", ""),
-        trace_drain_ms=getattr(config, "trace_drain_ms", 100),
-        skip_root=config.skip_root,
-        warn=driver_log.warning,
-    )
+    try:
+        feedback_session = FeedbackSession(
+            feedback_root,
+            config.dfs_type,
+            mounts,
+            enabled=bool(getattr(config, "collect_feedback", False)),
+            feedback_keep=getattr(config, "feedback_keep", "raw"),
+            feedback_stats_interval_sec=getattr(
+                config, "feedback_stats_interval_sec", 10.0),
+            resume_feedback=getattr(config, "resume_feedback", False),
+            dag_bin=getattr(config, "dag_bin", ""),
+            trace_bin=getattr(config, "trace_bin", ""),
+            server_cov_bin=getattr(config, "server_cov_bin", ""),
+            trace_bpf=getattr(config, "trace_bpf", ""),
+            glusterfs_fuse_so=getattr(config, "glusterfs_fuse_so", ""),
+            glusterfs_trace_root=getattr(config, "glusterfs_trace_root", ""),
+            trace_drain_ms=getattr(config, "trace_drain_ms", 100),
+            skip_root=config.skip_root,
+            warn=driver_log.warning,
+        )
+    except Exception as exc:
+        driver_log.error("feedback session unavailable: %s" % exc)
+        raise SystemExit(2)
     driver_log.info("starting: %s" % config.as_dict())
     random.seed(config.seed)
     configure_commands(config.dfs_type)
@@ -2757,9 +2785,9 @@ def run_fuzzing(config):
     update_count = 0
     last_update_iteration = -1
     consecutive_oracle_errors = 0
-    iteration = 0
-    completed_rounds = 0
-    bug_count = 0
+    iteration = feedback_session.next_round - 1
+    completed_rounds = feedback_session.resume_executed
+    bug_count = feedback_session.resume_bugs
     recorded_signatures = set()
     baseline_dirty = False
     cap_warned = set()
@@ -2769,13 +2797,16 @@ def run_fuzzing(config):
 
     csv_path = os.path.join(config.run_dir, "consistency.csv")
     diag_path = os.path.join(config.run_dir, "diagnostics.csv")
-    csv_file = open(csv_path, "w", encoding="utf-8")
-    diag_file = open(diag_path, "w", encoding="utf-8")
-    csv_file.write(
+    if config.resume_feedback:
+        recorded_signatures = _load_consistency_signatures(csv_path)
+    csv_file = _open_run_csv(
+        csv_path,
         "iteration,start,end,period,oracle_sec,result,bug_id,signature,"
         "aborted,confirm_period,max_period,updated,update_count,"
-        "dirty_start\n")
-    diag_file.write("iteration,message\n")
+        "dirty_start\n",
+        config.resume_feedback)
+    diag_file = _open_run_csv(
+        diag_path, "iteration,message\n", config.resume_feedback)
 
     try:
         while True:
@@ -3185,6 +3216,13 @@ def run_fuzzing(config):
             "final_files": len(runtime_tree.files),
             "final_dirs": len(runtime_tree.dirs),
             "serial": config.serial,
+            "resumed": bool(getattr(config, "resume_feedback", False)),
+            "resume_from_round": (
+                feedback_session.next_round
+                if getattr(config, "resume_feedback", False) else 0),
+            "prior_rounds_executed": (
+                feedback_session.resume_executed
+                if getattr(config, "resume_feedback", False) else 0),
         }
         summary.update(feedback_session.summary())
         write_json(os.path.join(config.run_dir, "summary.json"), summary)

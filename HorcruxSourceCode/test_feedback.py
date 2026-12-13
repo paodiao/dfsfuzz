@@ -1,4 +1,6 @@
 import csv
+import contextlib
+import io
 import json
 import os
 import stat
@@ -15,9 +17,12 @@ from feedback.fs_md import project_fs_md, testdir_ino
 from feedback.kcov import KCOV_ENTRIES, KcovSampler
 from feedback.servercov import ServerCovDaemon
 from feedback.session import FeedbackSession
+from feedback.state import (StateError, append_record, ensure_meta,
+                            load_state, repair_trailing_partial, state_path)
 from feedback.tracer import TraceDaemon
 from feedback.ucov import (AREA_BYTES, CLIENT_AREAS, MAX_PCS, SERVER_AREAS,
                            UcovClient, UcovServer, load_pool)
+from config import parse_args
 from dfsFuzzer import _client_index_from_tid, _run_processes
 from oracle_generic import FileMeta, snapshot
 from unittest import mock
@@ -1286,6 +1291,179 @@ class SummaryKeepTest(unittest.TestCase):
             self.assertTrue(any("--dag-bin not configured" in d
                                 for d in dag["diag"]["collector"]))
             session.close()
+
+
+class FeedbackResumeTest(unittest.TestCase):
+    def _write_state(self, root, dfs_type="nfs"):
+        path = state_path(root)
+        ensure_meta(path, dfs_type, [root])
+        for record in (
+                {"type": "round", "round": 7},
+                {"type": "progress", "round": 7,
+                 "executed": 6, "bugs": 2},
+                {"type": "coverage", "round": 7,
+                 "cli": [1, 2], "srv": [3]},
+                {"type": "dag", "round": 7,
+                 "pair_hashes": [10, 11], "sched_bit": 5,
+                 "vertices": 4, "hb": 2, "cc": 1,
+                 "semantics": "monarch-back"}):
+            append_record(path, record)
+        return path
+
+    def test_state_roundtrip(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_state(root)
+            state = load_state(state_path(root), dfs_type="nfs",
+                               mounts=[root])
+            self.assertEqual(state.next_round, 8)
+            self.assertEqual(state.executed, 6)
+            self.assertEqual(state.bugs, 2)
+            self.assertEqual(state.coverage_cli, {1, 2})
+            self.assertEqual(state.coverage_srv, {3})
+            self.assertEqual(state.pair_hashes, {10, 11})
+            self.assertEqual(state.sched_bits, {5})
+            self.assertEqual(state.dag_vertices_total, 4)
+            self.assertEqual(state.dag_hb_total, 2)
+            self.assertEqual(state.dag_cc_total, 1)
+
+    def test_state_ignores_trailing_partial_line(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self._write_state(root)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write('{"type":"coverage","round":8,"cli":[')
+            state = load_state(path, dfs_type="nfs", mounts=[root])
+            self.assertEqual(state.next_round, 8)
+            self.assertEqual(state.coverage_cli, {1, 2})
+
+    def test_state_accepts_64bit_coverage_pc(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = state_path(root)
+            ensure_meta(path, "nfs", [root])
+            append_record(path, {"type": "coverage", "round": 1,
+                                 "cli": [1 << 40], "srv": [1 << 48]})
+            state = load_state(path, dfs_type="nfs", mounts=[root])
+            self.assertEqual(state.coverage_cli, {1 << 40})
+            self.assertEqual(state.coverage_srv, {1 << 48})
+
+    def test_state_repair_allows_new_appends(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self._write_state(root)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write('{"type":"coverage","round":8,"cli":[')
+            repair_trailing_partial(path)
+            append_record(path, {"type": "coverage", "round": 8,
+                                 "cli": [20], "srv": []})
+            state = load_state(path, dfs_type="nfs", mounts=[root])
+            self.assertEqual(state.coverage_cli, {1, 2, 20})
+
+    def test_state_repair_removes_malformed_complete_tail(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self._write_state(root)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write("not-json\n")
+            repair_trailing_partial(path)
+            append_record(path, {"type": "coverage", "round": 8,
+                                 "cli": [20], "srv": []})
+            state = load_state(path, dfs_type="nfs", mounts=[root])
+            self.assertEqual(state.coverage_cli, {1, 2, 20})
+
+    def test_state_rejects_mismatched_dfs(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = self._write_state(root, dfs_type="nfs")
+            with self.assertRaises(StateError):
+                load_state(path, dfs_type="glusterfs", mounts=[root])
+
+    def test_resume_loads_counters(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_state(root)
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True,
+                resume_feedback=True, trace_drain_ms=0)
+            self.assertEqual(session.next_round, 8)
+            self.assertEqual(session.resume_executed, 6)
+            self.assertEqual(session.resume_bugs, 2)
+            summary = session.summary()
+            self.assertEqual(summary["coverage_cli_total"], 2)
+            self.assertEqual(summary["coverage_srv_total"], 1)
+            self.assertEqual(summary["dag_pair_hashes_total"], 2)
+            self.assertEqual(summary["dag_sched_total"], 1)
+            self.assertEqual(summary["dag_vertices_total"], 4)
+            self.assertEqual(session.stats_snapshot()["executed"], 6)
+            self.assertEqual(session.stats_snapshot()["bugs"], 2)
+            session.close()
+
+    def test_resume_missing_state_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(StateError):
+                FeedbackSession(root, "nfs", [root], enabled=True,
+                                resume_feedback=True, trace_drain_ms=0)
+
+    def test_existing_state_without_resume_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_state(root)
+            with self.assertRaises(RuntimeError):
+                FeedbackSession(root, "nfs", [root], enabled=True,
+                                trace_drain_ms=0)
+
+    def test_finish_coverage_writes_resume_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            session.round_id = 3
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"source": "kcov",
+                                         "pcs": [1, 2]}) + "\n")
+            self.assertTrue(session._finish_coverage(final_dir))
+            state = load_state(state_path(root), dfs_type="nfs",
+                               mounts=[root])
+            self.assertEqual(state.coverage_cli, {1, 2})
+            session.close()
+
+    def test_finish_dag_writes_resume_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(
+                root, "nfs", [root], enabled=True, dag_bin="fake-dag",
+                trace_drain_ms=0)
+            session.round_id = 3
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+
+            def fake_run(args, **kwargs):
+                with open(args[2], "w", encoding="utf-8") as handle:
+                    json.dump({
+                        "pair_hashes": [10, 11],
+                        "sched_bit": 5,
+                        "events": 1,
+                        "vertices": 2,
+                        "hb": 1,
+                        "cc": 0,
+                        "dag_semantics": "monarch-back",
+                    }, handle)
+
+            with mock.patch("feedback.session.subprocess.run",
+                            side_effect=fake_run):
+                self.assertTrue(session._finish_dag(final_dir))
+            state = load_state(state_path(root), dfs_type="nfs",
+                               mounts=[root])
+            self.assertEqual(state.pair_hashes, {10, 11})
+            self.assertEqual(state.sched_bits, {5})
+            self.assertEqual(state.dag_vertices_total, 2)
+            session.close()
+
+    def test_resume_requires_collect_feedback(self):
+        with self.assertRaises(SystemExit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            parse_args(["--mounts", "/tmp", "--resume-feedback",
+                        "--dry-run"])
+
+    def test_resume_requires_output_directory(self):
+        with self.assertRaises(SystemExit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            parse_args(["--mounts", "/tmp", "--resume-feedback",
+                        "--collect-feedback", "--dry-run"])
 
 
 class AttributionTest(unittest.TestCase):

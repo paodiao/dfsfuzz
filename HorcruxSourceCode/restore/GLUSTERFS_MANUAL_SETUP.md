@@ -32,6 +32,7 @@
 | `/root/horcrux-ucov-pool.json` | ucov pool 元数据 |
 | `/etc/systemd/system/glusterd.service.d/ucov-role.conf` | glusterd 的 server role |
 | `/home/HorcruxSourceCode/restore/restore.conf` | 每轮 restore 配置 |
+| `<feedback-root>/feedback_state.jsonl` | 崩溃后继续累计 coverage/DAG 的状态 |
 
 ## 2. 职责边界
 
@@ -596,6 +597,27 @@ sudo python3 /home/HorcruxSourceCode/dfsFuzzer.py \
 
 `--initial-tree generated` 会扫描实际 TOP，要求 TOP 非空。Horcrux Python
 fuzzer 不读 `shared.file` 等 manifest。
+
+如果 fuzzing 过程中系统崩溃，先恢复 GlusterFS mount / TOP / ucov 到一致
+状态，然后复用同一个输出目录并加 `--resume-feedback`：
+
+```bash
+sudo python3 /home/HorcruxSourceCode/dfsFuzzer.py \
+  --dfs-type glusterfs \
+  --mounts /mnt/gfsA/test_dfs_fuzzer \
+           /mnt/gfsB/test_dfs_fuzzer \
+           /mnt/gfsC/test_dfs_fuzzer \
+  --run-dir /path/to/old-run \
+  --feedback-dir /path/to/old-run \
+  --collect-feedback \
+  --resume-feedback \
+  ...
+```
+
+状态文件是 feedback 根目录下的 `feedback_state.jsonl`。resume 只恢复
+coverage/DAG 累计统计、round 编号和 `manager.log` 的 executed/bugs，不恢复
+command map、RNG、corpus 或搜索轨迹。`--feedback-keep summary` 删除 raw
+round 后仍然可以 resume。
 
 ## 12. Feedback 模式
 
