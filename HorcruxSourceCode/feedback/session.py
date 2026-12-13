@@ -40,6 +40,61 @@ ENV_ROUND_ID = "HORCRUX_FEEDBACK_ROUND_ID"
 ENV_DFS = "HORCRUX_FEEDBACK_DFS"
 ENV_ENABLED = "HORCRUX_FEEDBACK_ENABLED"
 
+FEEDBACK_ARTIFACTS = (
+    "coverage.csv",
+    "dag.csv",
+    "manager.log",
+    "feedback_diags.jsonl",
+    "collector_failures.jsonl",
+)
+FEEDBACK_ARTIFACT_DIRS = ("feedback", "feedback_tmp")
+
+
+def _dir_has_entries(path: str) -> bool:
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is not None
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        return True
+    except OSError as exc:
+        raise RuntimeError(
+            "cannot inspect feedback path %s: %s" % (path, exc))
+
+
+def check_feedback_root(root: str) -> None:
+    """Reject a non-resume start over leftover feedback artifacts."""
+    state = state_path(root)
+    if os.path.exists(state):
+        if not os.path.isfile(state):
+            raise RuntimeError(
+                "feedback state path is not a file: %s" % state)
+        try:
+            size = os.path.getsize(state)
+        except OSError as exc:
+            raise RuntimeError(
+                "cannot inspect feedback state %s: %s" % (state, exc))
+        if size == 0:
+            raise RuntimeError(
+                "empty feedback state at %s; use a new "
+                "--run-dir/--feedback-dir" % state)
+        raise RuntimeError(
+            "feedback state already exists at %s; use "
+            "--resume-feedback or a new --run-dir/--feedback-dir" % state)
+    artifacts = []
+    for name in FEEDBACK_ARTIFACTS:
+        if os.path.isfile(os.path.join(root, name)):
+            artifacts.append(name)
+    for name in FEEDBACK_ARTIFACT_DIRS:
+        if _dir_has_entries(os.path.join(root, name)):
+            artifacts.append(name + "/")
+    if artifacts:
+        raise RuntimeError(
+            "leftover feedback artifacts without feedback_state.jsonl in "
+            "%s: %s; use a new --run-dir/--feedback-dir" %
+            (root, ", ".join(artifacts)))
+
 
 class FeedbackSession:
     def __init__(
@@ -160,14 +215,19 @@ class FeedbackSession:
             self.next_round = state.next_round
             self.resume_executed = state.executed
             self.resume_bugs = state.bugs
-            self._replay_state_csv("coverage.csv", COVERAGE_HEADER,
-                                   state.coverage_rows)
-            self._replay_state_csv("dag.csv", DAG_HEADER, state.dag_rows)
-        elif self.enabled and os.path.exists(self.state_path):
-            raise RuntimeError(
-                "feedback state already exists at %s; use "
-                "--resume-feedback or a new --run-dir/--feedback-dir" %
-                self.state_path)
+            written = self._replay_state_csv(
+                "coverage.csv", COVERAGE_HEADER, state.coverage_rows)
+            if written:
+                self.diags.append(
+                    "resume CSV replay: wrote %d row(s) to coverage.csv"
+                    % written)
+            written = self._replay_state_csv(
+                "dag.csv", DAG_HEADER, state.dag_rows)
+            if written:
+                self.diags.append(
+                    "resume CSV replay: wrote %d row(s) to dag.csv" % written)
+        elif self.enabled:
+            check_feedback_root(self.run_dir)
         if self.enabled:
             os.makedirs(self.root, exist_ok=True)
             os.makedirs(self.tmp_root, exist_ok=True)
@@ -245,10 +305,10 @@ class FeedbackSession:
         return iterations, malformed
 
     def _replay_state_csv(self, name: str, header: Sequence[str],
-                          rows: Sequence[Sequence[object]]) -> None:
+                          rows: Sequence[Sequence[object]]) -> int:
         """Append or repair CSV rows that the journal committed before a crash."""
         if not rows:
-            return
+            return 0
         path = os.path.join(self.run_dir, name)
         existing, malformed = self._scan_csv(path, header)
         by_round: Dict[int, List[object]] = {}
@@ -271,7 +331,7 @@ class FeedbackSession:
         pending = {iteration: row for iteration, row in by_round.items()
                    if iteration not in existing}
         if not pending and not malformed:
-            return
+            return 0
         highest = max(existing) if existing else 0
         ordered = sorted(pending)
         if not malformed and all(iteration > highest
@@ -282,8 +342,9 @@ class FeedbackSession:
             except Exception as exc:
                 raise StateError(
                     "cannot replay feedback CSV %s: %s" % (path, exc))
-            return
+            return len(ordered)
         self._rewrite_csv_with_missing(path, header, pending)
+        return len(pending)
 
     def _rewrite_csv_with_missing(self, path: str, header: Sequence[str],
                                   missing: Mapping[int, Sequence[object]]) -> None:
@@ -339,6 +400,35 @@ class FeedbackSession:
                 pass
             raise StateError(
                 "cannot repair feedback CSV %s: %s" % (path, exc))
+
+    def _reconcile_state_csv(self) -> None:
+        """Best-effort close-time repair of CSVs from the journal."""
+        if (not self.enabled or self.round_id <= 0 or
+                not os.path.isfile(self.state_path)):
+            return
+        try:
+            state = load_state(
+                self.state_path, dfs_type=self.dfs_type, mounts=self.mounts)
+        except Exception as exc:
+            self._diag_exc("close state reload", exc)
+            self._notify_warning(
+                "feedback CSV reconcile skipped: cannot reload state: %s"
+                % exc)
+            return
+        for name, header, rows in (
+                ("coverage.csv", COVERAGE_HEADER, state.coverage_rows),
+                ("dag.csv", DAG_HEADER, state.dag_rows)):
+            try:
+                written = self._replay_state_csv(name, header, rows)
+            except Exception as exc:
+                self._diag_exc("close CSV reconcile %s" % name, exc)
+                self._notify_warning(
+                    "feedback CSV reconcile failed for %s: %s" % (name, exc))
+                continue
+            if written:
+                self.diags.append(
+                    "close CSV reconcile: wrote %d row(s) to %s"
+                    % (written, name))
 
     def set_progress(self, iterations: int, bugs: int) -> None:
         with self._stats_lock:
@@ -754,6 +844,10 @@ class FeedbackSession:
                     self._diag_exc("close rmtree %s" % self.round_dir, exc)
                 self.round_dir = None
             self._clear_env()
+            try:
+                self._reconcile_state_csv()
+            except Exception as exc:
+                self._diag_exc("close CSV reconcile", exc)
             self._flush_diags()
 
     def summary(self) -> Dict[str, object]:
@@ -1030,7 +1124,7 @@ class FeedbackSession:
         new_cli = sorted(client_pcs - self.coverage_seen)
         new_srv = sorted(server_pcs - self.server_seen)
         # The journal is authoritative: commit it before the CSV so a crash
-        # between the two can replay the missing CSV row on resume.
+        # between the two can replay the missing CSV row on close/resume.
         if not self._append_state({
                 "type": "coverage",
                 "round": self.round_id,
@@ -1137,11 +1231,14 @@ class FeedbackSession:
             self.diags.append("dag helper returned a negative count")
             return False
         # Commit the journal row before the CSV.  A crash between the two is
-        # repaired by _replay_state_csv() on the next resume.
+        # repaired by _replay_state_csv() on close or the next resume.
         state_record = {
             "type": "dag",
             "round": self.round_id,
+            # pair_hashes is new-only for cumulative union; row_pair_hashes
+            # is the exact per-round list written to dag.csv.
             "pair_hashes": sorted(new_hash_set),
+            "row_pair_hashes": hashes,
             "events": events_count,
             "vertices": vertices_count,
             "hb": hb_count,

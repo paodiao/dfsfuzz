@@ -139,6 +139,27 @@ def _uint64_list(record: dict, name: str, lineno: int) -> list[int]:
     return _uint_list(record, name, lineno, UINT64_MAX)
 
 
+def _journal_lines(path: str):
+    """Yield (lineno, raw, is_last) for non-blank journal lines."""
+    try:
+        # A crash can cut a UTF-8 sequence in the final append.  Replacing the
+        # bad bytes keeps that line malformed JSON instead of aborting the
+        # whole resume with a UnicodeDecodeError.
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            pending = None
+            for lineno, raw in enumerate(handle, 1):
+                if not raw.strip():
+                    continue
+                if pending is not None:
+                    yield pending[0], pending[1], False
+                pending = (lineno, raw)
+            if pending is not None:
+                yield pending[0], pending[1], True
+    except OSError as exc:
+        raise StateError(
+            "cannot read feedback state %s: %s" % (path, exc))
+
+
 def load_state(path: str, *, dfs_type: str,
                mounts: list[str]) -> FeedbackState:
     """Load a journal and rebuild the cumulative feedback state.
@@ -149,64 +170,44 @@ def load_state(path: str, *, dfs_type: str,
     if not os.path.isfile(path):
         raise StateError("feedback state not found: %s" % path)
 
-    try:
-        # A crash can cut a UTF-8 sequence in the final append.  Replacing the
-        # bad bytes keeps that line malformed JSON instead of aborting the
-        # whole resume with a UnicodeDecodeError.
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            raw_lines = handle.readlines()
-    except OSError as exc:
-        raise StateError("cannot read feedback state %s: %s" % (path, exc))
-
-    lines = []
-    for index, raw in enumerate(raw_lines):
-        if not raw.strip():
-            continue
-        lines.append((index + 1, raw))
-    if not lines:
-        raise StateError("feedback state is empty: %s" % path)
-
-    records = []
-    for pos, (lineno, raw) in enumerate(lines):
+    state = FeedbackState()
+    max_round = 0
+    row_rounds = set()
+    meta = None
+    saw_nonblank = False
+    for lineno, raw, is_last in _journal_lines(path):
+        saw_nonblank = True
         try:
             record = json.loads(raw)
         except (TypeError, ValueError, UnicodeDecodeError) as exc:
             # The final line may be a partial append after a crash.
-            if pos == len(lines) - 1:
-                break
+            if is_last:
+                continue
             raise StateError(
                 "malformed feedback state at line %d: %s" % (lineno, exc))
         if not isinstance(record, dict):
             raise StateError(
                 "feedback state record is not an object at line %d" % lineno)
-        records.append((lineno, record))
-
-    if not records:
-        raise StateError("feedback state has no complete records: %s" % path)
-
-    meta_lineno, meta = records[0]
-    if meta.get("type") != "meta":
-        raise StateError(
-            "feedback state has no meta record at line %d" % meta_lineno)
-    version = meta.get("version")
-    if isinstance(version, bool) or version != STATE_VERSION:
-        raise StateError(
-            "unsupported feedback state version %r" % (version,))
-    if meta.get("dfs_type") != dfs_type:
-        raise StateError(
-            "feedback state is for %r, not %r" %
-            (meta.get("dfs_type"), dfs_type))
-    stored_mounts = meta.get("mounts")
-    if not isinstance(stored_mounts, list) or \
-            [str(value) for value in stored_mounts] != list(mounts):
-        raise StateError(
-            "feedback state mounts do not match: %r != %r" %
-            (stored_mounts, list(mounts)))
-
-    state = FeedbackState()
-    max_round = 0
-    row_rounds = set()
-    for lineno, record in records[1:]:
+        if meta is None:
+            if record.get("type") != "meta":
+                raise StateError(
+                    "feedback state has no meta record at line %d" % lineno)
+            version = record.get("version")
+            if isinstance(version, bool) or version != STATE_VERSION:
+                raise StateError(
+                    "unsupported feedback state version %r" % (version,))
+            if record.get("dfs_type") != dfs_type:
+                raise StateError(
+                    "feedback state is for %r, not %r" %
+                    (record.get("dfs_type"), dfs_type))
+            stored_mounts = record.get("mounts")
+            if not isinstance(stored_mounts, list) or \
+                    [str(value) for value in stored_mounts] != list(mounts):
+                raise StateError(
+                    "feedback state mounts do not match: %r != %r" %
+                    (stored_mounts, list(mounts)))
+            meta = record
+            continue
         kind = record.get("type")
         round_value = record.get("round")
         if (isinstance(round_value, int) and not isinstance(round_value, bool)
@@ -260,8 +261,11 @@ def load_state(path: str, *, dfs_type: str,
                         (round_id, lineno))
                 row_rounds.add(("dag", round_id))
             hashes = _uint32_list(record, "pair_hashes", lineno)
+            row_hashes = (_uint32_list(record, "row_pair_hashes", lineno)
+                          if "row_pair_hashes" in record else None)
+            if "pair_hashes" not in record and row_hashes is not None:
+                hashes = row_hashes
             new_count = len(set(hashes) - state.pair_hashes)
-            full_hashes = sorted(state.pair_hashes | set(hashes))
             state.pair_hashes.update(hashes)
             sched_bit = record.get("sched_bit")
             sched_new = 0
@@ -287,7 +291,7 @@ def load_state(path: str, *, dfs_type: str,
                 state.dag_semantics = str(semantics)
             events = _optional_int(record, "events", lineno)
             if (round_id is not None and round_id > 0 and
-                    events is not None):
+                    events is not None and row_hashes is not None):
                 if events < 0:
                     raise StateError(
                         "negative DAG event count at line %d" % lineno)
@@ -298,9 +302,9 @@ def load_state(path: str, *, dfs_type: str,
                     vertices,
                     hb,
                     cc,
-                    ",".join(str(value) for value in full_hashes),
+                    ",".join(str(value) for value in row_hashes),
                     new_count,
-                    len(full_hashes),
+                    len(state.pair_hashes),
                     sched_new,
                     len(state.sched_bits),
                 ])
@@ -309,5 +313,9 @@ def load_state(path: str, *, dfs_type: str,
                 "unknown feedback state record %r at line %d" %
                 (kind, lineno))
 
+    if not saw_nonblank:
+        raise StateError("feedback state is empty: %s" % path)
+    if meta is None:
+        raise StateError("feedback state has no complete records: %s" % path)
     state.next_round = max_round + 1 if max_round else 1
     return state

@@ -57,7 +57,7 @@ from commands import (Ano, Relation, Command, configure_commands,
 from commands_map import CommandMap
 from feedback.callrecorder import CallRecorder
 from feedback.kcov import KcovSampler
-from feedback.session import FeedbackSession
+from feedback.session import FeedbackSession, check_feedback_root
 from feedback.ucov import UcovClient
 
 from sync_files import ensure_deleted, ensure_dir_exists, touch
@@ -2668,8 +2668,15 @@ def run_fuzzing(config):
                     "--dag-bin not found or not executable: %s" % dag_bin)
                 raise SystemExit(2)
             config.dag_bin = resolved
-    write_json(os.path.join(config.run_dir, "config.json"), config)
     feedback_root = getattr(config, "feedback_dir", "") or config.run_dir
+    if (getattr(config, "collect_feedback", False)
+            and not getattr(config, "resume_feedback", False)):
+        try:
+            check_feedback_root(feedback_root)
+        except RuntimeError as exc:
+            driver_log.error(str(exc))
+            raise SystemExit(2)
+    write_json(os.path.join(config.run_dir, "config.json"), config)
     try:
         feedback_session = FeedbackSession(
             feedback_root,
