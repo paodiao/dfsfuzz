@@ -1,5 +1,11 @@
 # GlusterFS / NFS 适配记录
 
+> **历史文档（2026-10/11）**：早期 GlusterFS/NFS 适配记录，不是当前单机
+> runbook。当前 GlusterFS 流程见
+> [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)；
+> NFS 见 [`HorcruxSourceCode/RUN_NFS_48H.md`](../HorcruxSourceCode/RUN_NFS_48H.md)；
+> 文档索引见 [`README.md`](README.md)。
+
 > 状态：历史适配记录；GlusterFS v1 总决策以 `docs/glusterfs-adaptation-plan.md` 为准
 > 日期：2026-10-21（2026-11-15 修订 v1 调用/角色/checker/executor/config；
 > 2026-11-18 对齐 PathSet v1 target-only）

@@ -1,5 +1,8 @@
 # GlusterFS / BPF 内核构建记录
 
+> **Reference（2026-11-14）**：5.15 kernel/BPF 构建记录，不是当前 runbook。
+> 文档索引见 [`README.md`](README.md)。
+
 > 状态：已验证；当前 GlusterFS P0 内核可启动，BTF/uprobe 可用
 > 日期：2026-11-14
 > 范围：为 GlusterFS FUSE tracer 构建 5.15 内核的配置、构建问题和运行验证

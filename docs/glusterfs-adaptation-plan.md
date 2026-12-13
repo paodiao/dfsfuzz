@@ -1,5 +1,11 @@
 # GlusterFS 适配总计划（v1）
 
+> **历史文档（2026-11）**：多 VM 3-3 GlusterFS 设计与实现计划，不是当前单机
+> runbook。当前单机流程见
+> [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)；
+> feedback 语义见 [`horcrux-feedback-measurement.md`](horcrux-feedback-measurement.md)；
+> 文档索引见 [`README.md`](README.md)。
+
 > 状态：设计定稿（P1 已收敛）；核心实现已落；P2 review #7–#11 已收口；
 > GlusterFS dual-path causal 与 role-aware coverage 已启用；D1 BPF standalone
 > smoke 已通过，D2/D3/D4 待执行
@@ -541,7 +547,7 @@ offset  size  field
 
 ### 4.4 Raw path event（GlusterFS）
 
-固定 1204 字节：
+固定 1208 字节（P1-1 后）：
 
 ```text
 offset  size  field
@@ -557,15 +563,17 @@ offset  size  field
 52      512   path
 564     512   path2
 1076    128   xattr_name
+1204    4     gpid
 ```
 
-raw path event 也按 packed/手写序列化；默认 8 字节对齐时是 1208B。
+raw path event 按 packed 序列化。P1-1 前 packed 是 1204B；加 gpid 后是
+1208B，用户态 pending 用 `(gpid, unique)` 关联。
 
-`ctl_event` 为 44 字节：
+`ctl_event` 为 48 字节（P1-1 后）：
 
 ```text
 ts u64, unique u64, phase u32, opcode u32, nodeid u64, pid u32, error s32,
-mode u32
+mode u32, gpid u32
 ```
 
 ring：
@@ -2518,7 +2526,7 @@ cwd `/root` 和挂载点存在。`eifuzz_root` 不在镜像中预置；volume �
 
 - 新 `glusterfs_trace.bpf.c/.cc/.h`；trace 分发走 `DfsRuntimeOps` 的
   `init_trace/start_trace/stop_trace`。
-- 事件布局、parser、FUSE opcode/path/filter；packed 1228B/1204B。
+- 事件布局、parser、FUSE opcode/path/filter；packed 1228B/1208B。
 - 先映射现有 0–14 + 16–20 + 28/44；P0 验证 link/symlink/readlink/xattr。
 - 更新旧 spec 中 RENAME2/COPY_FILE_RANGE/0–14 的错误。
 - v1 不写 `entry_ino`、不做 `PathSameInode`。

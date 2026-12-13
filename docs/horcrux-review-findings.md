@@ -1,5 +1,13 @@
 # Horcrux Feedback / DAG Review Findings (P0–P2)
 
+> **Review snapshot（2026-12-03）**：本文记录当时的 review 状态；很多
+> “IMPLEMENTED-NOT-BUILT” 项之后可能已经构建/修复。当前代码和测试是 source
+> of truth，当前 runbook 见
+> [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)，
+> feedback 语义见
+> [`horcrux-feedback-measurement.md`](horcrux-feedback-measurement.md)，
+> 文档索引见 [`README.md`](README.md)。
+
 > Date: 2026-12-03
 > Scope: Horcrux feedback collection, GlusterFS/HMDFS/NFS tracing, coverage
 > (KCOV/ucov), DAG baseline port, and the GlusterFS single-host setup.

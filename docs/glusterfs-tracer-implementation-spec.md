@@ -1,5 +1,12 @@
 # GlusterFS FUSE Tracer 实现规格（B 方案）
 
+> **Reference（2026-11）**：BPF/tracer 实现参考，不是当前 runbook。
+> 当前 native standalone 文档见
+> [`HorcruxSourceCode/native/README.md`](../HorcruxSourceCode/native/README.md)；
+> 当前 GlusterFS 单机流程见
+> [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)；
+> 文档索引见 [`README.md`](README.md)。
+
 > 状态：BPF raw 细节参考；v1 总决策已被 `docs/glusterfs-adaptation-plan.md` 取代；
 > tracer/parser 已实现；D1 BPF standalone smoke 已通过（2026-11-17）。
 > coverage 三层、combo-aware fresh-fresh race、
@@ -48,6 +55,9 @@
 - GlusterFS 新 FuncID：16 LINK、17 SYMLINK、18 READLINK、19 GETXATTR、20 SETXATTR。
 - GlusterFS final wire event 增加 `xattr_name_len/xattr_name[128]`，总大小 1228B；
   raw path event 增加同名 xattr 字段，总大小 1204B。
+- 2026-12-03 P1-1：ctl event 44→48B、path event 1204→1208B，末尾追加
+  `gpid`；pending 用 `(gpid, unique)`，nodeid 映射用 `(gpid, nodeid)`。
+  下文仍出现 44/1204 或只按 `unique` 配对的段落是 P1-1 前的历史描述。
 - READDIR 28 和 READDIRPLUS 44 都映射 ITERATE。
 - RENAME2 45 在当前 build 不可达，不再映射；COPY_FILE_RANGE 47 未编译。
 - `LINK` 的 `Path`=新链接、`Path2`=源；`SYMLINK` 的 `Path`=linkpath、
@@ -397,7 +407,8 @@ struct glusterfs_ctl_event {
     u32 pid;      /* 32: finh->pid（发起 syscall 的进程） */
     s32 error;    /* 36: 仅 S 有值；D/R 为 0 */
     u32 mode;     /* 40: 仅 S 的 LOOKUP reply entry type */
-};                /* 44 */
+    u32 gpid;     /* 44: FUSE 进程 tgid */
+};                /* 48 */
 ```
 
 ```c
@@ -414,10 +425,11 @@ struct glusterfs_path_event {
     char path[512];     /* 52 */
     char path2[512];    /* 564 */
     char xattr_name[128];/* 1076 */
-};                      /* 1204 */
+    u32 gpid;           /* 1204: FUSE 进程 tgid */
+};                      /* 1208 */
 ```
 
-raw path event 也必须是 packed/手写序列化；默认 8 字节对齐时是 1208B。
+raw path event 也必须是 packed/手写序列化。
 
 ring：
 
@@ -430,13 +442,13 @@ path_events: max_entries = 4 * 1024 * 1024
 
 - `ctl` 只放 D/S，避免路径字段浪费。
 - `path` 只放 R，携带路径。
-- `path` ring 4 MB / 1204B ≈ 3480 条 R 事件（含 ring 头会略少）。
+- `path` ring 4 MB / 1208B ≈ 3470 条 R 事件（含 ring 头会略少）。
 - BPF 只采集，不做路径聚合。
 - **两个 ring 是独立消费的，跨 ring 不保证 D/R/S 顺序**。userspace 必须把
   ctl 和 path 全部 drain 后按 `ts` 合并（同 ts 用 D < R < S），再做
   pending 聚合；不能先消费一个 ring 就按 S 生成最终事件。
 - 每个请求自身的 D→R→S 因果顺序仍然成立；D/R/S 可以在不同 worker 线程，
-  userspace 只用 `unique` 配对，不按线程/时间片假设连续性。
+  userspace 用 `(gpid, unique)` 配对，不按线程/时间片假设连续性。
 
 ### 5.2 探针与偏移
 
@@ -583,7 +595,7 @@ bpf_probe_read_user_str
 路径拷贝直接写入 ringbuf 预留区，避免在 BPF 栈上同时放 `path[512] + path2[512]`。
 字符串读取失败时 length=0，不视为路径；超过 512/128 时设置对应
 `truncated` 位。raw event 用 packed/手写序列化，并加
-`_Static_assert(sizeof(struct glusterfs_path_event) == 1204)`。
+`_Static_assert(sizeof(struct glusterfs_path_event) == 1208)`。
 
 5.15 verifier 已确认该写法合法：
 
@@ -591,8 +603,8 @@ bpf_probe_read_user_str
 bpf_probe_read_user_str.arg1 = ARG_PTR_TO_UNINIT_MEM
 verifier mem_types 包含 PTR_TO_MEM
 bpf_ringbuf_reserve.ret_type = RET_PTR_TO_ALLOC_MEM_OR_NULL
-  -> NULL 检查后 PTR_TO_MEM，mem_size = sizeof(glusterfs_path_event) = 1204
-path +52/512、path2 +564/512、xattr +1076/128 均在 [0, 1204) 内。
+  -> NULL 检查后 PTR_TO_MEM，mem_size = sizeof(glusterfs_path_event) = 1208
+path +52/512、path2 +564/512、xattr +1076/128、gpid +1204/4 均在 [0, 1208) 内。
 ```
 
 因此 path/path2/xattr 直接写 ringbuf 预留区不需要 per-CPU scratch map。
@@ -667,7 +679,7 @@ HMDFS 不 trace 目录 release（`hmdfs_dir_release_merge` 没有对应探针）
 `glusterfs_trace.cc` 维护：
 
 ```text
-pending: unique -> {
+pending: (gpid, unique) -> {
   start_ts, opcode, nodeid, pid,
   path, path2, xattr_name, off, size, mode, truncated
 }
@@ -679,15 +691,15 @@ pending: unique -> {
 stop_collect（父进程）:
   1. 分别 drain ctl ring（D/S）和 path ring（R）到内存
   2. 按 ts 合并两路事件（同 ts：D < R < S）
-  3. 按 unique 建 pending；D/R/S 可以以任意跨请求顺序到达
-  4. 每个 unique 最终以 S 生成 glusterfs_trace_event
+  3. 按 (gpid, unique) 建 pending；D/R/S 可以以任意跨请求顺序到达
+  4. 每个 (gpid, unique) 最终以 S 生成 glusterfs_trace_event
   5. 删除 pending；清空 nodeid map（本轮结束）
 ```
 
 - D/R/S 可以在不同 worker 线程；同一 unique 的因果顺序 D→R→S 成立，
   但跨 unique 会交错，不能假设连续。
 - `pid` 用 `finh->pid`（发起 syscall 的进程），不是 glusterfs worker；
-  pending 只按 `unique` 配对，一个 client VM 只允许一个 mount。
+  pending 按 `(gpid, unique)` 配对，单 tracer 可同时看多个 mount。
 - 不能在“收到 S”时立即 finalize：ctl/path 两个 ring 独立 drain，S 可能
   先于 R 被读到；必须先合并/收集完本轮事件。
 - `start_glusterfs_trace()` 在子进程里只做 ring drain（丢弃 stale 事件）；

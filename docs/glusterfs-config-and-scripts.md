@@ -1,11 +1,23 @@
 # GlusterFS 配置、初始树与脚本
 
+> **历史文档（2026-11）**：多 VM 3-3 的 config/scripts/restore 记录，不是
+> 当前单机 runbook。当前单机流程见
+> [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)；
+> restore 脚本参考见
+> [`HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)；
+> 文档索引见 [`README.md`](README.md)。
+
 > 状态：config/scripts/restore 已实现；D1 BPF standalone smoke 已通过，
 > D2 executor integration 待执行
 > 日期：2026-11-15（2026-11-18 更新实现状态与 D1 结果）
 > 范围：GlusterFS 3-3 replica 3 的 config、InitialDir 加载、generate_test_files、
 > prefill/restore、node-up/node-down、mount 选项
 > 相关：`docs/glusterfs-adaptation-plan.md`、`docs/executor-file-tree-restore.md`
+>
+> 单机变体：1 glusterd + 3 本地 brick + replica 3 + 3 FUSE mount 的
+> 三 client 方案见 `docs/single-host-multi-client.md`；本文仍是多 VM 3-3。
+> Horcrux 基线可选的 ucov/KCOV/DAG 采集设计见
+> `docs/horcrux-feedback-measurement.md`（measurement only，默认关闭）。
 
 > 配置来源：`fuzz-config/all-config/glusterfs` 是原版 Monarch 的多拓扑矩阵
 > （2-1/3-1/3-2/6-1/6-2；distributed/disperse/replica），不是本计划 v1 的目标。
@@ -49,6 +61,13 @@
 [ ] 不要直接复用 fuzz-config/all-config/glusterfs 下的原版矩阵配置
 [ ] 复用 VM 时确认 test-volume 是 replica 3；旧 mode 先 gluster volume stop/delete test-volume
 ```
+
+如果启用 Horcrux ucov（`libucov.so`），server 端 glusterd/brick 必须设置
+`UCOV_ROLE=server`；新 libucov 把未设置当成 client，会跳过 `/root/areas`，
+导致 server 端覆盖率为空。client 端 FUSE 不要设置 `UCOV_ROLE`；单机
+3-FUSE 方案还要为每个 mount 设置独立的 `UCOV_SPEC_FIFO`，见
+`docs/single-host-multi-client.md` §3.4 和
+`HorcruxSourceCode/native/ucov/README.md`。
 
 当前没有独立 `prefill.sh`；首轮 `receive_execute` 的 `restore_initial_file_tree()`
 由 reset client 执行，等价于 prefill。不再依赖 manager 复制 prefill 脚本。

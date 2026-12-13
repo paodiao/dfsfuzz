@@ -1,5 +1,11 @@
 # NFS v1 Review Backlog
 
+> **历史文档（2026-11-27）**：NFS review backlog 快照，不是当前 runbook。
+> 当前 NFS 单机 3-mount 运行见
+> [`HorcruxSourceCode/RUN_NFS_48H.md`](../HorcruxSourceCode/RUN_NFS_48H.md)；
+> 详细计划见 [`nfs-full-support-plan.md`](nfs-full-support-plan.md)；
+> 文档索引见 [`README.md`](README.md)。
+
 > 状态：living backlog。P0 代码已收口；P1 是已接受/需要 D2 确认的限制；P2 只记录，不在 D2 前修。
 > 范围：NFSv4.2，1 server + 3 clients，22-call normal 模式。
 > 详细原因、源码依据和验证口径见 `docs/nfs-full-support-plan.md`；本文件只维护 review 状态。

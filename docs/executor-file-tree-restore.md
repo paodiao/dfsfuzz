@@ -1,5 +1,10 @@
 # Executor 文件树恢复设计
 
+> **Reference（2026-11）**：EIFuzz/Go pipeline 的 executor restore 设计，不是
+> Horcrux Python 的当前 runbook。当前 restore 脚本见
+> [`HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)；
+> 文档索引见 [`README.md`](README.md)。
+
 > 状态：HMDFS/GlusterFS restore 路径已实现；D1 BPF standalone smoke 已通过，
 > D2 executor integration 待执行；GlusterFS 恢复/角色细节见总计划
 > 日期：2026-11-08（2026-11-18 更新实现状态与 D1 结果）

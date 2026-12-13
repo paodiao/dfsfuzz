@@ -1,5 +1,12 @@
 # GlusterFS 适配代码链 Review Backlog
 
+> **历史文档（2026-11-19）**：GlusterFS 适配 review backlog 快照，不是当前
+> runbook。当前 GlusterFS 流程见
+> [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)；
+> 当前 review 状态以代码/测试和
+> [`horcrux-review-findings.md`](horcrux-review-findings.md) 为准；
+> 文档索引见 [`README.md`](README.md)。
+
 > 日期：2026-11-19  
 > 范围：GlusterFS 适配的 profile/config/runtime、tracer/parser/DAG、DCT/seed/path mutation、directed C1/C2、fuzzer/manager feedback/corpus 代码链。测试和文档只作为辅助证据。  
 > 状态：living backlog。P0 已修；P1/P2 按状态逐步处理，不要求一次清空。

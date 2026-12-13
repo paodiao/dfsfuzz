@@ -1,9 +1,20 @@
 # NFS 1 server + 3 clients 全功能支持实施计划
 
+> **历史文档（2026-11）**：多 VM NFS 全功能实施计划，不是当前单机 runbook。
+> 当前 NFS 单机 3-mount 运行见
+> [`HorcruxSourceCode/RUN_NFS_48H.md`](../HorcruxSourceCode/RUN_NFS_48H.md)；
+> restore 脚本见
+> [`HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)；
+> 文档索引见 [`README.md`](README.md)。
+
 > 状态：已实现；tracer 正常路径字段矩阵已在目标 VM 验证通过，待 D2 4-VM
 > 日期：2026-11-26（2026-11-27 更新验证结果）
 > 范围：NFSv4.2，1 server + 3 clients（4 VMs），GlusterFS v1 同级的 22-call 功能集（FuncID 0–20 槽位，NFS 不发 15、实际 20 个），CSAN on、C2SAN off、server/client feedback on，normal（non-fault）模式。
 > 依据：`docs/glusterfs-adaptation-plan.md`、`docs/glusterfs-tracer-implementation-spec.md`、`docs/glusterfs-config-and-scripts.md`、`docs/executor-file-tree-restore.md`、`docs/glusterfs-nfs-adaptation-plan.md`，以及 2026-11-25/26 的 5.15 VM 实测结果。
+>
+> 单机 3-client 变体（1 nfsd + 3 个 loopback server address + 每 mount
+> 独立 UTS hostname）见 `docs/single-host-multi-client.md`；本文仍是
+> 1 server + 3 client VM。
 
 标记约定：
 
@@ -630,7 +641,7 @@ struct nfs_entry_val {
   - `nfs4_file_open`：`-EOPENSTALE (518)` 丢弃；其他原样；FuncID 用 entry 捕获的 `filp->f_flags & O_TRUNC`，不能在 kretprobe 再读 `f_flags`（返回后已被 `do_dentry_open` 清除）。
   - `nfs_file_read/write`：0 或正字节数原样；负 errno 原样；`-EIOCBQUEUED` 仅 async DIO，v1 不预期。
   - `nfs4_xattr_get_nfs4_user`：0 或正长度原样；负 errno 原样。
-- `FMODE_CREATED=0x100000`、`FMODE_OPENED=0x80000`、`O_CREAT=0x40`、`O_DIRECTORY=0x10000`、`O_APPEND=0x400`、**`ATTR_SIZE=1<<3`（0x8）**、**`ATTR_OPEN=1<<15`（0x8000）**。注意 HMDFS BPF 里写的 `ATTR_SIZE 1<<10` 是错的，不要照抄；NFS 5.15 必须用 `include/linux/fs.h` 的值。
+- `FMODE_CREATED=0x100000`、`FMODE_OPENED=0x80000`、`O_CREAT=0x40`、`O_DIRECTORY=0x10000`、`O_APPEND=0x400`、**`ATTR_SIZE=1<<3`（0x8）**、**`ATTR_OPEN=1<<15`（0x8000）**。HMDFS BPF 旧版曾误写 `ATTR_SIZE 1<<10`，EIFuzz/Monarch/Horcrux 已统一修正为 `1u<<3`；NFS 5.15 必须用 `include/linux/fs.h` 的值。
 
 #### 4.5.1 返回值语义总表（所有 probe）
 
@@ -1683,6 +1694,7 @@ if (!strcmp(dfs_name, "nfs")) {
 - server executor `trace_enabled_for=true`，但只写空 trace header；不 attach nfs_trace。
 - `write_metadata` server `lfs_based=false` → `stat_cnt=-1`；parser 正常。
 - 若 server coverage 始终为 0：先确认是否同一 `kernel-5.15-nfs-bzImage`、`remote_cover_enable`/`remote_cover_disable` 日志、`in_kernel(SERVER)=1`、以及 handle `0x30+i` 是否与镜像匹配；不要把 nfsd 的 VFS 事件当 client 事件。
+- Horcrux 侧的 measurement-only 采集（不复用 executor 的完整控制流、不改 nfsd）见 `docs/horcrux-feedback-measurement.md`：NFS 直接用同一批 `0x30..0x93` handle，每轮读 `srv_new/srv_total`，不按 client 归属。
 
 **确认当前 kernel（不是原版 image）是否带 NFS remote hook**：
 
@@ -2217,7 +2229,7 @@ O_CREAT           0x40
 O_DIRECTORY       0x10000
 O_APPEND          0x400
 O_TRUNC           0x200
-ATTR_SIZE         (1 << 3)    # 0x8; 不是 HMDFS 的 1<<10
+ATTR_SIZE         (1 << 3)    # 0x8; HMDFS 旧版曾误写 1<<10，已三臂修正
 ATTR_OPEN         (1 << 15)   # 0x8000; open(O_TRUNC) 的 handle_truncate 标记
 EOPENSTALE        518
 ```
