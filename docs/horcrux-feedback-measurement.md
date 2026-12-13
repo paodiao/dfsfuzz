@@ -1292,6 +1292,39 @@ manager.log（feedback 根目录；默认与 run_dir 相同）:
 dagPairs 4567, dagSched 89, dagVertices 456, dagHB 789, dagCC 321, bugs 4
 ```
 
+### Resume 前提：run-dir 和 feedback root
+
+| 目录 | 内容 | 作用 |
+|---|---|---|
+| `--run-dir` | `config.json`、`seed_tree.json`、`summary.json`、`driver.log`、`consistency.csv`、`diagnostics.csv`、`bugs/` | 审计、结果、bug 签名 |
+| feedback root（`--feedback-dir`；未设置时就是 `--run-dir`） | `feedback_state.jsonl`、`coverage.csv`、`dag.csv`、`manager.log`、`feedback_diags.jsonl`、`collector_failures.jsonl`、`feedback/`、`feedback_tmp/` | 反馈统计和 resume 状态 |
+
+- 只续 coverage/DAG/manager.log：至少 feedback root 要相同。
+- 要完整接续 consistency/diagnostics/bug signature/summary：`--run-dir`
+  也要相同。
+- 只给 `--feedback-dir` 不给 `--run-dir`：run-dir 会新建，反馈统计连续，
+  但 run-dir 产物不连续。
+- 如果上次设了单独的 `--feedback-dir`，这次 `--run-dir` 和 `--feedback-dir`
+  都要填回原值。
+- 最省事：两个目录都用上次的值；上次没单独设 `--feedback-dir` 时，只传
+  原来的 `--run-dir` 即可。
+
+`--resume-feedback` 的 CLI 前提：
+
+- 必须同时有 `--collect-feedback`；
+- 必须显式给 `--run-dir` 或 `--feedback-dir`；
+- 上次用 `--feedback-keep summary` 时，继续带 `--feedback-keep summary` 和
+  `--dag-bin`。
+
+resume 前确认 `feedback_state.jsonl` 存在且非空。同一个 run-dir resume 会覆盖
+`config.json`/`seed_tree.json`/`summary.json`；run-dir 下的 `driver.log` 和
+`consistency.csv`/`diagnostics.csv`（文件非空时）会追加，feedback root 下的
+`manager.log`、`coverage.csv`/`dag.csv`、`feedback_state.jsonl`、
+`feedback_diags.jsonl`（有诊断时）也会追加。旧 config/seed_tree/summary 先备份。
+
+state 会校验 `--dfs-type` 和 `--mounts` 列表（顺序和 TOP 字符串都一致；
+不一致会直接失败）。build/volume 不会自动校验，需人工保证。
+
 `feedback_state.jsonl` 记录成功反馈轮的**新增** PC / pair hash / sched bit、
 round/progress 计数、DAG 累计值，以及重建 `coverage.csv`/`dag.csv` 所需的
 每轮样本数（`cli_pcs`/`srv_pcs`/`events`）和该轮完整 DAG hash 列表
@@ -1306,22 +1339,25 @@ journal 对 `coverage.csv`/`dag.csv` 做一次 reconcile；如果崩溃发生在
 行。损坏或被截断的 UTF-8 尾行按 partial append 处理，不会让 resume 变成
 traceback。
 
-崩溃重启时复用同一个 `--feedback-dir`（未设置时就是 `--run-dir`）并加
-`--resume-feedback`；fuzzer 从 `next_round` 继续，`coverage.csv`/`dag.csv`
-的 iteration 继续，`manager.log` 的 `executed`/`bugs` 也继续累计。feedback
-根目录已有 state、CSV、日志或 raw round 时，未传 `--resume-feedback` 会拒绝
-启动，避免新旧 run 混写；新 campaign 请换新目录。resume 后
-`--max-iterations` 从最后一个已 journal 的 round 继续；该 round 之后、崩溃
-之前的纯 pre-execution skip 不会记录，所以边界可能略有偏差。
-`--duration-sec` 是本次进程的时长，不累计。resume 只恢复反馈统计，不恢复
+崩溃重启时，要完整接续就复用同一个 `--run-dir` 和 `--feedback-dir`；只续
+反馈统计至少要复用同一个 feedback root。加 `--resume-feedback` 后，fuzzer
+从 `next_round` 继续，`coverage.csv`/`dag.csv` 的 iteration 继续，
+`manager.log` 的 `executed`/`bugs` 也继续累计。feedback 根目录已有 state、
+CSV、日志或 raw round 时，未传 `--resume-feedback` 会拒绝启动，避免新旧 run
+混写；新 campaign 请换新目录。resume 后 `--max-iterations` 从最后一个已
+journal 的 round 继续；该 round 之后、崩溃之前的纯 pre-execution skip 不会
+记录，所以边界可能略有偏差。`--duration` 是本次进程的时长，不累计；
+不传 `--seed` 会按当前时间生成新 seed。resume 只恢复反馈统计，不恢复
 command map、RNG、corpus 或搜索轨迹；崩溃后仍需先恢复 mount/TOP/ucov。
 
 ### Resume 约束
 
-- **同一套插桩 build / volume**：coverage PC 是地址空间相关的。resume 必须
-  使用同一套 DFS / `libucov` / FUSE / `horcrux-dag` build，以及同一个
-  GlusterFS volume。重建或换 volume 后请使用新的 feedback root；DAG pair
-  hash 是语义 hash，但生成它的 helper 版本也应对应。
+- **同一套插桩 build / volume（人工保证）**：coverage PC 是地址空间相关的。
+  resume 必须使用同一套 DFS / `libucov` / FUSE / `horcrux-dag` build，以及
+  同一个 GlusterFS volume。重建或换 volume 后请使用新的 feedback root；DAG
+  pair hash 是语义 hash，但生成它的 helper 版本也应对应。
+- **feedback 采集参数**：resume 时保留原来的 `--dag-bin`、trace/FUSE 等参数；
+  否则新轮次的 coverage/DAG 会缺，累计统计却看起来还在增长。
 - **state append 失败**：如果 `feedback_state.jsonl` 停止增长，feedback 会
   降级，coverage/DAG CSV 可能也不再写。检查 `driver.log` 和
   `feedback_diags.jsonl`，修复磁盘/权限后重启并 `--resume-feedback`。
@@ -1329,8 +1365,12 @@ command map、RNG、corpus 或搜索轨迹；崩溃后仍需先恢复 mount/TOP/
   没有 coverage/DAG 记录；raw round 可能保留在 `feedback/round-*`，当前
   resume 不会自动 re-ingest。
 - **旧 journal**：d5f4ea9 格式缺 `cli_pcs`/`srv_pcs`/`events`，d46d0e3
-  格式缺 `row_pair_hashes`；累计统计可以恢复，但旧轮不会补 CSV 行。
+  格式缺 `row_pair_hashes`；累计统计可以恢复。d46d0e3 的 coverage 行可以补，
+  DAG 行不会补；d5f4ea9 两类都不补。
 - **单写者**：同一个 feedback root 不要同时跑两个 fuzzer；当前没有锁文件。
+
+完整操作步骤和 Resume Checklist 见
+`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md` 的 11.2 节。
 
 新 journal 的 DAG 记录同时保存该轮完整 `row_pair_hashes`，重放 `dag.csv` 时
 `pair_hashes` 列与原始 helper 输出一致；旧格式记录没有该字段，不会补对应

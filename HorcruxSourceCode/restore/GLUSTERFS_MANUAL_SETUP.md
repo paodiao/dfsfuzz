@@ -568,6 +568,8 @@ done
 
 ## 11. 启动 fuzzer
 
+### 11.1 正常启动
+
 fuzzer 的 `--mounts` 必须是 TOP：
 
 ```bash
@@ -598,8 +600,52 @@ sudo python3 /home/HorcruxSourceCode/dfsFuzzer.py \
 `--initial-tree generated` 会扫描实际 TOP，要求 TOP 非空。Horcrux Python
 fuzzer 不读 `shared.file` 等 manifest。
 
-如果 fuzzing 过程中系统崩溃，先恢复 GlusterFS mount / TOP / ucov 到一致
-状态，然后复用同一个输出目录并加 `--resume-feedback`：
+### 11.2 Resume 上次 run
+
+崩溃后先把 GlusterFS mount / TOP / ucov 恢复到和上次 run 一致的状态，再启动
+fuzzer。resume 只负责接统计，不负责 remount、bootstrap 或修 TOP；如果 crash
+后 mount/ucov 已经没了，先按第 4-8 节恢复环境。
+
+#### 先分清两个目录
+
+| 目录 | 里面有什么 | 作用 |
+|---|---|---|
+| `--run-dir` | `config.json`、`seed_tree.json`、`summary.json`、`driver.log`、`consistency.csv`、`diagnostics.csv`、`bugs/` | 审计、结果、bug 签名 |
+| feedback root（`--feedback-dir`；未设置时就是 `--run-dir`） | `feedback_state.jsonl`、`coverage.csv`、`dag.csv`、`manager.log`、`feedback_diags.jsonl`、`collector_failures.jsonl`、`feedback/`、`feedback_tmp/` | 反馈统计和 resume 状态 |
+
+- 只续 coverage/DAG/manager.log：至少 feedback root 要相同。
+- 要完整接续 consistency/diagnostics/bug signature/summary：`--run-dir`
+  也要相同。
+- 只给 `--feedback-dir` 不给 `--run-dir`：run-dir 会新建，反馈统计连续，
+  但 run-dir 产物不连续。
+- 如果上次设了单独的 `--feedback-dir`，这次 `--run-dir` 和 `--feedback-dir`
+  都要填回原值。
+- 最省事：`--run-dir` 和 `--feedback-dir` 都指向上次同一个目录。
+- 如果上次没单独设 `--feedback-dir`，这次只传原来的 `--run-dir` 就行，
+  feedback root 默认就是它。
+
+`feedback_state.jsonl` 是 resume 的状态来源。正常 `close()` 会从 journal
+reconcile `coverage.csv`/`dag.csv`；崩溃后由 resume 自动补缺失行。feedback
+root 已有 state、CSV、日志或 raw round 时，不带 `--resume-feedback` 会拒绝
+启动；新 campaign 请换新目录。
+
+#### 必须一致
+
+```text
+[ ] --dfs-type 相同
+[ ] --mounts 相同，顺序和 TOP 字符串都一致（state 会校验）
+[ ] 同一套 DFS / libucov / FUSE / horcrux-dag build
+[ ] 同一个 GlusterFS volume
+[ ] feedback_state.jsonl 存在且非空
+[ ] mount / TOP / ucov 已恢复；TOP 与旧 run 的 seed_tree/起始状态一致
+[ ] 输出目录仍在本地盘、不在 GlusterFS mount 内
+[ ] 已备份旧 config.json / seed_tree.json / summary.json
+```
+
+build/volume 代码不会自动校验，需要人工保证。coverage PC 是地址相关的，
+重建后 resume 会把旧 PC 和新 PC 混在一起。
+
+#### 命令模板
 
 ```bash
 sudo python3 /home/HorcruxSourceCode/dfsFuzzer.py \
@@ -611,26 +657,133 @@ sudo python3 /home/HorcruxSourceCode/dfsFuzzer.py \
   --feedback-dir /path/to/old-run \
   --collect-feedback \
   --resume-feedback \
+  --initial-tree generated \
+  --seed <old-seed> \
+  --restore-cmd 'bash /home/HorcruxSourceCode/restore/restore_glusterfs.sh' \
+  --restore-conf /home/HorcruxSourceCode/restore/restore.conf \
   ...
 ```
 
-状态文件是 feedback 根目录下的 `feedback_state.jsonl`。resume 只恢复
-coverage/DAG 累计统计、round 编号和 `manager.log` 的 executed/bugs，不恢复
-command map、RNG、corpus 或搜索轨迹。`--feedback-keep summary` 删除 raw
-round 后仍然可以 resume。
+`--seed`、`--restore-cmd`、`--restore-conf`、`--duration` 等非 feedback 参数
+按上次的 run 补齐；`--trace-bin`、`--trace-bpf`、`--glusterfs-fuse-so` 等
+feedback 采集参数也要按上次补齐，否则新轮次可能没有对应的 coverage/DAG。
+不要只抄 `--resume-feedback` 这一行。不传 `--seed` 会按当前时间生成新 seed；
+旧 seed 可以在旧 `summary.json` 的 `seed` 字段里找到（所以 resume 前先备份）。
 
-journal 先于 `coverage.csv`/`dag.csv` 落盘；正常 `close()` 会从 journal
-reconcile 两个 CSV，崩溃后则由 resume 自动补写缺失的 CSV 行。已有 state、
-CSV、日志或 raw round 时，如果不加 `--resume-feedback`，fuzzer 会拒绝启动；
-新 campaign 请换新的 `--run-dir`。resume 后 `--max-iterations` 从最后一个
-已 journal 的 round 继续，该 round 之后的纯 pre-execution skip 不会记录；
-`--duration-sec` 是本次进程时长，不累计。
+上次用 `--feedback-keep summary` 的话，这次继续带：
 
-resume 必须使用同一套 DFS / `libucov` / FUSE / `horcrux-dag` build 和同一个
-GlusterFS volume；coverage PC 是地址相关的，重建或换 volume 后请使用新的
-feedback root。同一个 feedback root 也不要同时跑两个 fuzzer。若
-`feedback_state.jsonl` 停止增长，检查 `driver.log` 和
-`feedback_diags.jsonl`。
+```bash
+--feedback-keep summary \
+--dag-bin /home/HorcruxSourceCode/bin/horcrux-dag
+```
+
+#### CLI 前提
+
+```text
+--resume-feedback 必须同时有 --collect-feedback
+--resume-feedback 必须显式给 --run-dir 或 --feedback-dir；不会自动猜上次目录
+--feedback-keep summary 必须带 --dag-bin
+```
+
+`--dry-run` 只打印配置，不会加载 `feedback_state.jsonl` 或 replay CSV；真正验证
+resume 要启动一次。
+
+#### 会覆盖 / 会追加什么
+
+同一个 run-dir resume 会覆盖：
+
+```text
+config.json
+seed_tree.json
+summary.json
+```
+
+会追加（run-dir）：
+
+```text
+driver.log
+consistency.csv / diagnostics.csv（同 run-dir 且文件非空时追加）
+```
+
+会追加（feedback root）：
+
+```text
+manager.log
+coverage.csv / dag.csv
+feedback_state.jsonl
+feedback_diags.jsonl（有诊断时追加）
+```
+
+resume 前先把旧 run 的 `config.json` / `seed_tree.json` / `summary.json` 复制
+一份；即使 resume 在 startup consistency 阶段失败，也可能已经写入了新的
+config/seed_tree/summary。
+
+#### 恢复什么 / 不恢复什么
+
+恢复：
+
+```text
+coverage/DAG 累计集合和计数
+round 编号
+manager.log 的 executed/bugs
+summary 的 coverage/DAG/rounds/bugs 累计字段
+```
+
+不恢复：
+
+```text
+command map / RNG / corpus / 搜索轨迹
+上一进程的 elapsed
+不会重新执行已经 journal 的 round
+```
+
+`--seed` 可以不同；即使 seed 相同，resume 也不是原来的搜索轨迹
+（command map/RNG/corpus 不恢复）。想保持原 seed 的起点，把 `--seed` 也带上。
+
+#### `--max-iterations` / `--duration`
+
+```text
+--max-iterations 是累计 round 边界，不是本次额外轮数。
+最后一个已 journal 的 round 之后、崩溃之前的纯 pre-execution skip 不会记录，
+所以边界可能略有偏差。
+
+--duration 是本次进程的时长，不累计。
+```
+
+#### 重启后检查
+
+```text
+[ ] feedback_state.jsonl 继续增长
+[ ] coverage.csv / dag.csv 最后 iteration 继续
+[ ] manager.log 的 executed/cliCover/srvCover/bugs 从旧值继续，不是从 0
+[ ] summary.json 有 resumed=true / resume_from_round / prior_rounds_executed
+[ ] feedback_diags.jsonl 里如果有 "resume CSV replay"，说明补了 CSV 行
+[ ] 只有一个 fuzzer 在跑
+```
+
+#### 常见失败
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `feedback state not found` | 目录不对 / state 被删 | 找回旧目录；没有就新 run |
+| `feedback state is empty` | state 0 字节 | 用新目录 |
+| `mounts do not match` | `--mounts` 顺序或 TOP 变了 | 用回原参数 |
+| `feedback state already exists` | 旧目录没加 `--resume-feedback` | 加 `--resume-feedback` 或换新目录 |
+| `leftover feedback artifacts without feedback_state.jsonl` | 旧目录有 CSV/日志/raw，但 state 丢了 | 找回 state，或换新目录 |
+| `--resume-feedback requires --run-dir or --feedback-dir` | 没显式给目录 | 补目录参数 |
+| `--feedback-keep summary requires --dag-bin` | summary 模式没带 dag-bin | 补 `--dag-bin` |
+| state 停止增长 | 磁盘/权限/state append 失败 | 看 `driver.log` / `feedback_diags.jsonl` |
+
+#### 已知限制
+
+```text
+- crash 正好发生在 state append 时，该轮 coverage/DAG 可能缺失；
+  raw round 不会自动 re-ingest。
+- 旧 journal（d5f4ea9/d46d0e3 格式）能恢复累计统计；
+  d46d0e3 的 coverage 行可补，DAG 行不补；d5f4ea9 两类都不补。
+- feedback_state.jsonl 是 append-only，会随轮数增长；不会自动 compact。
+- 同一个 feedback root 没有锁文件，不要同时跑两个 fuzzer。
+```
 
 ## 12. Feedback 模式
 
@@ -799,4 +952,5 @@ restore_glusterfs.sh
 [ ] 如果开了 summary，horcrux-dag 已编译
 [ ] 如果要事件 DAG，horcrux-trace-gfs 和 BPF object 已编译
 [ ] fuzzer --mounts 使用 TOP，不是挂载根
+[ ] 如果是 resume：已按 11.2 的 Resume Checklist 检查
 ```

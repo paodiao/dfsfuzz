@@ -266,8 +266,23 @@ Each run creates ``runs/<dfs>_<timestamp>_<seed>/``:
   coverage PCs are address-based and become incomparable after a rebuild.
   On resume, ``--max-iterations`` continues from the last journalled round
   (pure pre-execution skips after that round are not recorded), and
-  ``--duration-sec`` is per-process, not cumulative.  This resumes
-  statistics only, not the command map, RNG or corpus.
+  ``--duration`` is per-process, not cumulative.  This resumes
+  statistics only, not the command map, RNG or corpus.  For a full resume,
+  reuse both the same ``--run-dir`` and the same ``--feedback-dir`` (or just
+  the same ``--run-dir`` when feedback uses the default root).  The feedback
+  root stores ``feedback_state.jsonl``, ``coverage.csv``, ``dag.csv`` and
+  ``manager.log``; the run directory stores ``config.json``,
+  ``seed_tree.json``, ``summary.json``, ``driver.log``, ``consistency.csv``
+  and ``diagnostics.csv``.  Reusing only the feedback root continues the
+  feedback statistics but starts new run-directory artifacts.  The feedback
+  root must still contain a non-empty ``feedback_state.jsonl``.
+  ``--resume-feedback`` also requires an explicit ``--run-dir`` or
+  ``--feedback-dir``.  Keep the original feedback collection flags
+  (``--dag-bin``, trace/FUSE options, ``--feedback-keep``) so new rounds
+  collect the same data.  A resume rewrites
+  ``config.json``/``seed_tree.json`` and may overwrite ``summary.json``;
+  archive them first if needed.  See ``restore/GLUSTERFS_MANUAL_SETUP.md``
+  for the full checklist.
 
 Optional branch-coverage / event-level DAG collection is **off by default**
 and does not feed the command map.  It is collected only for rounds that pass
