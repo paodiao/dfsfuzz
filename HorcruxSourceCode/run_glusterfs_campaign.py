@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import shlex
 import signal
@@ -33,10 +34,9 @@ from guidance_state import guidance_exists, guidance_path, sparse_weight_count
 from restore import setup_glusterfs as setup
 
 
-KNOWN_ASAN_MARKERS = (
-    "asan_poisoning.cc:37",
-    "__nptl_deallocate_tsd",
-)
+KNOWN_ASAN_CHECK = "asan_poisoning.cc:37"
+KNOWN_ASAN_EXTRA_CHECKS: tuple[str, ...] = ()
+KNOWN_ASAN_STACK = "__nptl_deallocate_tsd"
 RESERVED_FUZZER_OPTIONS = {
     "--mounts": 3,
     "--run-dir": 1,
@@ -68,6 +68,24 @@ def _duration(value: str, *, allow_zero: bool = False) -> int:
     return seconds
 
 
+def _option_value(args: list[str], option: str) -> str | None:
+    """Return the last value for ``option`` in an argv list."""
+    value = None
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == option:
+            if index + 1 >= len(args):
+                raise CampaignError("%s needs a value" % option)
+            value = args[index + 1]
+            index += 2
+            continue
+        if token.startswith(option + "="):
+            value = token.split("=", 1)[1]
+        index += 1
+    return value
+
+
 def _load_fuzzer_config(path: str) -> dict:
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -85,6 +103,8 @@ def _load_fuzzer_config(path: str) -> dict:
     fuzzer = os.path.abspath(os.path.expanduser(fuzzer))
     if not os.path.isfile(fuzzer):
         raise CampaignError("fuzzer executable not found: %s" % fuzzer)
+    if _option_value(args, "--dfs-type") != "glusterfs":
+        raise CampaignError("campaign requires --dfs-type glusterfs")
     if "--collect-feedback" not in args:
         raise CampaignError("campaign requires --collect-feedback in fuzzer args")
     index = 0
@@ -160,6 +180,75 @@ def _append_record(run_dir: str, record: dict) -> None:
         os.fsync(handle.fileno())
 
 
+def _guidance_int(payload: dict, key: str, default: int,
+                  *, allow_minus_one: bool = False) -> int:
+    value = payload.get(key, default)
+    if value is None:
+        value = default
+    if isinstance(value, bool):
+        raise CampaignError("guidance %s must be an integer" % key)
+    try:
+        result = int(value)
+    except (TypeError, ValueError) as exc:
+        raise CampaignError("guidance %s must be an integer" % key) from exc
+    if result < -1 or (result == -1 and not allow_minus_one):
+        raise CampaignError("guidance %s has invalid value %r" % (key, value))
+    return result
+
+
+def _guidance_number(payload: dict, key: str, default: float) -> float:
+    value = payload.get(key, default)
+    if value is None:
+        value = default
+    if isinstance(value, bool):
+        raise CampaignError("guidance %s must be a number" % key)
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise CampaignError("guidance %s must be a number" % key) from exc
+    if not math.isfinite(number) or number < 0:
+        raise CampaignError(
+            "guidance %s must be finite and non-negative" % key)
+    return number
+
+
+def _guidance_weights(payload: dict) -> dict[str, dict[str, int]]:
+    raw = payload.get("weights")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise CampaignError("guidance weights must be an object")
+    weights: dict[str, dict[str, int]] = {}
+    for root, row in raw.items():
+        if not isinstance(row, dict):
+            raise CampaignError(
+                "guidance weights row for %r must be an object" % (root,))
+        converted: dict[str, int] = {}
+        for parallel, weight in row.items():
+            if isinstance(weight, bool) or not isinstance(weight, int) or \
+                    weight < 0:
+                raise CampaignError(
+                    "guidance weight %r/%r must be a non-negative integer" %
+                    (root, parallel))
+            converted[str(parallel)] = int(weight)
+        weights[str(root)] = converted
+    return weights
+
+
+def _weights_regressed(previous: dict[str, dict[str, int]],
+                       current: dict[str, dict[str, int]]) -> str:
+    """Return the first sparse weight that decreased, or an empty string."""
+    for root in set(previous) | set(current):
+        previous_row = previous.get(root, {})
+        current_row = current.get(root, {})
+        for parallel in set(previous_row) | set(current_row):
+            before = int(previous_row.get(parallel, 1))
+            after = int(current_row.get(parallel, 1))
+            if after < before:
+                return "%s/%s" % (root, parallel)
+    return ""
+
+
 def _read_guidance(run_dir: str) -> dict | None:
     path = guidance_path(run_dir)
     if not guidance_exists(path):
@@ -171,22 +260,34 @@ def _read_guidance(run_dir: str) -> dict | None:
         raise CampaignError("cannot read guidance state %s: %s" % (path, exc)) from exc
     if not isinstance(payload, dict):
         raise CampaignError("guidance state is not an object: %s" % path)
-    weights = payload.get("weights") or {}
-    if not isinstance(weights, dict):
-        raise CampaignError("guidance weights are not an object")
+    weights = _guidance_weights(payload)
+    baseline_dirty = payload.get("baseline_dirty", False)
+    if not isinstance(baseline_dirty, bool):
+        raise CampaignError("guidance baseline_dirty must be a boolean")
+    dirty_since = _guidance_int(
+        payload, "baseline_dirty_since_iteration", -1, allow_minus_one=True)
+    if not baseline_dirty and dirty_since != -1:
+        raise CampaignError(
+            "guidance baseline_dirty_since_iteration must be -1 when clean")
     return {
-        "iteration": int(payload.get("iteration", 0) or 0),
-        "max_period": float(payload.get("max_period", 0.0) or 0.0),
-        "last_confirm_period": float(
-            payload.get("last_confirm_period", 0.0) or 0.0),
-        "update_count": int(payload.get("update_count", 0) or 0),
-        "last_update_iteration": int(
-            payload.get("last_update_iteration", -1) or 0),
-        "baseline_dirty": bool(payload.get("baseline_dirty", False)),
-        "baseline_dirty_since_iteration": int(
-            payload.get("baseline_dirty_since_iteration", -1) or 0),
+        "iteration": _guidance_int(payload, "iteration", 0),
+        "max_period": _guidance_number(payload, "max_period", 0.0),
+        "last_confirm_period": _guidance_number(
+            payload, "last_confirm_period", 0.0),
+        "update_count": _guidance_int(payload, "update_count", 0),
+        "last_update_iteration": _guidance_int(
+            payload, "last_update_iteration", -1, allow_minus_one=True),
+        "baseline_dirty": baseline_dirty,
+        "baseline_dirty_since_iteration": dirty_since,
+        "weights": weights,
         "nondefault_weights": sparse_weight_count(weights),
     }
+
+
+def _initial_run_state_exists(run_dir: str, feedback_root: str) -> bool:
+    if os.path.exists(guidance_path(run_dir)):
+        return True
+    return _resume_ready(feedback_root)
 
 
 def _fuse_pids_by_mount(mounts: list[str]) -> dict[str, list[int]]:
@@ -298,11 +399,29 @@ def _monitor_fuzzer(proc: subprocess.Popen, mounts: list[str],
         time.sleep(max(0.2, interval_sec))
 
 
-def _classify_asan_since(start_time: float) -> str:
+def _known_asan_log(text: str) -> bool:
+    """Return True only for the known fiber CHECK, with no other CHECK.
+
+    ASan CHECK lines are short and may be followed by an
+    ``asan_descriptions.cc`` CHECK.  A log is a known false positive only
+    when it contains both the poisoning line and the nptl deallocation stack,
+    and every ``CHECK failed`` line in it is the poisoning line.
+    """
+    if KNOWN_ASAN_CHECK not in text or KNOWN_ASAN_STACK not in text:
+        return False
+    allowed = (KNOWN_ASAN_CHECK,) + KNOWN_ASAN_EXTRA_CHECKS
+    for line in text.splitlines():
+        if "CHECK failed" in line and \
+                not any(check in line for check in allowed):
+            return False
+    return True
+
+
+def _classify_asan_since(wall_start: float) -> str:
     known = False
     for path in glob.glob("/root/daemon-log.*"):
         try:
-            if os.path.getmtime(path) + 2 < start_time:
+            if os.path.getmtime(path) + 2 < wall_start:
                 continue
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
                 text = handle.read()
@@ -310,7 +429,7 @@ def _classify_asan_since(start_time: float) -> str:
             continue
         if "ERROR: AddressSanitizer" in text:
             return "real"
-        if any(marker in text for marker in KNOWN_ASAN_MARKERS):
+        if _known_asan_log(text):
             known = True
         elif "CHECK failed" in text:
             return "real"
@@ -329,6 +448,7 @@ def _run_setup(args: argparse.Namespace, *, rebootstrap: bool,
         "--volume", args.setup_volume,
         "--mounts", *args.mounts,
         "--fifos", *args.setup_fifos,
+        "--top-name", args.top_marker,
     ])
     if rebootstrap and initial and args.initial_reset_ucov:
         command.append("--reset-ucov")
@@ -410,6 +530,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--continue-on-bug", action="store_true")
     parser.add_argument("--allow-missing-guidance", action="store_true")
     args = parser.parse_args(argv)
+    if not args.top_marker or "/" in args.top_marker or \
+            args.top_marker in (".", ".."):
+        parser.error("--top-marker must be a single path component")
     if args.segment_sec <= 0:
         parser.error("--segment-sec must be positive")
     if args.initial_reset_ucov or args.initial_seed_source:
@@ -458,24 +581,28 @@ def main(argv: list[str] | None = None) -> int:
     if os.geteuid() != 0:
         log("campaign must run as root")
         return 2
-    os.makedirs(args.run_dir, exist_ok=True)
+    try:
+        os.makedirs(args.run_dir, exist_ok=True)
+    except OSError as exc:
+        log("cannot create run-dir %s: %s" % (args.run_dir, exc))
+        return 2
     feedback_root = _feedback_root(args.run_dir, args.feedback_dir)
     try:
         lock = _acquire_lock(os.path.join(args.run_dir, "campaign.lock"))
-    except CampaignError as exc:
-        log(str(exc))
+    except (CampaignError, OSError) as exc:
+        log("cannot acquire campaign lock: %s" % exc)
         return 2
     try:
         fuzzer_config = _load_fuzzer_config(args.fuzzer_config)
         try:
             if args.initial_rebootstrap:
+                if _initial_run_state_exists(args.run_dir, feedback_root):
+                    log("--initial-rebootstrap requires a fresh run-dir/"
+                        "feedback-dir (run state already exists)")
+                    return 2
                 _run_setup(args, rebootstrap=True, initial=True)
         except CampaignError as exc:
             log("initial setup failed: %s" % exc)
-            return 2
-        healthy, pids = _mounts_healthy(args.mounts)
-        if not healthy:
-            log("initial mounts are unhealthy; use --initial-rebootstrap")
             return 2
         prior_summary = _read_summary(args.run_dir) or {}
         prior_bugs = int(prior_summary.get("bugs", 0) or 0)
@@ -496,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
                 log("mounts are unhealthy after remount; stopping")
                 return 2
             mount_start = time.monotonic()
+            mount_wall_start = time.time()
             resume = _resume_ready(feedback_root)
             if resume and not guidance_exists(guidance_path(args.run_dir)) \
                     and not args.allow_missing_guidance:
@@ -527,7 +655,7 @@ def main(argv: list[str] | None = None) -> int:
                                  args.term_grace_sec)
             summary = _read_summary(args.run_dir) or {}
             guidance = _read_guidance(args.run_dir)
-            asan = _classify_asan_since(mount_start)
+            asan = _classify_asan_since(mount_wall_start)
             if asan == "real":
                 _write_segment_record(args, {
                     "segment": segment, "outcome": outcome,
@@ -584,13 +712,16 @@ def main(argv: list[str] | None = None) -> int:
                 return 6
             if guidance is not None:
                 if previous_guidance is not None:
+                    regressed_weight = _weights_regressed(
+                        previous_guidance["weights"], guidance["weights"])
                     if (guidance["max_period"] + 1e-9 <
                             previous_guidance["max_period"] or
                             guidance["update_count"] <
                             previous_guidance["update_count"] or
-                            guidance["nondefault_weights"] <
-                            previous_guidance["nondefault_weights"]):
-                        log("guidance regressed across segments; stopping")
+                            regressed_weight):
+                        log("guidance regressed across segments%s; stopping" %
+                            ((" (weight %s)" % regressed_weight)
+                             if regressed_weight else ""))
                         return 6
                 log("segment %d: max_period=%.3f update_count=%d "
                     "weights=%d dirty=%s" % (
@@ -611,6 +742,15 @@ def main(argv: list[str] | None = None) -> int:
                     time.monotonic() - started >= args.total_sec:
                 break
         return 0
+    except CampaignError as exc:
+        log(str(exc))
+        return 2
+    except OSError as exc:
+        log("campaign I/O error: %s" % exc)
+        return 2
+    except KeyboardInterrupt:
+        log("interrupted")
+        return 130
     finally:
         try:
             lock.close()

@@ -21,6 +21,7 @@ def _args(run_dir):
         setup_volume="horcrux-test-volume",
         mounts=["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
         setup_fifos=["/root/a", "/root/b", "/root/c"],
+        top_marker="test_dfs_fuzzer",
         initial_reset_ucov=False,
         initial_seed_source="",
         remount_timeout_sec=10,
@@ -39,6 +40,17 @@ class CampaignConfigTest(unittest.TestCase):
                     "--dfs-type", "glusterfs", "--collect-feedback"]}, handle)
             config = campaign._load_fuzzer_config(path)
             self.assertEqual(config["fuzzer"], os.path.abspath(fuzzer))
+
+    def test_requires_glusterfs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "fuzzer.json")
+            fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            open(fuzzer, "w", encoding="utf-8").close()
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--dfs-type", "nfs", "--collect-feedback"]}, handle)
+            with self.assertRaises(campaign.CampaignError):
+                campaign._load_fuzzer_config(path)
 
     def test_rejects_reserved_option(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -131,10 +143,44 @@ class CampaignStateTest(unittest.TestCase):
             self.assertIsNotNone(data)
             self.assertEqual(data["max_period"], 3.5)
             self.assertGreaterEqual(data["nondefault_weights"], 1)
+            self.assertTrue(data["weights"])
 
     def test_missing_guidance(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertIsNone(campaign._read_guidance(temp))
+
+    def test_invalid_guidance_number_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with open(campaign.guidance_path(temp), "w",
+                      encoding="utf-8") as handle:
+                json.dump({"max_period": "not-a-number"}, handle)
+            with self.assertRaises(campaign.CampaignError):
+                campaign._read_guidance(temp)
+
+    def test_weights_regressed_detects_value_drop(self):
+        self.assertTrue(campaign._weights_regressed(
+            {"root": {"parallel": 2}}, {"root": {}}))
+        self.assertTrue(campaign._weights_regressed(
+            {"root": {}}, {"root": {"parallel": 0}}))
+        self.assertEqual(campaign._weights_regressed(
+            {"root": {"parallel": 2}},
+            {"root": {"parallel": 3, "other": 3}}), "")
+        self.assertEqual(campaign._weights_regressed(
+            {"root": {"parallel": 2}},
+            {"root": {"parallel": 3}}), "")
+
+    def test_initial_state_exists(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertFalse(campaign._initial_run_state_exists(temp, temp))
+            with open(campaign.guidance_path(temp), "w",
+                      encoding="utf-8") as handle:
+                handle.write("{}")
+            self.assertTrue(campaign._initial_run_state_exists(temp, temp))
+        with tempfile.TemporaryDirectory() as temp:
+            with open(os.path.join(temp, "feedback_state.jsonl"), "w",
+                      encoding="utf-8") as handle:
+                handle.write('{"type":"meta"}\n')
+            self.assertTrue(campaign._initial_run_state_exists(temp, temp))
 
 
 class CampaignAsanTest(unittest.TestCase):
@@ -156,6 +202,54 @@ class CampaignAsanTest(unittest.TestCase):
                     campaign._classify_asan_since(0), "known")
             with mock.patch.object(campaign.glob, "glob",
                                    return_value=[real]), \
+                    mock.patch.object(campaign.os.path, "getmtime",
+                                      return_value=100):
+                self.assertEqual(
+                    campaign._classify_asan_since(0), "real")
+
+
+class CampaignAsanWindowTest(unittest.TestCase):
+    def test_old_log_skipped_by_wall_clock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "daemon-log.1")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("AddressSanitizer CHECK failed: "
+                             "asan_poisoning.cc:37\n"
+                             "__nptl_deallocate_tsd\n")
+            old = time.time() - 3600
+            os.utime(path, (old, old))
+            with mock.patch.object(campaign.glob, "glob",
+                                   return_value=[path]):
+                self.assertEqual(
+                    campaign._classify_asan_since(time.time()), "none")
+                self.assertEqual(
+                    campaign._classify_asan_since(time.time() - 7200),
+                    "known")
+
+    def test_known_requires_both_markers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "daemon-log.1")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("AddressSanitizer CHECK failed: "
+                             "asan_poisoning.cc:37\n")
+            with mock.patch.object(campaign.glob, "glob",
+                                   return_value=[path]), \
+                    mock.patch.object(campaign.os.path, "getmtime",
+                                      return_value=100):
+                self.assertEqual(
+                    campaign._classify_asan_since(0), "real")
+
+    def test_known_does_not_mask_other_check(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "daemon-log.1")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("AddressSanitizer CHECK failed: "
+                             "asan_poisoning.cc:37\n"
+                             "__nptl_deallocate_tsd\n"
+                             "AddressSanitizer CHECK failed: "
+                             "asan_descriptions.cc:80\n")
+            with mock.patch.object(campaign.glob, "glob",
+                                   return_value=[path]), \
                     mock.patch.object(campaign.os.path, "getmtime",
                                       return_value=100):
                 self.assertEqual(
@@ -190,7 +284,39 @@ class CampaignMonitorTest(unittest.TestCase):
         killpg.assert_called()
 
 
+class CampaignMainTest(unittest.TestCase):
+    def test_main_reports_campaign_errors_without_traceback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = SimpleNamespace(
+                run_dir=temp, feedback_dir="", fuzzer_config="/missing")
+            lock = mock.Mock()
+            with mock.patch.object(campaign, "_parse_args",
+                                   return_value=args), \
+                    mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(campaign.os, "geteuid", create=True,
+                                      return_value=0), \
+                    mock.patch.object(campaign, "_acquire_lock",
+                                      return_value=lock), \
+                    mock.patch.object(
+                        campaign, "_load_fuzzer_config",
+                        side_effect=campaign.CampaignError("bad config")):
+                self.assertEqual(campaign.main([]), 2)
+            lock.close.assert_called_once()
+
+
 class CampaignSetupTest(unittest.TestCase):
+    def test_top_name_is_passed_to_setup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = _args(temp)
+            args.top_marker = "custom_top"
+            with mock.patch.object(
+                    campaign.subprocess, "run",
+                    return_value=SimpleNamespace(returncode=0)) as run:
+                campaign._run_setup(args, rebootstrap=True, initial=False)
+            command = run.call_args.args[0]
+            index = command.index("--top-name")
+            self.assertEqual(command[index + 1], "custom_top")
+
     def test_initial_seed_not_used_on_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
             args = _args(temp)
