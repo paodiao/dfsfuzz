@@ -75,7 +75,7 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
             "source": "/dev/sda",
             "options": "rw",
         }
-        with mock.patch.object(setup, "findmnt_info", return_value=parent), \
+        with mock.patch.object(setup, "findmnt_exact", return_value=parent), \
                 mock.patch.object(setup, "run") as run:
             setup.unmount_glusterfs("/mnt/gfsA")
         run.assert_not_called()
