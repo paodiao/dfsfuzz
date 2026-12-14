@@ -145,9 +145,9 @@ ignored.
 - `asan_poisoning.cc:37` **and** `__nptl_deallocate_tsd` with no other
   `CHECK failed` line is the known fiber false positive; the campaign
   remounts and continues;
-- a log with only one of those markers, any other `CHECK failed`, or any
-  other `ERROR: AddressSanitizer` stops the campaign and preserves the
-  logs.
+- a log whose `CHECK failed` line has only one of those markers, any other
+  `CHECK failed`, or any other `ERROR: AddressSanitizer` stops the campaign
+  and preserves the logs.
 
 Inspect a suspected log before changing the matcher:
 
