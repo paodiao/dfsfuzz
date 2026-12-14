@@ -95,6 +95,12 @@ JSON fuzzer config:
 }
 ```
 
+`--dag-bin` must point to an already-built `horcrux-dag` helper; the campaign
+does not compile it. Build it with the Go 1.22+ command in
+[`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md) section 12.3, and
+make sure the path matches the `go build -o` output (the example uses
+`/home/HorcruxSourceCode/bin/horcrux-dag`).
+
 The runner appends `--top-marker`, `--mounts`, `--run-dir`, `--duration`,
 optional `--feedback-dir`, and `--resume-feedback` when a feedback state
 exists.  When `--recover-on-bug` is enabled (default), it also passes

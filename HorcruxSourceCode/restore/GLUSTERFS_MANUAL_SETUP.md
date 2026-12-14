@@ -1130,6 +1130,14 @@ feedback_diags.jsonl
 
 ### 12.3 编译 Go DAG helper
 
+需要 Go 1.22 或更高版本（`dag_baseline/go.mod` 声明 `go 1.22`）。先确认：
+
+```bash
+go version
+```
+
+如果没有 Go 或版本低于 1.22，请先从 <https://go.dev/dl/> 安装。然后编译：
+
 ```bash
 cd /home/HorcruxSourceCode/dag_baseline
 mkdir -p ../bin
