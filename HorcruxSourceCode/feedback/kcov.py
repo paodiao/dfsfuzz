@@ -19,7 +19,7 @@ KCOV_ENABLE = 0x6364
 KCOV_DISABLE = 0x6365
 KCOV_TRACE_PC = 0
 KCOV_PATH = "/sys/kernel/debug/kcov"
-KCOV_ENTRIES = 64 * 1024
+KCOV_ENTRIES = 256 * 1024
 
 # Linux mmap(2) constants.  Python's mmap module refuses to map debugfs
 # files whose fstat().st_size is zero, so the fallback below calls libc

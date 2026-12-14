@@ -333,6 +333,9 @@ class CallRecorderTest(unittest.TestCase):
 
 
 class KcovReadTest(unittest.TestCase):
+    def test_kcov_entries_are_256k(self):
+        self.assertEqual(KCOV_ENTRIES, 256 * 1024)
+
     def test_full_buffer_clamps_to_entries_minus_one(self):
         sampler = KcovSampler()
         sampler.mapping = bytearray(8 + KCOV_ENTRIES * 8)

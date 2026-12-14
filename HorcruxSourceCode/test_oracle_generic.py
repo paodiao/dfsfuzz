@@ -6,6 +6,7 @@ synthetic metadata and a temporary local directory.
 """
 import contextlib
 import csv
+import errno
 import io
 import os
 import random
@@ -13,6 +14,7 @@ import shutil
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from commands import (Ano, Command, Relation, configure_commands, get_commands)
 from commands_map import CommandMap
@@ -23,9 +25,9 @@ from dfsFuzzer import (Eris, _write_aborted_row, hmdfs_same_dir_rename_target,
                        top_level_param_indices, _valid_test_path)
 from fileTree import FileTree
 from feedback.fs_md import _is_nfs_silly
-from oracle_generic import (FileMeta, canonical_hmdfs_name, compare_snapshots,
-                            filter_nfs, is_nfs_silly_name,
-                            normalize_symlink)
+from oracle_generic import (FileMeta, OracleError, canonical_hmdfs_name,
+                            check_round, compare_snapshots, filter_nfs,
+                            is_nfs_silly_name, normalize_symlink, snapshot)
 from run_utils import diff_signature
 from tree_state import TreeState, is_nfs_silly_name as tree_nfs_silly_name
 
@@ -34,6 +36,48 @@ def meta(mode=stat.S_IFREG | 0o644, nlink=1, size=10, mtime=1, checksum=1,
          symlink="", xattr=None):
     return FileMeta(mode, nlink, size, mtime, checksum, symlink,
                     xattr or {})
+
+
+class OracleMountErrorTest(unittest.TestCase):
+    def test_root_scandir_enotconn_raises(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch("oracle_generic.os.scandir",
+                            side_effect=OSError(errno.ENOTCONN,
+                                                "transport endpoint")):
+                with self.assertRaises(OracleError):
+                    snapshot(root, "glusterfs")
+
+    def test_root_lstat_enotconn_raises(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch("oracle_generic.os.lstat",
+                            side_effect=OSError(errno.ENOTCONN,
+                                                "transport endpoint")):
+                with self.assertRaises(OracleError):
+                    snapshot(root, "glusterfs")
+
+    def test_nested_fatal_error_raises(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "f")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            real_lstat = os.lstat
+
+            def failing_lstat(value):
+                if value == path:
+                    raise OSError(errno.ENOTCONN, "dead")
+                return real_lstat(value)
+
+            with mock.patch("oracle_generic.os.lstat",
+                            side_effect=failing_lstat):
+                with self.assertRaises(OracleError):
+                    snapshot(root, "glusterfs")
+
+    def test_check_round_propagates_oracle_error(self):
+        with mock.patch("oracle_generic.snapshot",
+                        side_effect=OracleError("dead mount")):
+            with self.assertRaises(OracleError):
+                check_round(["/mnt/a"], "glusterfs", retries=1,
+                            retry_sec=0.0, settle_sec=0.0)
 
 
 class OracleRulesTest(unittest.TestCase):

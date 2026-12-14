@@ -10,6 +10,7 @@ not part of Horcrux.
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
@@ -17,6 +18,30 @@ import time
 import zlib
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
+
+
+class OracleError(RuntimeError):
+    """A mount is unreadable; this is not an empty/inconsistent tree."""
+
+
+FATAL_ORACLE_ERRNOS = frozenset(
+    value for value in (
+        getattr(errno, "ENOTCONN", None),
+        getattr(errno, "EIO", None),
+        getattr(errno, "ENODEV", None),
+    ) if value is not None
+)
+
+
+def _fatal_oserror(exc: OSError) -> bool:
+    return exc.errno in FATAL_ORACLE_ERRNOS
+
+
+def _raise_if_fatal(exc: OSError, path: str) -> None:
+    if _fatal_oserror(exc):
+        raise OracleError(
+            "mount became unreadable at %s: %s" % (path, exc)) from exc
+
 
 NFS_SILLY_RE = re.compile(r"^\.nfs[0-9a-fA-F]{24}$")
 
@@ -76,7 +101,8 @@ def read_xattrs(path: str) -> Dict[str, str]:
         return {}
     try:
         names = _listxattr(path)
-    except OSError:
+    except OSError as exc:
+        _raise_if_fatal(exc, path)
         return {}
     result: Dict[str, str] = {}
     for name in names:
@@ -85,10 +111,13 @@ def read_xattrs(path: str) -> Dict[str, str]:
         value = b""
         try:
             value = _getxattr(path, name, follow_symlinks=False)
-        except (OSError, TypeError):
+        except (OSError, TypeError) as exc:
+            if isinstance(exc, OSError):
+                _raise_if_fatal(exc, path)
             try:
                 value = _getxattr(path, name)
-            except OSError:
+            except OSError as inner:
+                _raise_if_fatal(inner, path)
                 value = b""
         if isinstance(value, (bytes, bytearray)):
             result[name] = bytes(value).hex()
@@ -140,12 +169,14 @@ def normalize_symlink(target: str, mount: str, rel: str,
 def _make_meta(path: str, mount: str, rel: str, all_mounts=None):
     try:
         lst = os.lstat(path)
-    except OSError:
+    except OSError as exc:
+        _raise_if_fatal(exc, path)
         return None
     is_link = stat.S_ISLNK(lst.st_mode)
     try:
         st = lst if is_link else os.stat(path)
-    except OSError:
+    except OSError as exc:
+        _raise_if_fatal(exc, path)
         return None
 
     mode = st.st_mode
@@ -155,7 +186,8 @@ def _make_meta(path: str, mount: str, rel: str, all_mounts=None):
     if stat.S_ISREG(mode):
         try:
             checksum = file_checksum(path)
-        except OSError:
+        except OSError as exc:
+            _raise_if_fatal(exc, path)
             checksum = 0
     if is_link:
         try:
@@ -165,7 +197,8 @@ def _make_meta(path: str, mount: str, rel: str, all_mounts=None):
             # normalized target length so NFS's size comparison does not
             # produce a false positive across different mount prefixes.
             size = len(os.fsencode(symlink))
-        except OSError:
+        except OSError as exc:
+            _raise_if_fatal(exc, path)
             symlink = ""
 
     return FileMeta(
@@ -187,13 +220,17 @@ def snapshot(mount: str, dfs_type: str, skip_root: bool = False,
 
     if not skip_root:
         meta = _make_meta(mount, mount, ".", all_mounts)
-        if meta is not None:
-            result["."] = meta
+        if meta is None:
+            raise OracleError("cannot stat mount root %s" % mount)
+        result["."] = meta
 
-    def walk(path: str, rel: str) -> None:
+    def walk(path: str, rel: str, is_root: bool = False) -> None:
         try:
             iterator = os.scandir(path)
-        except OSError:
+        except OSError as exc:
+            if is_root or _fatal_oserror(exc):
+                raise OracleError(
+                    "cannot scan mount directory %s: %s" % (path, exc)) from exc
             return
         with iterator:
             for entry in iterator:
@@ -204,10 +241,11 @@ def snapshot(mount: str, dfs_type: str, skip_root: bool = False,
                         result[child_rel] = meta
                     if entry.is_dir(follow_symlinks=False):
                         walk(entry.path, child_rel)
-                except OSError:
+                except OSError as exc:
+                    _raise_if_fatal(exc, entry.path)
                     continue
 
-    walk(mount, "")
+    walk(mount, "", is_root=True)
     return result
 
 
