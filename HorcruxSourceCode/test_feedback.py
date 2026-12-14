@@ -586,6 +586,10 @@ class _DeadDaemon(_FakeDaemon):
 
 
 class TraceDaemonArgsTest(unittest.TestCase):
+    def test_default_ready_timeout(self):
+        daemon = TraceDaemon("", "nfs")
+        self.assertEqual(daemon.ready_timeout, 10.0)
+
     def _args(self, bpf_path):
         captured = {}
 
@@ -671,6 +675,10 @@ class TraceDaemonReadyTest(unittest.TestCase):
 
 
 class ServerCovReadyTest(unittest.TestCase):
+    def test_default_ready_timeout(self):
+        daemon = ServerCovDaemon("")
+        self.assertEqual(daemon.ready_timeout, 10.0)
+
     def _run(self, detail, timeout=5.0):
         with tempfile.TemporaryDirectory() as round_dir:
             class FakePopen:

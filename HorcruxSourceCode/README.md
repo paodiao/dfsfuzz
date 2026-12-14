@@ -342,7 +342,7 @@ Horcrux supplies the userspace collectors/loader.  The tracer and NFS
 server collector write per-round ``trace.ready``/``server_cov.ready`` status
 files before the workload starts; rebuild native binaries and Python
 together, because an old binary without ``--ready`` is treated as
-unavailable after a 5s timeout.  Build the helper with:
+unavailable after a 10s timeout.  Build the helper with:
 
 ```bash
 cd dag_baseline

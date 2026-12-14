@@ -28,7 +28,7 @@ class TraceDaemon:
         self.proc: Optional[subprocess.Popen] = None
         self.ready = True
         self.ready_detail = {}
-        self.ready_timeout = 5.0
+        self.ready_timeout = 10.0
         self.stats_path: Optional[str] = None
         self.stats = {}
         self._stats_read = False
