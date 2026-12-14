@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import math
 import os
@@ -168,6 +169,20 @@ def _read_summary(run_dir: str) -> dict | None:
     except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def _startup_allowed(summary: dict) -> bool:
+    """Return whether the fuzzer was allowed to start fuzzing.
+
+    New summaries carry the explicit startup_allowed flag.  Older summaries
+    either have startup_dirty_continued (a dirty baseline that continued) or
+    only startup_ok.
+    """
+    if "startup_allowed" in summary:
+        return bool(summary["startup_allowed"])
+    if summary.get("startup_dirty_continued"):
+        return True
+    return summary.get("startup_ok", True) is not False
 
 
 def _append_record(run_dir: str, record: dict) -> None:
@@ -493,7 +508,25 @@ def _remount_or_fallback(args: argparse.Namespace, segment: int) -> bool:
     return True
 
 
+def _guidance_record(guidance):
+    """Compact guidance for campaign records; never duplicate weights."""
+    if not isinstance(guidance, dict):
+        return guidance
+    record = dict(guidance)
+    weights = record.pop("weights", None)
+    if weights is None:
+        record["weights_sha256"] = ""
+    else:
+        payload = json.dumps(
+            weights, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        record["weights_sha256"] = hashlib.sha256(payload).hexdigest()
+    return record
+
+
 def _write_segment_record(args: argparse.Namespace, record: dict) -> None:
+    if isinstance(record.get("guidance"), dict):
+        record = dict(record)
+        record["guidance"] = _guidance_record(record["guidance"])
     _append_record(args.run_dir, record)
     log_path = os.path.join(args.run_dir, "campaign", "campaign.log")
     with open(log_path, "a", encoding="utf-8") as handle:
@@ -677,8 +710,9 @@ def main(argv: list[str] | None = None) -> int:
                     return 4
             bugs = int(summary.get("bugs", prior_bugs) or 0)
             startup_ok = summary.get("startup_ok", True)
+            startup_allowed = _startup_allowed(summary)
             if (outcome == "exited" and proc.returncode not in (0, None)
-                    and startup_ok is not False):
+                    and startup_allowed):
                 _write_segment_record(args, {
                     "segment": segment, "outcome": outcome,
                     "fuzzer_returncode": proc.returncode,
@@ -696,7 +730,10 @@ def main(argv: list[str] | None = None) -> int:
                 "guidance": guidance,
                 "asan": asan,
             })
-            if startup_ok is False:
+            if startup_ok is False and startup_allowed:
+                log("fuzzer startup check found differences; continuing "
+                    "with the dirty baseline")
+            if not startup_allowed:
                 log("fuzzer startup consistency check failed; stopping")
                 return 5
             if summary.get("guidance_save_error"):

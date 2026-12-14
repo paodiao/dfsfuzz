@@ -169,6 +169,18 @@ class CampaignStateTest(unittest.TestCase):
             {"root": {"parallel": 2}},
             {"root": {"parallel": 3}}), "")
 
+    def test_startup_allowed(self):
+        self.assertTrue(campaign._startup_allowed({}))
+        self.assertTrue(campaign._startup_allowed({"startup_ok": True}))
+        self.assertFalse(campaign._startup_allowed({"startup_ok": False}))
+        self.assertTrue(campaign._startup_allowed({
+            "startup_ok": False, "startup_allowed": True}))
+        self.assertTrue(campaign._startup_allowed({
+            "startup_ok": False, "startup_dirty_continued": True}))
+        self.assertFalse(campaign._startup_allowed({
+            "startup_ok": False, "startup_allowed": False,
+            "startup_dirty_continued": True}))
+
     def test_initial_state_exists(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertFalse(campaign._initial_run_state_exists(temp, temp))
@@ -316,6 +328,37 @@ class CampaignSetupTest(unittest.TestCase):
             command = run.call_args.args[0]
             index = command.index("--top-name")
             self.assertEqual(command[index + 1], "custom_top")
+
+    def test_guidance_record_strips_weights(self):
+        guidance = {"max_period": 1.5, "nondefault_weights": 1,
+                    "weights": {"root": {"parallel": 2}}}
+        record = campaign._guidance_record(guidance)
+        self.assertNotIn("weights", record)
+        self.assertIn("weights_sha256", record)
+        self.assertEqual(record["nondefault_weights"], 1)
+        self.assertEqual(record["max_period"], 1.5)
+        self.assertIn("weights", guidance)
+
+    def test_guidance_record_hash_is_order_independent(self):
+        one = campaign._guidance_record(
+            {"weights": {"root": {"a": 2, "b": 3}}})
+        two = campaign._guidance_record(
+            {"weights": {"root": {"b": 3, "a": 2}}})
+        self.assertEqual(one["weights_sha256"], two["weights_sha256"])
+
+    def test_segment_record_omits_weights(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = SimpleNamespace(run_dir=temp)
+            guidance = {"max_period": 1.5, "nondefault_weights": 1,
+                        "weights": {"root": {"parallel": 2}}}
+            campaign._write_segment_record(
+                args, {"segment": 1, "guidance": guidance})
+            path = os.path.join(temp, "campaign", "campaign.jsonl")
+            with open(path, "r", encoding="utf-8") as handle:
+                record = json.loads(handle.readline())
+            self.assertNotIn("weights", record["guidance"])
+            self.assertIn("weights_sha256", record["guidance"])
+            self.assertIn("weights", guidance)
 
     def test_initial_seed_not_used_on_fallback(self):
         with tempfile.TemporaryDirectory() as temp:

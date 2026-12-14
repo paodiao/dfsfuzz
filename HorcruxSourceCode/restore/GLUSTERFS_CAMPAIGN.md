@@ -126,10 +126,13 @@ run-dir for full strategy continuity.
 
 If the previous segment ended with `baseline_dirty=true`, the startup
 consistency check uses the baseline retry/settle budget.  A completed check
-that still finds differences is not fatal: the fuzzer logs
-`startup_dirty_continued` and continues with `baseline_dirty=true` so the
-normal baseline confirmation/restore logic can handle it.  A dead mount or
-an oracle exception is still fatal.
+that still finds differences is not fatal: `summary.json` keeps
+`startup_ok=false` and sets `startup_allowed=true` and
+`startup_dirty_continued=true`; the fuzzer continues with
+`baseline_dirty=true` so the normal baseline confirmation/restore logic can
+handle it.  The campaign uses `startup_allowed`, not `startup_ok`, to decide
+whether fuzzing may continue.  A dead mount or an oracle exception is still
+fatal.
 
 Do not set `--initial-tree horcrux` in a campaign: it pre-processes the tree
 and is not compatible with resuming the existing tree.
