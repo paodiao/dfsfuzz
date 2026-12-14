@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest import mock
 
 from restore import setup_glusterfs as setup
@@ -78,6 +79,85 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 mock.patch.object(setup, "run") as run:
             setup.unmount_glusterfs("/mnt/gfsA")
         run.assert_not_called()
+
+    def test_remount_does_not_touch_server_side(self):
+        args = SimpleNamespace(
+            server="192.168.0.59",
+            volume="horcrux-test-volume",
+            mounts=["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
+            fifos=["/root/shmID-tid-A", "/root/shmID-tid-B",
+                   "/root/shmID-tid-C"],
+        )
+        pool = {"client": list(range(1, 17))}
+        with ExitStack() as stack:
+            patches = {
+                "fuzzer_running": False,
+                "is_service_active": True,
+                "validate_volume": None,
+                "volume_started": True,
+                "wait_for_bricks": True,
+                "check_pool": pool,
+                "broker_pid": 123,
+                "client_shms": "1,2,3",
+                "validate_mountpoints": None,
+                "force_stop_fuse_clients": True,
+                "wait_no_fuse_clients": None,
+                "verify_mounts": None,
+                "check_fuse_fifos": None,
+                "log": None,
+            }
+            mocks = {name: stack.enter_context(mock.patch.object(
+                setup, name, return_value=value))
+                for name, value in patches.items()}
+            unmount = stack.enter_context(mock.patch.object(
+                setup, "unmount_glusterfs"))
+            mount_one = stack.enter_context(mock.patch.object(
+                setup, "mount_one"))
+            for name in ("require_command",):
+                stack.enter_context(mock.patch.object(setup, name))
+            setup.remount_clients(args)
+        self.assertEqual(unmount.call_count, 3)
+        self.assertEqual(mount_one.call_count, 3)
+        self.assertEqual(mocks["check_fuse_fifos"].call_count, 1)
+        self.assertEqual(
+            mocks["check_fuse_fifos"].call_args.kwargs["expected_shms"],
+            "1,2,3")
+
+    def test_remount_rejects_fuzzer_running(self):
+        args = SimpleNamespace(
+            server="192.168.0.59", volume="horcrux-test-volume",
+            mounts=["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
+            fifos=["/a", "/b", "/c"])
+        with mock.patch.object(setup, "fuzzer_running", return_value=True), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.remount_clients(args)
+
+    def test_parse_rejects_remount_with_rebootstrap(self):
+        with self.assertRaises(SystemExit):
+            setup.parse_args(["--remount", "--rebootstrap",
+                              "--server", "192.168.0.59"])
+
+    def test_parse_remount_requires_server(self):
+        with self.assertRaises(SystemExit):
+            setup.parse_args(["--remount"])
+
+    def test_unmount_dead_mount_with_volume_marker(self):
+        info = {
+            "target": "/mnt/gfsA",
+            "fstype": "unknown",
+            "source": "192.168.0.59:/horcrux-test-volume",
+            "options": "rw",
+        }
+        with mock.patch.object(setup, "findmnt_exact", return_value=info), \
+                mock.patch.object(setup, "is_mounted",
+                                  side_effect=[False, False, False]), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            setup.unmount_glusterfs(
+                "/mnt/gfsA", volume="horcrux-test-volume",
+                allow_dead=True)
+        run.assert_called_once()
 
     def test_brick_pids_parses_volume_status(self):
         status = "\n".join([
@@ -766,7 +846,7 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(
                     setup, "unmount_glusterfs",
-                    side_effect=lambda mount: order.append("unmount")))
+                    side_effect=lambda mount, **kwargs: order.append("unmount")))
             stack.enter_context(
                 mock.patch.object(setup, "wait_no_fuse_clients"))
             stack.enter_context(mock.patch.object(setup, "run"))

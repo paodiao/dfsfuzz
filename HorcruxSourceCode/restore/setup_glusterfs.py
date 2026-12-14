@@ -69,9 +69,10 @@ def require_command(command: str) -> None:
 
 
 def run(command: list[str], *, check: bool = True,
-        stdin: int | None = None) -> subprocess.CompletedProcess:
+        stdin: int | None = None,
+        timeout: float | None = None) -> subprocess.CompletedProcess:
     log("+ " + " ".join(shlex.quote(part) for part in command))
-    return subprocess.run(command, check=check, stdin=stdin)
+    return subprocess.run(command, check=check, stdin=stdin, timeout=timeout)
 
 
 def capture(command: list[str]) -> str:
@@ -112,8 +113,67 @@ def findmnt_info(path: str) -> dict | None:
     }
 
 
-def is_mounted(path: str) -> bool:
+def _unescape_mountinfo(value: str) -> str:
+    # /proc/self/mountinfo escapes space, tab, newline and backslash.
+    return (value.replace("\\040", " ").replace("\\011", "\t")
+            .replace("\\012", "\n").replace("\\134", "\\"))
+
+
+def _mountinfo_entry(path: str) -> dict | None:
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8",
+                  errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 7:
+            continue
+        mountpoint = _unescape_mountinfo(fields[4])
+        if mountpoint != path:
+            continue
+        try:
+            separator = fields.index("-")
+        except ValueError:
+            return None
+        if separator + 2 >= len(fields):
+            return None
+        return {
+            "target": mountpoint,
+            "fstype": fields[separator + 1],
+            "source": _unescape_mountinfo(fields[separator + 2]),
+            "options": fields[5],
+        }
+    return None
+
+
+def findmnt_exact(path: str) -> dict | None:
+    """Return the exact mount entry, never a parent mount.
+
+    ``findmnt -T`` resolves a missing mountpoint to its parent.  A dead FUSE
+    mount can also make the userspace helper fail, so try the exact
+    ``-M`` form and finally /proc/self/mountinfo.
+    """
+    output = capture(["findmnt", "-M", path, "-no",
+                      "TARGET,FSTYPE,SOURCE,OPTIONS"])
+    if output:
+        parts = output.split(None, 3)
+        if len(parts) >= 3 and parts[0] == path:
+            return {
+                "target": parts[0],
+                "fstype": parts[1],
+                "source": parts[2],
+                "options": parts[3] if len(parts) > 3 else "",
+            }
     info = findmnt_info(path)
+    if info and info["target"] == path:
+        return info
+    return _mountinfo_entry(path)
+
+
+def is_mounted(path: str) -> bool:
+    info = findmnt_exact(path)
     return bool(info and info["target"] == path)
 
 
@@ -555,22 +615,62 @@ def validate_mountpoints(mounts: list[str]) -> None:
             die("mount path is not a directory: %s" % mount)
 
 
-def unmount_glusterfs(mount: str) -> None:
-    info = findmnt_info(mount)
+def unmount_glusterfs(mount: str, *, volume: str | None = None,
+                      allow_dead: bool = False) -> None:
+    info = findmnt_exact(mount)
     if not info or info["target"] != mount:
-        # findmnt -T also resolves an unmounted path to its parent mount;
-        # only an exact target is a mountpoint we may unmount.
+        # Only an exact target is a mountpoint we may unmount.
         return
     if info["fstype"] not in GLUSTER_FSTYPES:
-        die("refusing to unmount non-GlusterFS mount: %s (%s)" %
-            (mount, info["fstype"]))
-    run(["umount", mount], check=False)
+        if not allow_dead:
+            die("refusing to unmount non-GlusterFS mount: %s (%s)" %
+                (mount, info["fstype"]))
+        # A dead FUSE mount may report an empty/unknown fstype.  Allow it
+        # only when the exact entry still identifies our Gluster volume.
+        source = info.get("source", "")
+        options = info.get("options", "")
+        source_volume = source.rsplit(":", 1)[-1].lstrip("/") if ":" in source else ""
+        if not ((volume and source_volume == volume) or
+                "glusterfs" in source or "glusterfs" in options):
+            die("refusing to unmount non-GlusterFS mount: %s (%s)" %
+                (mount, info["fstype"]))
+    run(["umount", mount], check=False, timeout=30)
     if is_mounted(mount):
-        run(["umount", "-f", mount], check=False)
+        run(["umount", "-f", mount], check=False, timeout=30)
     if is_mounted(mount):
-        run(["umount", "-l", mount], check=False)
+        run(["umount", "-l", mount], check=False, timeout=30)
     if is_mounted(mount):
         die("failed to unmount GlusterFS mount: %s" % mount)
+
+
+def force_stop_fuse_clients(fifos: list[str], timeout: float = 10.0) -> bool:
+    """Terminate only FUSE clients that carry our per-mount ucov FIFO."""
+    pids = running_fuse_client_pids(fifos)
+    if not pids:
+        return True
+    log("warning: forcing FUSE client exit: %s" %
+        ", ".join(str(pid) for pid in pids))
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not running_fuse_client_pids(fifos):
+            return True
+        time.sleep(0.1)
+    for pid in running_fuse_client_pids(fifos):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not running_fuse_client_pids(fifos):
+            return True
+        time.sleep(0.1)
+    return not running_fuse_client_pids(fifos)
 
 
 def volume_info(volume: str, timeout: float = 30.0) -> str:
@@ -1004,6 +1104,49 @@ def seed_tree(mounts: list[str], baseline: str, top_name: str,
     log("baseline %s matches TOP counts" % baseline)
 
 
+def volume_started(volume: str) -> bool:
+    info = volume_info(volume)
+    return bool(re.search(r"^Status:\s*Started\s*$", info, re.MULTILINE))
+
+
+def remount_clients(args: argparse.Namespace) -> None:
+    """Replace the three FUSE clients without touching the server side."""
+    if not args.server:
+        die("--remount requires --server")
+    if fuzzer_running():
+        die("dfsFuzzer.py is running; stop it before --remount")
+    require_command("findmnt")
+    require_command("gluster")
+    require_command("systemctl")
+    require_command("mount")
+    require_command("umount")
+    require_command("mkdir")
+    require_command("pgrep")
+    if not is_service_active("glusterd"):
+        die("glusterd is inactive; use --rebootstrap")
+    validate_volume(args.volume)
+    if not volume_started(args.volume):
+        die("volume %s is not started; use --rebootstrap" % args.volume)
+    if not wait_for_bricks(args.volume):
+        die("volume %s has offline bricks; use --rebootstrap" % args.volume)
+    pool = check_pool(args.fifos)
+    if broker_pid() is None:
+        die("ucov broker is not running; use --rebootstrap")
+    shms = client_shms(pool)
+    validate_mountpoints(args.mounts)
+    for mount in args.mounts:
+        unmount_glusterfs(mount, volume=args.volume, allow_dead=True)
+    if not force_stop_fuse_clients(args.fifos):
+        die("failed to stop existing FUSE clients")
+    wait_no_fuse_clients(args.fifos)
+    for mount, fifo in zip(args.mounts, args.fifos):
+        mount_one(args.server, args.volume, mount, fifo, shms)
+    verify_mounts(args.mounts, args.volume)
+    check_fuse_fifos(args.mounts, args.fifos, timeout=10.0,
+                     expected_shms=shms)
+    log("remount complete; server side was not restarted")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="One-time mount/bootstrap setup for Horcrux GlusterFS")
@@ -1022,6 +1165,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rebootstrap", action="store_true",
                         help="unmount, stop glusterd, rebuild the ucov pool, "
                              "start glusterd/volume, and remount")
+    parser.add_argument("--remount", action="store_true",
+                        help="replace only the three FUSE clients; keep "
+                             "glusterd, bricks, broker and ucov pool")
     parser.add_argument("--reset-ucov", action="store_true",
                         help="pass --reset to native/ucov/bootstrap.py; "
                              "requires --rebootstrap")
@@ -1030,6 +1176,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "mounts or services")
     args = parser.parse_args(argv)
 
+    if args.remount and args.rebootstrap:
+        parser.error("--remount and --rebootstrap are mutually exclusive")
+    if args.remount and args.reset_ucov:
+        parser.error("--reset-ucov is not valid with --remount")
+    if args.remount and args.seed_source:
+        parser.error("--seed-source is not valid with --remount")
+    if args.remount and not args.server:
+        parser.error("--remount requires --server")
     if args.reset_ucov and not args.rebootstrap:
         parser.error("--reset-ucov requires --rebootstrap")
     if not args.volume or "/" in args.volume:
@@ -1070,7 +1224,11 @@ def dry_run_plan(args: argparse.Namespace) -> None:
         (args.baseline, args.mounts[0], args.top_name))
     log("dry-run: fuzzer --mounts=%s" %
         " ".join(fuzzer_mounts(args.mounts, args.top_name)))
-    if args.rebootstrap:
+    if args.remount:
+        log("dry-run: would require glusterd, a started volume and three "
+            "online bricks; verify the ucov pool and broker; unmount A/B/C "
+            "and remount them with the existing UCOV_SPEC_SHMS")
+    elif args.rebootstrap:
         log("dry-run: would require glusterfs/glusterfsd to resolve a "
             "Horcrux libucov (UCOV_ROLE/UCOV_SPEC_FIFO/UCOV_SPEC_SHMS) "
             "before teardown")
@@ -1119,6 +1277,10 @@ def main(argv: list[str] | None = None) -> int:
             die("pass --server (for example 192.168.0.59); 127.0.0.1 is "
                 "valid for a client mount")
 
+    if getattr(args, "remount", False) is True:
+        remount_clients(args)
+        return 0
+
     if not args.rebootstrap:
         validate_volume(args.volume)
         ensure_volume_started(args.volume)
@@ -1140,7 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
                 "systemd drop-in and rerun")
         validate_mountpoints(args.mounts)
         for mount in args.mounts:
-            unmount_glusterfs(mount)
+            unmount_glusterfs(mount, volume=args.volume, allow_dead=True)
         wait_no_fuse_clients(args.fifos)
         stop_volume(args.volume)
         run(["systemctl", "stop", "glusterd"])

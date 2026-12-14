@@ -1,0 +1,216 @@
+# -*- coding: utf-8 -*-
+"""Tests for the segmented GlusterFS campaign runner."""
+import json
+import os
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import run_glusterfs_campaign as campaign
+from commands_map import CommandMap
+from guidance_state import save_guidance
+
+
+def _args(run_dir):
+    return SimpleNamespace(
+        run_dir=run_dir,
+        setup_path=os.path.join(run_dir, "setup.py"),
+        setup_server="192.168.0.59",
+        setup_volume="horcrux-test-volume",
+        mounts=["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
+        setup_fifos=["/root/a", "/root/b", "/root/c"],
+        initial_reset_ucov=False,
+        initial_seed_source="",
+        remount_timeout_sec=10,
+        rebootstrap_timeout_sec=10,
+    )
+
+
+class CampaignConfigTest(unittest.TestCase):
+    def test_valid_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "fuzzer.json")
+            fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            open(fuzzer, "w", encoding="utf-8").close()
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--dfs-type", "glusterfs", "--collect-feedback"]}, handle)
+            config = campaign._load_fuzzer_config(path)
+            self.assertEqual(config["fuzzer"], os.path.abspath(fuzzer))
+
+    def test_rejects_reserved_option(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "fuzzer.json")
+            fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            open(fuzzer, "w", encoding="utf-8").close()
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--collect-feedback", "--duration", "1m"]}, handle)
+            with self.assertRaises(campaign.CampaignError):
+                campaign._load_fuzzer_config(path)
+
+    def test_rejects_horcrux_initial_tree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "fuzzer.json")
+            fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            open(fuzzer, "w", encoding="utf-8").close()
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--collect-feedback", "--initial-tree", "horcrux"]}, handle)
+            with self.assertRaises(campaign.CampaignError):
+                campaign._load_fuzzer_config(path)
+
+    def test_command_appends_segment_and_resume(self):
+        config = {"fuzzer": "/tmp/fuzzer.py",
+                  "args": ["--collect-feedback"]}
+        command = campaign._fuzzer_command(
+            config, run_dir="/run", mounts=["/mnt/a", "/mnt/b", "/mnt/c"],
+            top_marker="top", segment_sec=360, feedback_dir="/fb",
+            resume=True)
+        self.assertIn("--mounts", command)
+        self.assertIn(os.path.join("/mnt/a", "top"), command)
+        self.assertIn("--duration", command)
+        self.assertIn("360s", command)
+        self.assertIn("--feedback-dir", command)
+        self.assertIn("--resume-feedback", command)
+
+    def test_total_duration_allows_zero(self):
+        args = campaign._parse_args([
+            "--run-dir", os.getcwd(),
+            "--mounts", "/a", "/b", "/c",
+            "--setup-server", "192.168.0.59",
+            "--fuzzer-config", __file__,
+            "--total-sec", "0",
+        ])
+        self.assertEqual(args.total_sec, 0)
+        self.assertEqual(args.segment_sec, 360)
+
+
+class CampaignStateTest(unittest.TestCase):
+    def test_resume_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertFalse(campaign._resume_ready(temp))
+            path = os.path.join(temp, "feedback_state.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write('{"type":"meta"}\n')
+            self.assertTrue(campaign._resume_ready(temp))
+
+    def test_empty_resume_state_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "feedback_state.jsonl")
+            open(path, "w", encoding="utf-8").close()
+            with self.assertRaises(campaign.CampaignError):
+                campaign._resume_ready(temp)
+
+    def test_leftover_artifact_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with open(os.path.join(temp, "coverage.csv"), "w",
+                      encoding="utf-8") as handle:
+                handle.write("x\n")
+            with self.assertRaises(campaign.CampaignError):
+                campaign._resume_ready(temp)
+
+    def test_read_guidance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = SimpleNamespace(dfs_type="glusterfs",
+                                   mounts=["/a", "/b", "/c"], seed=1,
+                                   resume_feedback=True)
+            command_map = CommandMap()
+            command_map.increase_weight(
+                command_map.temp_root_command_list[0],
+                command_map.temp_parallel_command_list[0])
+            save_guidance(
+                campaign.guidance_path(temp), config=cfg, iteration=2,
+                command_map=command_map, max_period=3.5,
+                last_confirm_period=3.5, update_count=1,
+                last_update_iteration=2, baseline_dirty=False,
+                baseline_dirty_since_iteration=-1)
+            data = campaign._read_guidance(temp)
+            self.assertIsNotNone(data)
+            self.assertEqual(data["max_period"], 3.5)
+            self.assertGreaterEqual(data["nondefault_weights"], 1)
+
+    def test_missing_guidance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertIsNone(campaign._read_guidance(temp))
+
+
+class CampaignAsanTest(unittest.TestCase):
+    def test_known_and_real(self):
+        with tempfile.TemporaryDirectory() as temp:
+            known = os.path.join(temp, "daemon-log.1")
+            real = os.path.join(temp, "daemon-log.2")
+            with open(known, "w", encoding="utf-8") as handle:
+                handle.write("AddressSanitizer CHECK failed: "
+                             "asan_poisoning.cc:37\n"
+                             "__nptl_deallocate_tsd\n")
+            with open(real, "w", encoding="utf-8") as handle:
+                handle.write("ERROR: AddressSanitizer: heap-use-after-free\n")
+            with mock.patch.object(campaign.glob, "glob",
+                                   return_value=[known]), \
+                    mock.patch.object(campaign.os.path, "getmtime",
+                                      return_value=100):
+                self.assertEqual(
+                    campaign._classify_asan_since(0), "known")
+            with mock.patch.object(campaign.glob, "glob",
+                                   return_value=[real]), \
+                    mock.patch.object(campaign.os.path, "getmtime",
+                                      return_value=100):
+                self.assertEqual(
+                    campaign._classify_asan_since(0), "real")
+
+
+class CampaignMonitorTest(unittest.TestCase):
+    def test_hard_timeout_sends_signal(self):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.pid = 123
+        with mock.patch.object(campaign, "_mounts_healthy",
+                               return_value=(True, {})), \
+                mock.patch.object(campaign.os, "name", "posix"), \
+                mock.patch.object(campaign.os, "killpg", create=True) as killpg:
+            result = campaign._monitor_fuzzer(
+                proc, ["/mnt/a"], time.monotonic() - 1, 0.1, 0.01)
+        self.assertEqual(result, "hard_timeout")
+        killpg.assert_called()
+
+    def test_unhealthy_sends_signal(self):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.pid = 123
+        with mock.patch.object(campaign, "_mounts_healthy",
+                               return_value=(False, {})), \
+                mock.patch.object(campaign.os, "name", "posix"), \
+                mock.patch.object(campaign.os, "killpg", create=True) as killpg:
+            result = campaign._monitor_fuzzer(
+                proc, ["/mnt/a"], time.monotonic(), 100, 0.01)
+        self.assertEqual(result, "unhealthy")
+        killpg.assert_called()
+
+
+class CampaignSetupTest(unittest.TestCase):
+    def test_initial_seed_not_used_on_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = _args(temp)
+            args.initial_reset_ucov = True
+            args.initial_seed_source = "/seed"
+            with mock.patch.object(
+                    campaign.subprocess, "run",
+                    return_value=SimpleNamespace(returncode=0)) as run:
+                campaign._run_setup(args, rebootstrap=True, initial=False)
+                fallback = run.call_args.args[0]
+                self.assertNotIn("--reset-ucov", fallback)
+                self.assertNotIn("--seed-source", fallback)
+            with mock.patch.object(
+                    campaign.subprocess, "run",
+                    return_value=SimpleNamespace(returncode=0)) as run:
+                campaign._run_setup(args, rebootstrap=True, initial=True)
+                initial = run.call_args.args[0]
+                self.assertIn("--reset-ucov", initial)
+                self.assertIn("--seed-source", initial)
+
+
+if __name__ == "__main__":
+    unittest.main()
