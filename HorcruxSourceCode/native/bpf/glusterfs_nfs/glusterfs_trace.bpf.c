@@ -176,7 +176,7 @@ static __always_inline u32 gf_copy_user_str(char *dst, u32 size, u64 src,
 
 /* D: fuse_dispatch(void *async_ptr) where async_ptr = &fasync->async.
  * fasync = async_ptr - 32, fasync->finh = fasync + 8 = async_ptr - 24. */
-SEC("uprobe")
+SEC("uprobe/gf_dispatch")
 int gf_dispatch(struct pt_regs *ctx)
 {
 	u64 async = (u64)PT_REGS_PARM1(ctx);
@@ -213,7 +213,7 @@ int gf_dispatch(struct pt_regs *ctx)
 }
 
 /* R: fuse_fop_resume(fuse_state_t *state). */
-SEC("uprobe")
+SEC("uprobe/gf_resume")
 int gf_resume(struct pt_regs *ctx)
 {
 	u64 state = (u64)PT_REGS_PARM1(ctx);
@@ -316,7 +316,7 @@ int gf_resume(struct pt_regs *ctx)
 
 /* S entry: send_fuse_iov(xlator_t *this, fuse_in_header_t *finh,
  *                        struct iovec *iov_out, int count). */
-SEC("uprobe")
+SEC("uprobe/gf_send_entry")
 int gf_send_entry(struct pt_regs *ctx)
 {
 	u64 finh = (u64)PT_REGS_PARM2(ctx);
@@ -371,7 +371,7 @@ int gf_send_entry(struct pt_regs *ctx)
 }
 
 /* S return: only take the timestamp; error/finh were captured at entry. */
-SEC("uprobe")
+SEC("uprobe/gf_send_ret")
 int gf_send_ret(struct pt_regs *ctx)
 {
 	struct gf_send_key key = {0};
