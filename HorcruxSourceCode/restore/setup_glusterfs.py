@@ -75,24 +75,26 @@ def run(command: list[str], *, check: bool = True,
     return subprocess.run(command, check=check, stdin=stdin, timeout=timeout)
 
 
-def capture(command: list[str]) -> str:
+def capture(command: list[str], *, timeout: float = 30.0) -> str:
     try:
         result = subprocess.run(
             command, check=False, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    except OSError:
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
         return ""
     if result.returncode != 0:
         return ""
     return result.stdout.strip()
 
 
-def capture_merged(command: list[str]) -> str:
+def capture_merged(command: list[str], *, timeout: float = 30.0) -> str:
     try:
         result = subprocess.run(
             command, check=False, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    except OSError:
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
         return ""
     return (result.stdout or "").strip()
 
@@ -335,9 +337,13 @@ def check_ucov_binaries() -> None:
     log("ucov preflight ok: %s" % lib)
 
 
-def is_service_active(name: str) -> bool:
-    result = subprocess.run(
-        ["systemctl", "is-active", "--quiet", name], check=False)
+def is_service_active(name: str, timeout: float = 30.0) -> bool:
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "--quiet", name],
+            check=False, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
     return result.returncode == 0
 
 
@@ -433,7 +439,16 @@ def stop_leftover_glusterfsd(wait_timeout: float = 30.0,
 
 
 def fuzzer_running() -> bool:
-    return bool(capture(["pgrep", "-f", "dfsFuzzer.py"]))
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", "dfsFuzzer.py"], check=False, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    except subprocess.TimeoutExpired:
+        log("warning: pgrep timed out; assuming dfsFuzzer.py is running")
+        return True
+    except OSError:
+        return False
+    return bool((result.stdout or "").strip())
 
 
 def broker_path() -> str:
@@ -621,24 +636,39 @@ def unmount_glusterfs(mount: str, *, volume: str | None = None,
     if not info or info["target"] != mount:
         # Only an exact target is a mountpoint we may unmount.
         return
+    source = info.get("source", "")
+    options = info.get("options", "")
+    actual_volume = source_volume(source) if source else ""
     if info["fstype"] not in GLUSTER_FSTYPES:
         if not allow_dead:
             die("refusing to unmount non-GlusterFS mount: %s (%s)" %
                 (mount, info["fstype"]))
         # A dead FUSE mount may report an empty/unknown fstype.  Allow it
         # only when the exact entry still identifies our Gluster volume.
-        source = info.get("source", "")
-        options = info.get("options", "")
-        source_volume = source.rsplit(":", 1)[-1].lstrip("/") if ":" in source else ""
-        if not ((volume and source_volume == volume) or
-                "glusterfs" in source or "glusterfs" in options):
+        if volume:
+            if actual_volume != volume and not (
+                    "glusterfs" in source or "glusterfs" in options):
+                die("refusing to unmount %s: volume %r != %r" %
+                    (mount, actual_volume, volume))
+        elif not ("glusterfs" in source or "glusterfs" in options):
             die("refusing to unmount non-GlusterFS mount: %s (%s)" %
                 (mount, info["fstype"]))
-    run(["umount", mount], check=False, timeout=30)
+    elif volume and actual_volume != volume:
+        die("refusing to unmount %s: volume %r != %r" %
+            (mount, actual_volume, volume))
+
+    def try_umount(args: list[str]) -> None:
+        try:
+            run(args, check=False, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log("warning: %s did not finish: %s" %
+                (" ".join(shlex.quote(part) for part in args), exc))
+
+    try_umount(["umount", mount])
     if is_mounted(mount):
-        run(["umount", "-f", mount], check=False, timeout=30)
+        try_umount(["umount", "-f", mount])
     if is_mounted(mount):
-        run(["umount", "-l", mount], check=False, timeout=30)
+        try_umount(["umount", "-l", mount])
     if is_mounted(mount):
         die("failed to unmount GlusterFS mount: %s" % mount)
 
@@ -878,11 +908,14 @@ def mount_one(server: str, volume: str, mount: str, fifo: str,
     env_args = ["env", "-u", "UCOV_ROLE", "UCOV_SPEC_FIFO=%s" % fifo]
     if shms:
         env_args.append("UCOV_SPEC_SHMS=%s" % shms)
-    run(env_args + [
-        "mount", "-t", "glusterfs",
-        "-o", "attribute-timeout=0,entry-timeout=0",
-        "%s:%s" % (server, volume), mount,
-    ])
+    try:
+        run(env_args + [
+            "mount", "-t", "glusterfs",
+            "-o", "attribute-timeout=0,entry-timeout=0",
+            "%s:%s" % (server, volume), mount,
+        ], timeout=120)
+    except subprocess.TimeoutExpired:
+        die("mount timed out after 120s for %s" % mount)
 
 
 def verify_mounts(mounts: list[str], volume: str) -> None:
@@ -1132,6 +1165,9 @@ def remount_clients(args: argparse.Namespace) -> None:
     pool = check_pool(args.fifos)
     if broker_pid() is None:
         die("ucov broker is not running; use --rebootstrap")
+    check_ucov_binaries()
+    check_server_ucov(args.volume)
+    check_server_areas(args.volume)
     shms = client_shms(pool)
     validate_mountpoints(args.mounts)
     for mount in args.mounts:

@@ -98,6 +98,9 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 "wait_for_bricks": True,
                 "check_pool": pool,
                 "broker_pid": 123,
+                "check_ucov_binaries": None,
+                "check_server_ucov": None,
+                "check_server_areas": None,
                 "client_shms": "1,2,3",
                 "validate_mountpoints": None,
                 "force_stop_fuse_clients": True,
@@ -122,6 +125,9 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
         self.assertEqual(
             mocks["check_fuse_fifos"].call_args.kwargs["expected_shms"],
             "1,2,3")
+        self.assertEqual(mocks["check_ucov_binaries"].call_count, 1)
+        self.assertEqual(mocks["check_server_ucov"].call_count, 1)
+        self.assertEqual(mocks["check_server_areas"].call_count, 1)
 
     def test_remount_rejects_fuzzer_running(self):
         args = SimpleNamespace(
@@ -158,6 +164,69 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 "/mnt/gfsA", volume="horcrux-test-volume",
                 allow_dead=True)
         run.assert_called_once()
+
+    def test_unmount_rejects_wrong_gluster_volume(self):
+        info = {
+            "target": "/mnt/gfsA",
+            "fstype": "fuse.glusterfs",
+            "source": "192.168.0.59:/other-volume",
+            "options": "rw",
+        }
+        with mock.patch.object(setup, "findmnt_exact", return_value=info), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.unmount_glusterfs(
+                    "/mnt/gfsA", volume="horcrux-test-volume",
+                    allow_dead=True)
+        run.assert_not_called()
+
+    def test_unmount_timeout_tries_force(self):
+        info = {
+            "target": "/mnt/gfsA",
+            "fstype": "fuse.glusterfs",
+            "source": "192.168.0.59:/horcrux-test-volume",
+            "options": "rw",
+        }
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if command == ["umount", "/mnt/gfsA"]:
+                raise subprocess.TimeoutExpired(command, 30)
+            return SimpleNamespace(returncode=0)
+
+        with mock.patch.object(setup, "findmnt_exact", return_value=info), \
+                mock.patch.object(setup, "run", side_effect=fake_run), \
+                mock.patch.object(setup, "is_mounted",
+                                  side_effect=[True, False, False]), \
+                mock.patch.object(setup, "log"):
+            setup.unmount_glusterfs(
+                "/mnt/gfsA", volume="horcrux-test-volume",
+                allow_dead=True)
+        self.assertEqual(calls, [
+            ["umount", "/mnt/gfsA"],
+            ["umount", "-f", "/mnt/gfsA"],
+        ])
+
+    def test_capture_timeout_returns_empty(self):
+        with mock.patch.object(
+                setup.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["findmnt"], 30)):
+            self.assertEqual(setup.capture(["findmnt"]), "")
+
+    def test_fuzzer_running_timeout_assumes_running(self):
+        with mock.patch.object(
+                setup.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["pgrep"], 10)), \
+                mock.patch.object(setup, "log"):
+            self.assertTrue(setup.fuzzer_running())
+
+    def test_is_service_active_timeout_is_false(self):
+        with mock.patch.object(
+                setup.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["systemctl"], 30)):
+            self.assertFalse(setup.is_service_active("glusterd"))
 
     def test_brick_pids_parses_volume_status(self):
         status = "\n".join([

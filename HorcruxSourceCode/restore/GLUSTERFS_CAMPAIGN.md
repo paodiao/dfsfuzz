@@ -92,6 +92,20 @@ If remount fails, the runner retries, then falls back to a full
 That fallback may restart server coverage; cumulative client coverage/DAG
 remain in the feedback state.
 
+`--initial-rebootstrap` and `--initial-seed-source` are only for a fresh
+run.  The runner refuses them when the run-dir/feedback-dir already contain
+a feedback state or a `guidance_state.json`; use a new directory.  Add
+`--initial-reset-ucov` only when server coverage must also start from zero:
+
+```bash
+  --initial-rebootstrap \
+  --initial-reset-ucov \
+  --initial-seed-source /home/HorcruxSourceCode/shared
+```
+
+The tree is not deleted or rebuilt by the remount path; it is only replaced
+when `--initial-seed-source` is explicitly passed.
+
 ## Guidance state
 
 `dfsFuzzer.py` writes `<run-dir>/guidance_state.json` for segmented runs.
@@ -110,20 +124,43 @@ recover only `max_period`/`update_count` approximately from `summary.json` or
 `consistency.csv`; dynamic weights cannot be reconstructed.  Start a new
 run-dir for full strategy continuity.
 
+If the previous segment ended with `baseline_dirty=true`, the startup
+consistency check uses the baseline retry/settle budget.  A completed check
+that still finds differences is not fatal: the fuzzer logs
+`startup_dirty_continued` and continues with `baseline_dirty=true` so the
+normal baseline confirmation/restore logic can handle it.  A dead mount or
+an oracle exception is still fatal.
+
 Do not set `--initial-tree horcrux` in a campaign: it pre-processes the tree
 and is not compatible with resuming the existing tree.
 
 ## Known ASan classification
 
-The campaign scans new `/root/daemon-log.*` files after each segment:
+The campaign scans `/root/daemon-log.*` files after each segment, but only
+files whose mtime is at or after the segment's wall-clock start (with a
+2-second allowance) are considered.  This is independent of the monotonic
+`--hard-mount-age-sec` clock; old 1025-byte logs from earlier runs are
+ignored.
 
-- `asan_poisoning.cc:37` + `__nptl_deallocate_tsd` is the known fiber
-  false positive; the campaign remounts and continues;
-- any other `ERROR: AddressSanitizer` or different CHECK stops the campaign
-  and preserves the logs.
+- `asan_poisoning.cc:37` **and** `__nptl_deallocate_tsd` with no other
+  `CHECK failed` line is the known fiber false positive; the campaign
+  remounts and continues;
+- a log with only one of those markers, any other `CHECK failed`, or any
+  other `ERROR: AddressSanitizer` stops the campaign and preserves the
+  logs.
 
-If the known CHECK repeats twice, the campaign stops instead of endlessly
-remounting.
+Inspect a suspected log before changing the matcher:
+
+```bash
+grep -n "CHECK failed\|__nptl_deallocate_tsd" /root/daemon-log.*
+```
+
+If the known log carries a stable follow-on CHECK, add that exact
+file:line to `KNOWN_ASAN_EXTRA_CHECKS` in `run_glusterfs_campaign.py`
+instead of loosening the match to "any marker".
+
+If the known CHECK occurs twice in the campaign, the runner stops instead
+of endlessly remounting.
 
 ## Operational limits
 
