@@ -3129,6 +3129,7 @@ def run_fuzzing(config):
                         snaps = confirm_snaps
                         diffs = []
                         baseline_dirty = False
+                        baseline_dirty_since_iteration = -1
                         signature = ""
                     else:
                         snaps = confirm_snaps or snaps
