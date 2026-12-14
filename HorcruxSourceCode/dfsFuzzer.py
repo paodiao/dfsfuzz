@@ -55,6 +55,10 @@ import stat
 from commands import (Ano, Relation, Command, configure_commands,
                       get_commands, generate_root_command)
 from commands_map import CommandMap
+from guidance_state import (GuidanceError, apply_sparse_weights,
+                            guidance_path, load_or_reconstruct_guidance,
+                            random_state_from_json, save_guidance,
+                            sparse_weight_count, sparse_weights)
 from feedback.callrecorder import CallRecorder
 from feedback.kcov import KcovSampler
 from feedback.session import FeedbackSession, check_feedback_root
@@ -2669,6 +2673,13 @@ def run_fuzzing(config):
                 raise SystemExit(2)
             config.dag_bin = resolved
     feedback_root = getattr(config, "feedback_dir", "") or config.run_dir
+    guidance_file = guidance_path(config.run_dir)
+    if (not getattr(config, "resume_feedback", False)
+            and os.path.exists(guidance_file)):
+        driver_log.error(
+            "guidance state already exists at %s; use --resume-feedback "
+            "or a new --run-dir" % guidance_file)
+        raise SystemExit(2)
     if (getattr(config, "collect_feedback", False)
             and not getattr(config, "resume_feedback", False)):
         try:
@@ -2703,6 +2714,43 @@ def run_fuzzing(config):
     driver_log.info("starting: %s" % config.as_dict())
     random.seed(config.seed)
     configure_commands(config.dfs_type)
+
+    # Guidance state must be restored before any code path that consumes the
+    # process-global random stream (including --initial-tree horcrux's
+    # pre-processing), and before the main fuzzing loop starts.
+    command_map = CommandMap()
+    try:
+        guidance = load_or_reconstruct_guidance(
+            config.run_dir, config, command_map)
+        apply_sparse_weights(command_map, guidance.weights)
+    except GuidanceError as exc:
+        driver_log.error("guidance state unavailable: %s" % exc)
+        raise SystemExit(2)
+    guidance_resumed = bool(
+        getattr(config, "resume_feedback", False)
+        and os.path.isfile(guidance_file))
+    guidance_fallback = bool(
+        getattr(config, "resume_feedback", False)
+        and not os.path.isfile(guidance_file))
+    guidance_save_error = ""
+    guidance_random_restored = False
+    guidance_iteration = guidance.iteration
+    max_period = guidance.max_period
+    last_confirm_period = guidance.last_confirm_period
+    update_count = guidance.update_count
+    last_update_iteration = guidance.last_update_iteration
+    baseline_dirty = guidance.baseline_dirty
+    baseline_dirty_since_iteration = guidance.baseline_dirty_since_iteration
+    if baseline_dirty and baseline_dirty_since_iteration < 0:
+        baseline_dirty_since_iteration = max(0, guidance_iteration)
+    if guidance.random_state is not None:
+        try:
+            random.setstate(random_state_from_json(guidance.random_state))
+            guidance_random_restored = True
+        except GuidanceError as exc:
+            driver_log.warning("guidance random state ignored: %s" % exc)
+    for message in guidance.diag:
+        driver_log.warning(message)
 
     runtime_tree = TreeState()
     if config.initial_tree != "horcrux":
@@ -2795,19 +2843,46 @@ def run_fuzzing(config):
 
     commands_per_program = 1
     program_pool = []
-    command_map = CommandMap()
-    max_period = 0.0
-    update_count = 0
-    last_update_iteration = -1
     consecutive_oracle_errors = 0
     iteration, completed_rounds, bug_count = _resume_progress(
         feedback_session)
+    if getattr(config, "resume_feedback", False) and \
+            guidance_iteration > iteration:
+        driver_log.warning(
+            "guidance iteration %d is newer than feedback iteration %d; "
+            "clamping guidance iteration" %
+            (guidance_iteration, iteration))
+        guidance_iteration = iteration
     recorded_signatures = set()
-    baseline_dirty = False
     cap_warned = set()
     start_time = time.time()
     deadline = start_time + config.duration_sec if config.duration_sec > 0 else None
     active_processes = []
+
+    def save_guidance_state() -> None:
+        nonlocal guidance_save_error
+        try:
+            save_guidance(
+                guidance_file,
+                config=config,
+                iteration=guidance_iteration,
+                command_map=command_map,
+                max_period=max_period,
+                last_confirm_period=last_confirm_period,
+                update_count=update_count,
+                last_update_iteration=last_update_iteration,
+                baseline_dirty=baseline_dirty,
+                baseline_dirty_since_iteration=baseline_dirty_since_iteration,
+                random_state=random.getstate(),
+            )
+            guidance_save_error = ""
+        except Exception as exc:
+            guidance_save_error = str(exc)
+            driver_log.error("guidance save failed: %s" % exc)
+
+    # Create/refresh the checkpoint after the startup check.  If the startup
+    # check fails we intentionally leave any existing guidance file untouched.
+    save_guidance_state()
 
     csv_path = os.path.join(config.run_dir, "consistency.csv")
     diag_path = os.path.join(config.run_dir, "diagnostics.csv")
@@ -3065,6 +3140,7 @@ def run_fuzzing(config):
             confirm_end = time.time()
             oracle_sec = confirm_end - oracle_start
             confirm_period = confirm_end - exec_start
+            last_confirm_period = confirm_period
             feedback_session.finish_round(
                 passed, snaps or [],
                 exec_start=exec_start, exec_end=exec_end)
@@ -3075,6 +3151,7 @@ def run_fuzzing(config):
                 else:
                     runtime_tree.rebuild_from_mounts(mounts)
                 baseline_dirty = False
+                baseline_dirty_since_iteration = -1
                 result = "PASS"
             else:
                 result = "FAIL"
@@ -3121,6 +3198,7 @@ def run_fuzzing(config):
                                 config, mounts, seed_tree, runtime_tree,
                                 driver_log, snaps2)
                             baseline_dirty = False
+                            baseline_dirty_since_iteration = -1
                             result = "FAIL_RESTORED"
                             restored = True
                             break
@@ -3131,6 +3209,8 @@ def run_fuzzing(config):
                             % (attempt + 1))
                     if not restored:
                         baseline_dirty = True
+                        if baseline_dirty_since_iteration < 0:
+                            baseline_dirty_since_iteration = iteration
                         if last_snaps2:
                             runtime_tree.rebuild_from_union(
                                 last_snaps2, config.dfs_type)
@@ -3139,6 +3219,8 @@ def run_fuzzing(config):
                         result = "FAIL_DIRTY"
                 else:
                     baseline_dirty = True
+                    if baseline_dirty_since_iteration < 0:
+                        baseline_dirty_since_iteration = iteration
                     if snaps:
                         runtime_tree.rebuild_from_union(snaps, config.dfs_type)
                     else:
@@ -3159,6 +3241,7 @@ def run_fuzzing(config):
                                 config, mounts, seed_tree, runtime_tree,
                                 driver_log, snaps3)
                             baseline_dirty = False
+                            baseline_dirty_since_iteration = -1
                             driver_log.info("baseline healed")
                     except Exception as exc:
                         driver_log.error("baseline recheck failed: %s" % exc)
@@ -3179,6 +3262,8 @@ def run_fuzzing(config):
                     1 if updated else 0, update_count,
                     int(round_was_dirty)))
             csv_file.flush()
+            guidance_iteration = iteration
+            save_guidance_state()
             feedback_session.set_progress(completed_rounds, bug_count)
             driver_log.info(
                 "iter %d %s exec=%.3fs oracle=%.3fs confirm=%.3fs "
@@ -3202,6 +3287,7 @@ def run_fuzzing(config):
                 process.kill()
                 process.join(5)
 
+        save_guidance_state()
         feedback_session.close()
         elapsed = time.time() - start_time
         updated_cells = sum(
@@ -3237,6 +3323,15 @@ def run_fuzzing(config):
             "prior_rounds_executed": (
                 feedback_session.resume_executed
                 if getattr(config, "resume_feedback", False) else 0),
+            "guidance_resumed": guidance_resumed,
+            "guidance_fallback": guidance_fallback,
+            "guidance_last_iteration": guidance_iteration,
+            "guidance_nondefault_weights": sparse_weight_count(
+                sparse_weights(command_map)),
+            "guidance_random_state_restored": guidance_random_restored,
+            "guidance_save_error": guidance_save_error,
+            "last_confirm_period": last_confirm_period,
+            "baseline_dirty_since_iteration": baseline_dirty_since_iteration,
         }
         summary.update(feedback_session.summary())
         write_json(os.path.join(config.run_dir, "summary.json"), summary)
