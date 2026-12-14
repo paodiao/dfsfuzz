@@ -14,14 +14,16 @@ import shutil
 import stat
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from commands import (Ano, Command, Relation, configure_commands, get_commands)
 from commands_map import CommandMap
 from config import Config, parse_args, resolve_executable
-from dfsFuzzer import (Eris, _write_aborted_row, hmdfs_same_dir_rename_target,
-                       remap_path, select_para,
+from dfsFuzzer import (Eris, _startup_continue_dirty, _write_aborted_row,
+                       hmdfs_same_dir_rename_target, remap_path, select_para,
                        select_para_under_guidance, should_update_guidance,
+                       startup_oracle_settings,
                        top_level_param_indices, _valid_test_path)
 from fileTree import FileTree
 from feedback.fs_md import _is_nfs_silly
@@ -72,12 +74,58 @@ class OracleMountErrorTest(unittest.TestCase):
                 with self.assertRaises(OracleError):
                     snapshot(root, "glusterfs")
 
+    def test_nested_iteration_fatal_error_raises(self):
+        class BadScandir:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise OSError(errno.ENOTCONN, "dead")
+
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch("oracle_generic.os.scandir",
+                            return_value=BadScandir()):
+                with self.assertRaises(OracleError):
+                    snapshot(root, "glusterfs")
+
     def test_check_round_propagates_oracle_error(self):
         with mock.patch("oracle_generic.snapshot",
                         side_effect=OracleError("dead mount")):
             with self.assertRaises(OracleError):
                 check_round(["/mnt/a"], "glusterfs", retries=1,
                             retry_sec=0.0, settle_sec=0.0)
+
+
+class StartupDirtyBaselineTest(unittest.TestCase):
+    def _config(self):
+        return SimpleNamespace(
+            oracle_retries=5,
+            oracle_retry_sec=10.0,
+            oracle_settle_sec=30.0,
+            baseline_oracle_retries=3,
+            baseline_settle_sec=40.0,
+        )
+
+    def test_clean_start_uses_normal_budget(self):
+        self.assertEqual(
+            startup_oracle_settings(self._config(), False),
+            (5, 10.0, 30.0))
+
+    def test_dirty_start_uses_baseline_budget(self):
+        self.assertEqual(
+            startup_oracle_settings(self._config(), True),
+            (3, 40.0, 40.0))
+
+    def test_only_completed_dirty_diff_continues(self):
+        self.assertTrue(_startup_continue_dirty(True, None))
+        self.assertFalse(_startup_continue_dirty(True, RuntimeError("dead")))
+        self.assertFalse(_startup_continue_dirty(False, None))
 
 
 class OracleRulesTest(unittest.TestCase):

@@ -233,17 +233,25 @@ def snapshot(mount: str, dfs_type: str, skip_root: bool = False,
                     "cannot scan mount directory %s: %s" % (path, exc)) from exc
             return
         with iterator:
-            for entry in iterator:
-                child_rel = entry.name if not rel else rel + "/" + entry.name
-                try:
-                    meta = _make_meta(entry.path, mount, child_rel, all_mounts)
-                    if meta is not None:
-                        result[child_rel] = meta
-                    if entry.is_dir(follow_symlinks=False):
-                        walk(entry.path, child_rel)
-                except OSError as exc:
-                    _raise_if_fatal(exc, entry.path)
-                    continue
+            try:
+                for entry in iterator:
+                    child_rel = entry.name if not rel else rel + "/" + entry.name
+                    try:
+                        meta = _make_meta(
+                            entry.path, mount, child_rel, all_mounts)
+                        if meta is not None:
+                            result[child_rel] = meta
+                        if entry.is_dir(follow_symlinks=False):
+                            walk(entry.path, child_rel)
+                    except OSError as exc:
+                        _raise_if_fatal(exc, entry.path)
+                        continue
+            except OSError as exc:
+                if is_root or _fatal_oserror(exc):
+                    raise OracleError(
+                        "cannot read mount directory %s: %s" %
+                        (path, exc)) from exc
+                return
 
     walk(mount, "", is_root=True)
     return result

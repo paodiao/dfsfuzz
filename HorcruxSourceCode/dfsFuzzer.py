@@ -2443,6 +2443,31 @@ def should_update_guidance(round_was_dirty, confirm_period, max_period):
     return (not round_was_dirty) and confirm_period >= max_period
 
 
+def startup_oracle_settings(config, baseline_dirty):
+    """Pick retry/settle settings for the startup consistency check.
+
+    A resumed dirty baseline is the same condition the main loop handles,
+    so it must use the baseline oracle budget instead of the clean-start
+    budget.
+    """
+    if baseline_dirty:
+        return (config.baseline_oracle_retries,
+                config.baseline_settle_sec,
+                config.baseline_settle_sec)
+    return (config.oracle_retries,
+            config.oracle_retry_sec,
+            config.oracle_settle_sec)
+
+
+def _startup_continue_dirty(baseline_dirty, startup_error):
+    """Continue a resumed dirty baseline after a clean-check diff.
+
+    A hard error (dead mount, oracle exception) is still fatal; only a
+    completed check that found differences is allowed to continue.
+    """
+    return bool(baseline_dirty and startup_error is None)
+
+
 class MetaDataVariant:
     def __init__(self):
         self.max_delta_width = 0
@@ -2778,9 +2803,13 @@ def run_fuzzing(config):
         len(seed_tree.files), len(seed_tree.dirs)))
 
     startup_ok = True
+    startup_error = None
+    startup_dirty_continued = False
     if not config.skip_initial_check:
         driver_log.info("startup consistency check (%s)" % config.dfs_type)
         startup_start = time.time()
+        retries, retry_sec, settle_sec = startup_oracle_settings(
+            config, baseline_dirty)
         try:
             if config.dfs_type == "ceph":
                 startup_ok = check_ceph_oracle()
@@ -2789,14 +2818,15 @@ def run_fuzzing(config):
             else:
                 startup_ok, startup_snaps, startup_diffs, startup_diags = check_round(
                     mounts, config.dfs_type,
-                    retries=config.oracle_retries,
-                    retry_sec=config.oracle_retry_sec,
-                    settle_sec=config.oracle_settle_sec,
+                    retries=retries,
+                    retry_sec=retry_sec,
+                    settle_sec=settle_sec,
                     skip_root=config.skip_root)
         except Exception as exc:
             driver_log.error("startup consistency check failed: %s" % exc)
             driver_log.error(traceback.format_exc())
             startup_ok = False
+            startup_error = exc
             startup_diffs = [str(exc)]
             startup_diags = []
         startup_sec = time.time() - startup_start
@@ -2809,35 +2839,44 @@ def run_fuzzing(config):
                       "w", encoding="utf-8") as handle:
                 for item in startup_diffs:
                     handle.write(str(item) + "\n")
-            failure_summary = {
-                "startup_ok": False,
-                "iterations": 0,
-                "rounds_executed": 0,
-                "bugs": 0,
-                "baseline_dirty": False,
-                "max_period": 0.0,
-                "update_count": 0,
-                "last_update_iteration": -1,
-                "updated_cells": 0,
-                "total_cells": 0,
-                "elapsed_sec": startup_sec,
-                "seed": config.seed,
-                "dfs_type": config.dfs_type,
-                "mounts": mounts,
-                "initial_files": len(seed_tree.files),
-                "initial_dirs": len(seed_tree.dirs),
-                "final_files": len(seed_tree.files),
-                "final_dirs": len(seed_tree.dirs),
-                "serial": config.serial,
-            }
-            write_json(os.path.join(config.run_dir, "summary.json"),
-                       failure_summary)
-            driver_log.error(
-                "startup tree is inconsistent; refusing to fuzz "
-                "(see startup_diff.txt)")
-            feedback_session.close()
-            raise SystemExit(2)
-        driver_log.info("startup consistency check passed (%.1fs)" % startup_sec)
+            if _startup_continue_dirty(baseline_dirty, startup_error):
+                startup_dirty_continued = True
+                startup_ok = True
+                driver_log.warning(
+                    "startup tree is inconsistent; continuing with the "
+                    "restored dirty baseline (see startup_diff.txt)")
+            else:
+                failure_summary = {
+                    "startup_ok": False,
+                    "iterations": 0,
+                    "rounds_executed": 0,
+                    "bugs": 0,
+                    "baseline_dirty": False,
+                    "max_period": 0.0,
+                    "update_count": 0,
+                    "last_update_iteration": -1,
+                    "updated_cells": 0,
+                    "total_cells": 0,
+                    "elapsed_sec": startup_sec,
+                    "seed": config.seed,
+                    "dfs_type": config.dfs_type,
+                    "mounts": mounts,
+                    "initial_files": len(seed_tree.files),
+                    "initial_dirs": len(seed_tree.dirs),
+                    "final_files": len(seed_tree.files),
+                    "final_dirs": len(seed_tree.dirs),
+                    "serial": config.serial,
+                }
+                write_json(os.path.join(config.run_dir, "summary.json"),
+                           failure_summary)
+                driver_log.error(
+                    "startup tree is inconsistent; refusing to fuzz "
+                    "(see startup_diff.txt)")
+                feedback_session.close()
+                raise SystemExit(2)
+        if not startup_dirty_continued:
+            driver_log.info("startup consistency check passed (%.1fs)" %
+                            startup_sec)
     else:
         driver_log.info("startup consistency check skipped")
 
@@ -3297,6 +3336,7 @@ def run_fuzzing(config):
         total_cells = sum(len(row) for row in command_map.map.values())
         summary = {
             "startup_ok": startup_ok,
+            "startup_dirty_continued": startup_dirty_continued,
             "iterations": iteration,
             "rounds_executed": completed_rounds,
             "bugs": bug_count,
