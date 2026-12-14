@@ -88,6 +88,31 @@ class CampaignConfigTest(unittest.TestCase):
         self.assertIn("--feedback-dir", command)
         self.assertIn("--resume-feedback", command)
 
+    def test_command_appends_stop_on_bug_and_marker(self):
+        config = {"fuzzer": "/tmp/fuzzer.py",
+                  "args": ["--collect-feedback"]}
+        command = campaign._fuzzer_command(
+            config, run_dir="/run", mounts=["/mnt/a"], top_marker="top",
+            segment_sec=360, feedback_dir="", resume=False,
+            recover_on_bug=True, stop_marker="/run/campaign/pending.json")
+        index = command.index("--stop-on-bug")
+        self.assertEqual(command[index + 1:index + 3],
+                         ["--stop-marker", "/run/campaign/pending.json"])
+
+    def test_config_keeps_restore_command(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "fuzzer.json")
+            fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            open(fuzzer, "w", encoding="utf-8").close()
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--dfs-type", "glusterfs", "--collect-feedback",
+                    "--restore-cmd", "bash restore.sh",
+                    "--restore-conf", "/etc/restore.conf"]}, handle)
+            config = campaign._load_fuzzer_config(path)
+            self.assertEqual(config["restore_cmd"], "bash restore.sh")
+            self.assertEqual(config["restore_conf"], "/etc/restore.conf")
+
     def test_total_duration_allows_zero(self):
         args = campaign._parse_args([
             "--run-dir", os.getcwd(),
@@ -296,11 +321,268 @@ class CampaignMonitorTest(unittest.TestCase):
         killpg.assert_called()
 
 
+class CampaignRecoveryTest(unittest.TestCase):
+    def _args(self, temp, **overrides):
+        values = dict(
+            run_dir=temp,
+            mounts=["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
+            top_marker="test_dfs_fuzzer",
+            recovery_seed_source="",
+            initial_seed_source="",
+            recover_reset_ucov="on-ucov-failure",
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def _state(self):
+        state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+        state["first_started_at"] = 1.0
+        state["next_segment"] = 4
+        return state
+
+    def test_state_roundtrip_and_remaining(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = self._state()
+            state["target_fuzz_sec"] = 100.0
+            state["total_fuzz_sec"] = 40.0
+            campaign._write_campaign_state(temp, state)
+            loaded = campaign._load_campaign_state(temp)
+            self.assertEqual(loaded["target_fuzz_sec"], 100.0)
+            self.assertEqual(loaded["total_fuzz_sec"], 40.0)
+            self.assertEqual(loaded["remaining_fuzz_sec"], 60.0)
+            self.assertEqual(loaded["next_segment"], 4)
+
+    def test_feedback_bug_count_tail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "feedback_state.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write('{"type":"meta"}\n')
+                handle.write('{"type":"progress","executed":5,"bugs":2}\n')
+                handle.write('{"type":"progress","executed":9,"bugs":4}\n')
+                handle.write('{"type":"partial"')
+            self.assertEqual(campaign._feedback_bug_count(temp), 4)
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertIsNone(campaign._feedback_bug_count(temp))
+
+    def test_marker_detects_lost_summary_bug(self):
+        summary = {"bugs": 4, "elapsed_sec": 10}
+        self.assertEqual(
+            campaign._segment_bug_count(
+                summary, {"reason": "bug"}, 4), (5, True))
+        self.assertEqual(
+            campaign._segment_bug_count(
+                summary, {"reason": "remount_failure"}, 4), (4, False))
+        self.assertEqual(
+            campaign._segment_bug_count({}, {"reason": "bug"}, 9), (10, True))
+
+    def test_missing_summary_elapsed_is_capped(self):
+        self.assertEqual(
+            campaign._segment_elapsed(
+                {}, missing=True, wall_sec=530.0, segment_sec=360,
+                hard_age_sec=510.0), 510.0)
+        self.assertEqual(
+            campaign._segment_elapsed(
+                {}, missing=True, wall_sec=12.5, segment_sec=360,
+                hard_age_sec=510.0), 12.5)
+        self.assertEqual(
+            campaign._segment_elapsed(
+                {"elapsed_sec": 42}, missing=False, wall_sec=500,
+                segment_sec=360, hard_age_sec=510.0), 42.0)
+
+    def test_progress_uses_dag_and_coverage(self):
+        state = self._state()
+        summary = {
+            "stop_reason": "duration",
+            "dag_pair_hashes_total": 10,
+            "dag_sched_total": 2,
+            "coverage_cli_total": 20,
+            "coverage_srv_total": 5,
+        }
+        self.assertTrue(campaign._segment_progress(
+            summary, state, asan="none", new_bug=False,
+            outcome="exited", returncode=0, segment_sec=360))
+        state["last_dag_pairs"] = 10
+        state["last_dag_sched"] = 2
+        state["last_coverage_cli"] = 20
+        state["last_coverage_srv"] = 5
+        summary["stop_reason"] = "interrupted"
+        self.assertFalse(campaign._segment_progress(
+            summary, state, asan="none", new_bug=False,
+            outcome="exited", returncode=0, segment_sec=360))
+        summary["dag_pair_hashes_total"] = 11
+        self.assertTrue(campaign._segment_progress(
+            summary, state, asan="none", new_bug=False,
+            outcome="exited", returncode=0, segment_sec=360))
+
+    def test_recovery_reason_policy(self):
+        args = self._args("/tmp", recover_on_asan=True, recover_on_bug=True,
+                          recover_on_timeout=True)
+        self.assertEqual(campaign._recovery_reason_for(
+            "real", False, "exited", args), "asan_real")
+        self.assertEqual(campaign._recovery_reason_for(
+            "none", True, "exited", args), "bug")
+        self.assertEqual(campaign._recovery_reason_for(
+            "none", False, "hard_timeout", args), "hard_timeout")
+        self.assertEqual(campaign._recovery_reason_for(
+            "known", False, "exited", args), "")
+        args.recover_on_asan = False
+        args.recover_on_bug = False
+        args.recover_on_timeout = False
+        self.assertEqual(campaign._recovery_reason_for(
+            "real", True, "hard_timeout", args), "")
+
+    def test_setup_log_ucov_error_detection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            campaign_dir = os.path.join(temp, "campaign")
+            os.makedirs(campaign_dir)
+            path = os.path.join(campaign_dir, "setup-rebootstrap.log")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("+ python setup.py --rebootstrap\n"
+                             "[setup-glusterfs] ucov preflight ok: libucov.so\n"
+                             "[setup-glusterfs] server ucov ok: 1=2 areas\n")
+            self.assertFalse(campaign._setup_log_has_ucov_error(temp))
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write("[setup-glusterfs] ERROR: ucov pool not found\n")
+            self.assertTrue(campaign._setup_log_has_ucov_error(temp))
+
+    def test_recovery_source_seed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp, recovery_seed_source="/seed")
+            with mock.patch.object(campaign, "_run_setup") as run_setup, \
+                    mock.patch.object(campaign, "_run_fuzzer_restore") as restore:
+                campaign._run_recovery_restore(
+                    args, {"restore_cmd": ""}, reset_ucov=False)
+            run_setup.assert_called_once()
+            self.assertEqual(run_setup.call_args.kwargs["seed_source"], "/seed")
+            restore.assert_not_called()
+
+    def test_recovery_source_fuzzer_restore(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp)
+            config = {"restore_cmd": "bash restore.sh"}
+            with mock.patch.object(campaign, "_run_setup") as run_setup, \
+                    mock.patch.object(campaign, "_run_fuzzer_restore") as restore:
+                campaign._run_recovery_restore(
+                    args, config, reset_ucov=False)
+            run_setup.assert_called_once()
+            restore.assert_called_once_with(args, config)
+
+    def test_recovery_source_fuzzer_restore_beats_initial_seed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp, initial_seed_source="/initial")
+            config = {"restore_cmd": "bash restore.sh"}
+            with mock.patch.object(campaign, "_run_setup") as run_setup, \
+                    mock.patch.object(campaign, "_run_fuzzer_restore") as restore:
+                campaign._run_recovery_restore(
+                    args, config, reset_ucov=False)
+            self.assertNotIn("seed_source", run_setup.call_args.kwargs)
+            restore.assert_called_once_with(args, config)
+
+    def test_recovery_reset_always_uses_reset_first(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp, recover_reset_ucov="always")
+            state = self._state()
+            with mock.patch.object(
+                    campaign, "_run_recovery_restore") as recover, \
+                    mock.patch.object(
+                        campaign, "_mounts_healthy",
+                        return_value=(True, {})):
+                self.assertTrue(campaign._perform_recovery(
+                    args, state, {}, "bug", 4))
+            recover.assert_called_once()
+            self.assertTrue(recover.call_args.kwargs["reset_ucov"])
+
+    def test_recovery_success_keeps_failure_streak(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp)
+            state = self._state()
+            state["consecutive_failures"] = 2
+            with mock.patch.object(
+                    campaign, "_run_recovery_restore"), \
+                    mock.patch.object(
+                        campaign, "_mounts_healthy",
+                        return_value=(True, {})):
+                self.assertTrue(campaign._perform_recovery(
+                    args, state, {}, "bug", 4))
+            self.assertEqual(state["consecutive_failures"], 2)
+
+    def test_clear_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "summary.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            campaign._clear_summary(temp)
+            self.assertFalse(os.path.exists(path))
+            campaign._clear_summary(temp)
+
+    def test_recovery_reset_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp)
+            state = self._state()
+            with mock.patch.object(
+                    campaign, "_run_recovery_restore",
+                    side_effect=[campaign.CampaignError("ucov pool stale"),
+                                 None]) as recover, \
+                    mock.patch.object(
+                        campaign, "_setup_log_has_ucov_error",
+                        return_value=True), \
+                    mock.patch.object(
+                        campaign, "_mounts_healthy",
+                        return_value=(True, {})):
+                self.assertTrue(campaign._perform_recovery(
+                    args, state, {}, "bug", 4))
+            self.assertEqual(recover.call_count, 2)
+            self.assertFalse(recover.call_args_list[0].kwargs["reset_ucov"])
+            self.assertTrue(recover.call_args_list[1].kwargs["reset_ucov"])
+            self.assertFalse(os.path.exists(campaign._pending_path(temp)))
+            self.assertEqual(state["total_recoveries"], 1)
+            self.assertEqual(state["consecutive_failures"], 0)
+
+    def test_recovery_failure_keeps_pending(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp)
+            state = self._state()
+            with mock.patch.object(
+                    campaign, "_run_recovery_restore",
+                    side_effect=campaign.CampaignError("boom")):
+                self.assertFalse(campaign._perform_recovery(
+                    args, state, {}, "hard_timeout", 4))
+            self.assertTrue(os.path.exists(campaign._pending_path(temp)))
+            self.assertEqual(state["consecutive_failures"], 1)
+
+    def test_recovery_source_available(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertTrue(campaign._recovery_source_available(
+                self._args(temp, recovery_seed_source="/seed"), {}))
+            self.assertTrue(campaign._recovery_source_available(
+                self._args(temp), {"restore_cmd": "bash restore.sh"}))
+            self.assertFalse(campaign._recovery_source_available(
+                self._args(temp), {}))
+
+    def test_parse_defaults_recovery_and_hard_cap(self):
+        args = campaign._parse_args([
+            "--run-dir", os.getcwd(),
+            "--mounts", "/a", "/b", "/c",
+            "--setup-server", "192.168.0.59",
+            "--fuzzer-config", __file__,
+        ])
+        self.assertEqual(args.hard_mount_age_sec, 510.0)
+        self.assertTrue(args.recover_on_bug)
+        self.assertTrue(args.recover_on_asan)
+        self.assertTrue(args.recover_on_timeout)
+        self.assertEqual(args.max_recovery_failures, 3)
+        self.assertEqual(args.max_recovery_streak, 10)
+        self.assertEqual(args.total_fuzz_sec, 0)
+
+
 class CampaignMainTest(unittest.TestCase):
     def test_main_reports_campaign_errors_without_traceback(self):
         with tempfile.TemporaryDirectory() as temp:
             args = SimpleNamespace(
-                run_dir=temp, feedback_dir="", fuzzer_config="/missing")
+                run_dir=temp, feedback_dir="", fuzzer_config="/missing",
+                total_fuzz_sec=0, recovery_seed_source="",
+                initial_seed_source="", recover_on_bug=True,
+                total_sec=0)
             lock = mock.Mock()
             with mock.patch.object(campaign, "_parse_args",
                                    return_value=args), \
@@ -359,6 +641,20 @@ class CampaignSetupTest(unittest.TestCase):
             self.assertNotIn("weights", record["guidance"])
             self.assertIn("weights_sha256", record["guidance"])
             self.assertIn("weights", guidance)
+
+    def test_recovery_setup_passes_seed_and_reset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = _args(temp)
+            with mock.patch.object(
+                    campaign.subprocess, "run",
+                    return_value=SimpleNamespace(returncode=0)) as run:
+                campaign._run_setup(
+                    args, rebootstrap=True, initial=False,
+                    seed_source="/seed", reset_ucov=True)
+            command = run.call_args.args[0]
+            self.assertIn("--reset-ucov", command)
+            index = command.index("--seed-source")
+            self.assertEqual(command[index + 1], "/seed")
 
     def test_initial_seed_not_used_on_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
