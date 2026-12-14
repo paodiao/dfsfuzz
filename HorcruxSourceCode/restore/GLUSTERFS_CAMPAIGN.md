@@ -15,7 +15,7 @@ The short-term workaround is to keep every FUSE generation below 600 seconds:
 
 - remount the three FUSE clients before each segment;
 - run a 6-minute fuzzer segment;
-- hard-stop at 480 seconds after remount;
+- hard-stop at 510 seconds after remount (90-second ASan margin);
 - resume the next segment with `--resume-feedback`.
 
 ## `setup_glusterfs.py --remount`
@@ -69,28 +69,25 @@ JSON fuzzer config:
 
 The runner appends `--mounts`, `--run-dir`, `--duration`, optional
 `--feedback-dir`, and `--resume-feedback` when a feedback state exists.  It
+also passes `--stop-on-bug` and a campaign-owned `--stop-marker`, so the
+fuzzer records the bug and exits before the campaign rebootstraps.  It
 rejects fuzzer args that would conflict with these.
 
 ```bash
 sudo python3 /home/HorcruxSourceCode/run_glusterfs_campaign.py \
-  --run-dir /root/horcrux-runs/gfs_campaign2 \
-  --feedback-dir /root/horcrux-runs/gfs_campaign2 \
+  --run-dir /root/horcrux-runs/gfs_campaign3 \
+  --feedback-dir /root/horcrux-runs/gfs_campaign3 \
   --mounts /mnt/gfsA /mnt/gfsB /mnt/gfsC \
   --top-marker test_dfs_fuzzer \
-  --fuzzer-config /root/gfs_campaign2.fuzzer.json \
+  --fuzzer-config /root/gfs_campaign3.fuzzer.json \
   --setup-server "$BRICK_HOST" \
   --setup-volume horcrux-test-volume \
   --segment-sec 6m \
-  --total-sec 2h \
-  --hard-mount-age-sec 480 \
+  --total-fuzz-sec 72h \
+  --hard-mount-age-sec 510 \
   --initial-rebootstrap \
   --initial-seed-source /home/HorcruxSourceCode/shared
 ```
-
-If remount fails, the runner retries, then falls back to a full
-`--rebootstrap` **without** `--reset-ucov` and **without** `--seed-source`.
-That fallback may restart server coverage; cumulative client coverage/DAG
-remain in the feedback state.
 
 `--initial-rebootstrap` and `--initial-seed-source` are only for a fresh
 run.  The runner refuses them when the run-dir/feedback-dir already contain
@@ -103,8 +100,101 @@ a feedback state or a `guidance_state.json`; use a new directory.  Add
   --initial-seed-source /home/HorcruxSourceCode/shared
 ```
 
-The tree is not deleted or rebuilt by the remount path; it is only replaced
-when `--initial-seed-source` is explicitly passed.
+To resume an existing run-dir, use the same command **without** any
+`--initial-*` flags.  If `campaign/recovery_pending.json` exists, the first
+action is that recovery; otherwise the first action is a normal `--remount`.
+Cumulative feedback/guidance continue.
+
+## Recovery
+
+The campaign always has a `recover(reason)` path:
+
+```text
+stop the current fuzzer segment
+-> write campaign/recovery_pending.json
+-> setup --rebootstrap
+-> restore the initial tree
+-> same run-dir --resume-feedback
+```
+
+Recovery triggers:
+
+- suspected oracle bug (`--recover-on-bug`, default on);
+- real ASan (`--recover-on-asan`, default on);
+- hard mount-age timeout (`--recover-on-timeout`, default on);
+- normal remount failure.
+
+A known 600-second fiber ASan is infra, not a finding: it is recorded and
+the next segment uses a normal `--remount`; it does not stop the campaign.
+
+The tree restore source is chosen in this order:
+
+1. `--recovery-seed-source` (for a resumed campaign);
+2. the fuzzer config's `--restore-cmd` / `--restore-conf` (available on every
+   invocation);
+3. `--initial-seed-source` during the initial invocation.
+
+If none is available, the campaign refuses to start.  The same run-dir and
+the same seed/build/volume keep cumulative feedback continuous.
+
+By default `--rebootstrap` is tried without `--reset-ucov`.  If it fails and
+the setup log shows a ucov/pool/shm/broker error, the campaign retries once
+with `--reset-ucov` and records a new server/client coverage epoch.
+`--recover-reset-ucov` controls this:
+
+```text
+never            never retry with --reset-ucov
+on-ucov-failure  retry only for a ucov/pool/shm/broker error (default)
+always           use --reset-ucov on the first attempt
+```
+
+Recovery limits:
+
+```text
+--max-recovery-failures 3
+--max-recovery-streak 10
+```
+
+- `failures`: recovery command, seed/restore, or the next fuzzer startup
+  failed.  A successful recovery alone does **not** reset this counter; it
+  is reset once the next fuzzer actually starts fuzzing.  A later hard
+  timeout, ASan or new bug still counts as a started segment and is handled
+  by the streak counter.
+- `streak`: consecutive recoveries with no normal-duration segment and no
+  new oracle bug, DAG pair hash, DAG sched bit, or client/server coverage.
+  Any of those resets it.
+- total recovery count and total recovery time are recorded, not capped.
+
+A real ASan report is copied to
+`<run-dir>/campaign/recovery/asan-<segment>/` before the server is
+rebootstrapped.  The copies and their SHA-256 hashes are also listed in the
+segment record.
+
+If the fuzzer is killed before it can write `summary.json`, the campaign
+treats the summary as missing and counts the wall time since remount, capped
+by `--hard-mount-age-sec`.  A bug marker still counts as a new bug even when
+the summary is lost.
+
+## Campaign state and resume
+
+`<run-dir>/campaign/campaign_state.json` records:
+
+- last start/stop wall time, last segment duration, and last invocation
+  fuzzing time;
+- total fuzzing time, target and remaining (`--total-fuzz-sec`);
+- recovery counters and the last recovery reason;
+- global segment number;
+- last DAG pair/sched and client/server coverage totals.
+
+At startup and exit the campaign logs the last stop time, last segment,
+last invocation, total/remaining fuzzing time, and recovery counters.  The
+state is written after every segment and recovery, so a manual rerun can see
+how much of the 72-hour fuzzing budget remains.  If `--total-fuzz-sec` is
+omitted on a rerun, the target stored in the state is kept.
+
+`--total-fuzz-sec` is cumulative across reruns; `--total-sec` remains a
+per-invocation wall-clock limit for compatibility.  The campaign's global
+segment number also survives reruns.
 
 ## Guidance state
 
@@ -146,11 +236,12 @@ files whose mtime is at or after the segment's wall-clock start (with a
 ignored.
 
 - `asan_poisoning.cc:37` **and** `__nptl_deallocate_tsd` with no other
-  `CHECK failed` line is the known fiber false positive; the campaign
-  remounts and continues;
+  `CHECK failed` line is the known fiber false positive; it is recorded and
+  the campaign continues with a normal remount.  The idle worker can make
+  the fuzzer exit non-zero; that alone is not treated as a fuzzer failure;
 - a log whose `CHECK failed` line has only one of those markers, any other
-  `CHECK failed`, or any other `ERROR: AddressSanitizer` stops the campaign
-  and preserves the logs.
+  `CHECK failed`, or any other `ERROR: AddressSanitizer` is a real ASan.  It
+  is preserved and triggers `recover`; it does not stop the campaign.
 
 Inspect a suspected log before changing the matcher:
 
@@ -162,15 +253,17 @@ If the known log carries a stable follow-on CHECK, add that exact
 file:line to `KNOWN_ASAN_EXTRA_CHECKS` in `run_glusterfs_campaign.py`
 instead of loosening the match to "any marker".
 
-If the known CHECK occurs twice in the campaign, the runner stops instead
-of endlessly remounting.
+Known ASan is not a reason to stop; use the normal remount path.  Real ASan
+is recorded and recovered.
 
 ## Operational limits
 
 - six-minute segment (`--segment-sec 6m`);
-- hard mount-age cap 480 seconds (`--hard-mount-age-sec 480`);
+- hard mount-age cap 510 seconds (`--hard-mount-age-sec 510`);
 - remount before every segment, including the first;
+- recovery pending state is in `campaign/recovery_pending.json`;
 - do not resume `gfs_feedback_smoke2` or any run without guidance state;
 - do not leave a FUSE generation idle for 600 seconds;
-- a new bug stops the campaign by default; use `--continue-on-bug` only when
-  the restore path has been independently validated.
+- real ASan and oracle bugs are recovered by default; use
+  `--no-recover-on-bug` / `--no-recover-on-asan` only when preserving a
+  finding is more important than continuing the campaign.
