@@ -845,27 +845,7 @@ int init_glusterfs_trace(const char *fuse_so, const char *trace_root, int attach
 		return 0;
 	}
 	g_obj = bpf_object__open_file(g_bpf_path, nullptr);
-	if (!g_obj) {
-		fprintf(stderr, "glusterfs_trace: BPF load failed\n");
-		destroy_attach();
-		return 0;
-	}
-	/*
-	 * libbpf 0.5.0 (the focal package) does not recognize the bare
-	 * SEC("uprobe") section name because it only matches "uprobe/...".
-	 * Set the program type explicitly so the existing BPF object loads
-	 * with both old and new libbpf versions.
-	 */
-	struct bpf_program *prog;
-	bpf_object__for_each_program(prog, g_obj) {
-		if (bpf_program__set_type(prog, BPF_PROG_TYPE_KPROBE)) {
-			fprintf(stderr,
-				"glusterfs_trace: cannot set BPF program type\n");
-			destroy_attach();
-			return 0;
-		}
-	}
-	if (bpf_object__load(g_obj)) {
+	if (!g_obj || bpf_object__load(g_obj)) {
 		fprintf(stderr, "glusterfs_trace: BPF load failed\n");
 		destroy_attach();
 		return 0;
