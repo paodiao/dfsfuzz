@@ -1,6 +1,7 @@
 import json
 import os
 import posixpath
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -486,6 +487,35 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
             setup.stop_volume("horcrux-test-volume")
         self.assertTrue(any("already stopped" in line for line in logs))
 
+    def test_stop_volume_runs_non_interactive(self):
+        result = mock.Mock(
+            returncode=0,
+            stdout="volume stop: horcrux-test-volume: success")
+        with mock.patch.object(setup, "is_service_active",
+                               return_value=True), \
+                mock.patch.object(setup.subprocess, "run",
+                                  return_value=result) as run, \
+                mock.patch.object(setup, "log"):
+            setup.stop_volume("horcrux-test-volume")
+        command = run.call_args.args[0]
+        self.assertIn("--mode=script", command)
+        self.assertEqual(run.call_args.kwargs["stdin"],
+                         setup.subprocess.DEVNULL)
+
+    def test_stop_volume_logs_timeout_output(self):
+        exc = subprocess.TimeoutExpired(
+            ["gluster", "volume", "stop"], 60,
+            output="Stopping volume will make its data inaccessible (y/n) ")
+        logs = []
+        with mock.patch.object(setup, "is_service_active",
+                               return_value=True), \
+                mock.patch.object(setup.subprocess, "run",
+                                  side_effect=exc), \
+                mock.patch.object(setup, "log", side_effect=logs.append):
+            setup.stop_volume("horcrux-test-volume")
+        self.assertTrue(any("timed out after 60s" in line and "(y/n)" in line
+                            for line in logs))
+
     def test_stop_leftover_glusterfsd_terms_then_returns(self):
         with mock.patch.object(
                 setup, "wait_for_no_glusterfsd",
@@ -547,9 +577,14 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
             setup.ensure_volume_started("horcrux-test-volume")
         calls = [call.args[0] for call in run.call_args_list]
         self.assertIn(["gluster", "volume", "stop",
-                       "horcrux-test-volume", "force"], calls)
+                       "horcrux-test-volume", "force", "--mode=script"],
+                      calls)
         self.assertIn(["gluster", "volume", "start",
                        "horcrux-test-volume", "force"], calls)
+        stop_calls = [call for call in run.call_args_list
+                      if call.args[0][2] == "stop"]
+        self.assertEqual(stop_calls[0].kwargs["stdin"],
+                         setup.subprocess.DEVNULL)
 
     def test_ensure_volume_started_starts_when_stopped(self):
         info = "\n".join([

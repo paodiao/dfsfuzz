@@ -68,9 +68,10 @@ def require_command(command: str) -> None:
         die("required command not found in PATH: %s" % command)
 
 
-def run(command: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
+def run(command: list[str], *, check: bool = True,
+        stdin: int | None = None) -> subprocess.CompletedProcess:
     log("+ " + " ".join(shlex.quote(part) for part in command))
-    return subprocess.run(command, check=check)
+    return subprocess.run(command, check=check, stdin=stdin)
 
 
 def capture(command: list[str]) -> str:
@@ -601,7 +602,8 @@ def ensure_volume_started(volume: str) -> None:
         return
     log("volume %s is started but not all bricks are online; restarting"
         % volume)
-    run(["gluster", "volume", "stop", volume, "force"], check=False)
+    run(["gluster", "volume", "stop", volume, "force",
+         "--mode=script"], check=False, stdin=subprocess.DEVNULL)
     run(["gluster", "volume", "start", volume, "force"])
 
 
@@ -612,10 +614,20 @@ def stop_volume(volume: str) -> None:
     log("stopping volume %s before glusterd" % volume)
     try:
         result = subprocess.run(
-            ["gluster", "volume", "stop", volume, "force"],
+            ["gluster", "volume", "stop", volume, "force",
+             "--mode=script"],
             check=False, text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        detail = exc.stdout or exc.stderr or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        detail = detail.strip()
+        log("warning: gluster volume stop timed out after 60s%s" %
+            (": " + detail if detail else ""))
+        return
+    except OSError as exc:
         log("warning: gluster volume stop failed: %s" % exc)
         return
     output = (result.stdout or "").strip()

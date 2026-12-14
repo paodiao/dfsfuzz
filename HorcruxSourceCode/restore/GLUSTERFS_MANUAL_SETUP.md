@@ -505,7 +505,7 @@ brick 会在 `/root/areas` 为空时 latch，server 覆盖无法恢复。
 7. 检查 `/mnt/gfsA/B/C` 是空目录或已挂载。
 8. 卸载旧的三个 FUSE。
 9. 等配置的 FUSE client 退出。
-10. 如果 glusterd 在运行，先执行 `gluster volume stop <volume> force`；
+10. 如果 glusterd 在运行，先执行 `gluster volume stop <volume> force --mode=script`；
     已经 stopped 则跳过。
 11. 停 glusterd。
 12. 等 glusterd inactive；等所有 `glusterfsd`/`glustershd` 退出。
@@ -1099,7 +1099,7 @@ restore_glusterfs.sh
 | `ucov broker did not become ready` | 旧 broker/pidfile、FIFO 缺失、pool JSON 不对 | 停旧 broker，检查 `/run/horcrux-ucov-broker.pid` 和 broker 日志 |
 | `multiple ucov brokers are running` | pidfile 丢失或手工启动了两个 broker | `pgrep -af broker.py`；全部停掉后重跑 `--rebootstrap` |
 | brick 没有 `UCOV_ROLE=server` | drop-in 未生效或 brick 不是 glusterd 启动 | `daemon-reload`，重启 glusterd，检查 brick 单位 |
-| `glusterfsd/brick/shd processes are still running` | volume 没先停，或 brick 没跟 glusterd 退出 | 新脚本会自动 `volume stop` + TERM/KILL；旧脚本手工 `systemctl start glusterd` -> `gluster volume stop <volume> force` -> `systemctl stop glusterd` -> `pkill -TERM/-KILL -x glusterfsd/glustershd` |
+| `glusterfsd/brick/shd processes are still running` | volume 没先停，或 brick 没跟 glusterd 退出 | 新脚本会自动 `volume stop` + TERM/KILL；旧脚本手工 `systemctl start glusterd` -> `gluster volume stop <volume> force --mode=script` -> `systemctl stop glusterd` -> `pkill -TERM/-KILL -x glusterfsd/glustershd` |
 | `TOP ... missing zero-timeout mount options` | `findmnt` 不显示 GlusterFS 用户态 timeout（旧版 setup 误报） | 更新 `setup_glusterfs.py`；不要用 findmnt 判断 |
 | `option : performance.md-cache does not exist` | 11dev 没注册 md-cache 开关；EIFuzz 原配置遗留 | 可忽略（`stat-prefetch off` 已移除 md-cache）；需要显式控制时用 `performance.md-cache-timeout 0` |
 
