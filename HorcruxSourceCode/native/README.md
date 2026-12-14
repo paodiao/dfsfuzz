@@ -64,5 +64,5 @@ diagnostics.
 
 The GlusterFS userspace coverage runtime is the Horcrux copy under
 `ucov/`; see `ucov/README.md` for provenance, the symmetric
-`UCOV_ROLE`/`UCOV_SPEC_FIFO` separation, bootstrap, build and deploy
-steps.  Do not edit `src/instrument/ucov/` directly.
+`UCOV_ROLE`/`UCOV_SPEC_SHMS` separation, the server broker, bootstrap,
+build and deploy steps.  Do not edit `src/instrument/ucov/` directly.

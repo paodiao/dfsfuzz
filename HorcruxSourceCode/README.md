@@ -206,8 +206,9 @@ The single-host three-client topologies behind these rows (GlusterFS
 For GlusterFS, run `restore/setup_glusterfs.py` once to create/mount the
 three FUSE clients and (optionally) seed TOP/baseline.  Normal
 `restore_glusterfs.sh` only performs the logical first-TOP rsync; it checks
-that all `HORCRUX_MOUNTS` are on active GlusterFS mounts and never remounts,
-because a remount consumes the ucov spec FIFOs.
+that all `HORCRUX_MOUNTS` are on active GlusterFS mounts and never remounts.
+The setup also starts `native/ucov/broker.py` so the server FIFOs stay
+open, and passes the client shmids with `UCOV_SPEC_SHMS`.
 
 ```bash
 # HMDFS
@@ -320,10 +321,12 @@ GlusterFS BPF object (omit it to use the default
 ``../bpf/glusterfs_nfs/glusterfs_trace.bpf.o`` next to the tracer binary),
 and ``--glusterfs-trace-root`` sets the prefix stripped from
 GlusterFS FUSE paths (default: ``test_dfs_fuzzer``).  GlusterFS ucov
-requires ``native/ucov/bootstrap.py`` before ``glusterd`` and the
-per-client ``UCOV_SPEC_FIFO``/``UCOV_ROLE`` split; see
-``native/ucov/README.md``.  ``--feedback-keep raw|summary`` selects whether
-successful ``feedback/round-*`` raw data is retained; ``summary`` keeps
+requires ``native/ucov/bootstrap.py`` and ``native/ucov/broker.py`` before
+``glusterd``; clients use ``UCOV_SPEC_SHMS`` (``UCOV_SPEC_FIFO`` is a
+compatibility identity/fallback) and ``UCOV_ROLE`` keeps server/client pools
+separate.  See ``native/ucov/README.md``.  ``--feedback-keep raw|summary``
+selects whether successful ``feedback/round-*`` raw data is retained;
+``summary`` keeps
 ``coverage.csv``/``dag.csv``/``manager.log``/``feedback_diags.jsonl`` and
 removes a raw round only after the raw, coverage and DAG stages all succeed
 for a round that passed consistency (a failed or skipped DAG step keeps the

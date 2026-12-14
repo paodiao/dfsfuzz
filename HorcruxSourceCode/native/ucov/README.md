@@ -1,6 +1,6 @@
 # libucov (Horcrux copy)
 
-> Status: current libucov build/deploy reference. Last reviewed: 2026-12-13.
+> Status: current libucov build/deploy reference. Last reviewed: 2026-12-14.
 > Related: [`../README.md`](../README.md),
 > [`../../restore/GLUSTERFS_MANUAL_SETUP.md`](../../restore/GLUSTERFS_MANUAL_SETUP.md).
 > Documentation map: [`../../../docs/README.md`](../../../docs/README.md).
@@ -22,68 +22,74 @@ userspace-kcov.h  sha256 0be6e842c5f82a1a1840d46c602c1f7a94d2ec1fcae1b85bf327468
 ## Horcrux changes
 
 `libucov` was executor-owned and assumed one client/servers per host.  The
-single-host Horcrux setup needs strict role separation and per-mount FIFOs.
+single-host Horcrux setup needs strict role separation and an explicit
+client/server pool hand-off.  A FIFO is a pipe, not a persistent queue:
+buffered shmids disappear when the last open descriptor closes.
 
 ### Roles
-
-```text
-UCOV_ROLE=server:
-  glusterd + brick
-  - never read a spec FIFO
-  - only /root/areas + /root/areas-collect (210 unspec areas)
 
 UCOV_ROLE=client (or unset):
   FUSE mount
   - never read /root/areas
-  - only UCOV_SPEC_FIFO (16 spec areas)
+  - UCOV_SPEC_SHMS (16 spec areas); UCOV_SPEC_FIFO is a fallback
 ```
 
 This stops both directions of pool competition: server never consumes
 client areas, client never consumes server unspec areas.
 
-### Per-client spec FIFO
+### Client spec shmids
 
-`/root/shmID-tid` is single-consumer.  Three FUSE mounts cannot share one
-FIFO: the first process consumes all 16 shmids, the next reads zero and
-would hang or disable itself.
-
-`UCOV_SPEC_FIFO` selects the FIFO path (default `/root/shmID-tid`).
-The bootstrap creates one FIFO per mount:
+The preferred hand-off is the environment variable `UCOV_SPEC_SHMS`, a
+comma-separated list of the same 16 client shmids:
 
 ```text
-/root/shmID-tid-A
-/root/shmID-tid-B
-/root/shmID-tid-C
+UCOV_SPEC_SHMS=101,102,103,...,116
 ```
 
-Each FIFO is filled with the same 16 client shmids.  The areas are a shared
-fan-out pool; the client identity is `area[2] = client pid`, not the FIFO
-name.  If a mount reads another client's FIFO it still maps the same
-areas; no client mixing occurs.
+`setup_glusterfs.py` reads the ids from
+`/root/horcrux-ucov-pool.json` after bootstrap and passes them to every
+mount.  `__ucov_start` attaches them directly with `shmat`, so it does not
+depend on FIFO reader timing.  The 16 areas are a shared fan-out pool;
+client identity is `area[2] = client pid`, not the mount name.
 
-### Startup hardening
+`UCOV_SPEC_FIFO` is kept as a compatibility fallback.  The bootstrap still
+creates `/root/shmID-tid-A/B/C` because the fuzzer validates the pool, but a
+pre-filled FIFO is not reliable: closing the writer discards unread data.
 
-`__ucov_start` now:
+### Server broker and FIFO lifetime
 
-- reads `UCOV_SPEC_FIFO`;
-- stops on a short read instead of spinning in `while (1)`;
-- validates `shmat` and skips invalid shmids;
-- closes the FIFO fd.
+`/root/areas` is a free list, so a live writer must hold the pipe open while
+the brick threads consume the 210 unique shmids.  `native/ucov/broker.py`:
 
-`__setup_unspec_area` skips entirely for client roles and closes the FIFO
-fd after reading.
+- loads the server ids from the pool JSON;
+- opens `/root/areas` and writes all 210 shmids;
+- opens `/root/areas-collect`;
+- keeps both descriptors open and never reads them;
+- exits on SIGTERM.
+
+`setup_glusterfs.py` stops the broker before `bootstrap.py --reset`, starts a
+fresh broker before `glusterd`, and leaves it running for the fuzzer.
+`feedback/ucov.py` remains the only reader of `areas-collect` and recycles
+returned shmids into `areas`.  The broker's open descriptors keep the pipe
+alive; they do not consume entries.
+
+`__ucov_start` still supports the old FIFO path, but it stops on a short
+read, validates `shmat`, resets an empty FIFO for a later retry, and closes
+the fd.
 
 ## FIFO protocol
 
 | FIFO | Direction | Purpose |
 |---|---|---|
-| `/root/areas` | producer → server worker | 210 unspec area free list |
-| `/root/areas-collect` | server worker → producer | returned unspec shmids |
-| `shmID-tid-*` | producer → FUSE mount | 16 spec shmids, one copy per mount |
+| `/root/areas` | broker → server worker | 210 unspec area free list; broker holds it open |
+| `/root/areas-collect` | server worker → fuzzer drain | returned unspec shmids; broker holds it open |
+| `shmID-tid-*` | compatibility fallback → FUSE mount | 16 spec shmids; prefer `UCOV_SPEC_SHMS` |
 
 All entries are 4-byte shmids.  The coverage data is in anonymous SysV
 shm segments.  There is no in-band client/server registration; the
-bootstrap JSON and environment are the source of truth.
+bootstrap JSON and environment are the source of truth.  Because FIFO
+buffers are not persistent, a pre-filled FIFO must have a live holder
+(`broker.py` for server areas); client mounts use `UCOV_SPEC_SHMS`.
 
 ## Build
 
@@ -115,10 +121,11 @@ It creates 210 server + 16 client areas, `/root/areas`,
 `--reset` removes the old shms/FIFOs and rebuilds.  Run it after stopping
 GlusterFS.
 
-The spec FIFO is consumed once by its FUSE process.  After unmounting and
-remounting a client, unmount all three clients and re-run this helper so
-the FIFOs are re-seeded; otherwise the remounted FUSE process reads an
-empty FIFO and produces no client coverage.
+`bootstrap.py` cannot leave the FIFO prefill alive: it exits and closes the
+writers, so unread data is discarded.  `setup_glusterfs.py` therefore starts
+`broker.py` before glusterd and passes the client ids with
+`UCOV_SPEC_SHMS`.  If you bootstrap manually, also start `broker.py` and
+mount with `UCOV_SPEC_SHMS`.
 
 ## Deploy
 
@@ -139,49 +146,76 @@ cat >/etc/systemd/system/glusterd.service.d/ucov-role.conf <<'EOF'
 Environment=UCOV_ROLE=server
 EOF
 systemctl daemon-reload
-systemctl start glusterd
 ```
 
 If bricks are started from a separate systemd unit, add the same
 `Environment=UCOV_ROLE=server` there too, then verify
 `/proc/<brick-pid>/environ`.
 
-Start each client with its own spec FIFO and without the server role:
+After `bootstrap.py`, start the broker before glusterd:
 
 ```bash
-env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-A \
+python3 HorcruxSourceCode/native/ucov/broker.py \
+  --pool-file /root/horcrux-ucov-pool.json \
+  --areas-fifo /root/areas \
+  --collect-fifo /root/areas-collect \
+  --pid-file /run/horcrux-ucov-broker.pid &
+
+systemctl start glusterd
+```
+
+Start each client without the server role, with the 16 client shmids from
+the pool JSON:
+
+```bash
+SHMS=$(python3 - <<'PY'
+import json
+print(",".join(str(x) for x in json.load(
+    open("/root/horcrux-ucov-pool.json"))["client"]))
+PY
+)
+
+env -u UCOV_ROLE \
+  UCOV_SPEC_FIFO=/root/shmID-tid-A \
+  UCOV_SPEC_SHMS="$SHMS" \
   mount -t glusterfs <server>:/test-volume /mnt/gfsA
 ```
+
+`setup_glusterfs.py` does all of this automatically.
 
 ## Verify
 
 ```bash
-strings /root/dfs-fuzzing/libucov.so | grep -E 'UCOV_ROLE|UCOV_SPEC_FIFO'
+strings /root/dfs-fuzzing/libucov.so | \
+  grep -E 'UCOV_ROLE|UCOV_SPEC_FIFO|UCOV_SPEC_SHMS'
 ldd /usr/local/sbin/glusterfsd | grep ucov
 
 tr '\0' '\n' < /proc/<glusterd-pid>/environ | grep UCOV_ROLE=server
 tr '\0' '\n' < /proc/<brick-pid>/environ   | grep UCOV_ROLE=server
-tr '\0' '\n' < /proc/<fuse-pid>/environ    | grep UCOV_SPEC_FIFO
+tr '\0' '\n' < /proc/<fuse-pid>/environ    | grep UCOV_SPEC_SHMS
 tr '\0' '\n' < /proc/<fuse-pid>/environ    | grep UCOV_ROLE=server  # no output
 
+cat /run/horcrux-ucov-broker.pid
 python3 -m json.tool /root/horcrux-ucov-pool.json
 ls -l /root/areas /root/areas-collect /root/shmID-tid-A/B/C
 ipcs -m | grep 262144 | wc -l       # 226 areas
-grep -c SYSV /proc/<fuzzer-pid>/maps   # 226 (210 server + 16 client)
+grep -c SYSV /proc/<brick-pid>/maps    # > 0 after a mounted request
 grep -c SYSV /proc/<fuse-pid>/maps     # 16 client areas
 ```
 
 After a consistency-passing round:
 
 - brick `/proc/<pid>/environ` contains `UCOV_ROLE=server`;
-- FUSE `/proc/<pid>/environ` contains `UCOV_SPEC_FIFO=...` and no
+- FUSE `/proc/<pid>/environ` contains `UCOV_SPEC_SHMS=...` and no
   `UCOV_ROLE=server`;
+- the broker pid file names a live `broker.py`;
 - `clientN.ucov.jsonl` and `server.ucov.jsonl` are non-empty;
 - no process sits in the old `while (1)` FIFO-read loop.
 
 ## Related
 
 - `native/ucov/bootstrap.py` creates the pool.
+- `native/ucov/broker.py` holds the server FIFOs open.
 - `feedback/ucov.py` is the Python reader/reset peer.
 - `native/trace/horcrux-trace-gfs.cc` is the GlusterFS BPF trace daemon;
   it is independent of this coverage runtime.

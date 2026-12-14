@@ -31,10 +31,12 @@
 | `/mnt/gfsC/test_dfs_fuzzer` | 第三个 TOP |
 | `/root/horcrux-runs/<campaign>` | 推荐的 run dir / feedback root 示例 |
 | `/root/dfs-fuzzing/libucov.so` | Horcrux 版 ucov 运行时 |
-| `/root/shmID-tid-A/B/C` | 三个 FUSE 各自的 spec FIFO |
-| `/root/areas` | 210 个 server unspec area 的 FIFO |
-| `/root/areas-collect` | server area 回收 FIFO |
+| `/root/shmID-tid-A/B/C` | spec FIFO；正常 client 改走 `UCOV_SPEC_SHMS`，这里只做兼容/身份 |
+| `/root/areas` | 210 个 server area 的 FIFO；`broker.py` 持有 fd |
+| `/root/areas-collect` | server area 回收 FIFO；`broker.py` 持有 fd |
 | `/root/horcrux-ucov-pool.json` | ucov pool 元数据 |
+| `/run/horcrux-ucov-broker.pid` | ucov server broker pid |
+| `/var/log/horcrux-ucov-broker.log` | ucov server broker 日志 |
 | `/etc/systemd/system/glusterd.service.d/ucov-role.conf` | glusterd 的 server role |
 | `/home/HorcruxSourceCode/restore/restore.conf` | 每轮 restore 配置 |
 | `<feedback-root>/feedback_state.jsonl` | 崩溃后继续累计 coverage/DAG 的状态 |
@@ -65,10 +67,10 @@
 | 准备 seed source | 是 | 否 | 否 |
 | 创建空的 mountpoint | 可选 | 会 `mkdir -p` | 否 |
 | 停旧 FUSE / glusterd / brick | 否 | 是 | 否 |
-| 创建 ucov shm / FIFO / pool | 否 | 是 | 否 |
+| 创建 ucov shm / FIFO / pool / broker | 否 | 是 | 否 |
 | 启动 glusterd / volume | 否 | 是 | 否 |
 | 挂载 A/B/C | 否 | 是 | 否 |
-| 校验 server role 和 FUSE FIFO | 否 | 是 | 否 |
+| 校验 server role、FUSE SHMS、brick SYSV | 否 | 是 | 否 |
 | 铺 TOP / baseline | 可选 | 仅 `--seed-source` | 否 |
 | 启动 fuzzer | 是 | 否 | 否 |
 | 每轮逻辑恢复 | 否 | 否 | `restore_glusterfs.sh` |
@@ -77,7 +79,7 @@
 
 ```text
 手动准备“环境和数据”；
-setup 负责“停旧服务 + bootstrap ucov + 启动 glusterd + 挂三个 FUSE + 校验”；
+setup 负责“停旧服务 + bootstrap ucov + 启动 broker/glusterd + 挂三个 FUSE + 校验”；
 fuzzer 负责“扫描 TOP + 开始 fuzz”；
 restore_glusterfs.sh 负责“每轮清 TOP + rsync baseline”，不 remount。
 ```
@@ -229,7 +231,8 @@ cd /home/HorcruxSourceCode/native/ucov
 make clean
 make
 
-strings libucov.so | grep -E 'UCOV_ROLE|UCOV_SPEC_FIFO'
+strings libucov.so | \
+  grep -E 'UCOV_ROLE|UCOV_SPEC_FIFO|UCOV_SPEC_SHMS'
 objdump -T libucov.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail
 ```
 
@@ -279,7 +282,7 @@ sudo ldconfig
 
 ```bash
 strings /root/dfs-fuzzing/libucov.so | \
-  grep -E 'UCOV_ROLE|UCOV_SPEC_FIFO'
+  grep -E 'UCOV_ROLE|UCOV_SPEC_FIFO|UCOV_SPEC_SHMS'
 
 export PATH=/usr/local/sbin:$PATH
 ldd "$(command -v glusterfs)"  | grep libucov
@@ -489,10 +492,10 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
 ### 8.3 setup 实际做什么
 
 1. 检查 root、PATH、`gluster`、`systemctl`、`mount`、`umount`、`rsync`、`pgrep`、`pkill`。
-2. 检查 `native/ucov/bootstrap.py` 存在。
+2. 检查 `native/ucov/bootstrap.py`、`native/ucov/broker.py` 存在。
 3. 检查 `dfsFuzzer.py` 没在运行。
 4. 用 `ldd` 检查 `glusterfs`/`glusterfsd` 加载的是 Horcrux 版 `libucov`，
-   并检查 `UCOV_ROLE`/`UCOV_SPEC_FIFO` 标记。
+   并检查 `UCOV_ROLE`/`UCOV_SPEC_FIFO`/`UCOV_SPEC_SHMS` 标记。
 5. 如果 glusterd 在运行，校验 volume 是 `Replicate` 且 `1 x 3`。
 6. 检查 glusterd unit 环境包含 `UCOV_ROLE=server`。
 7. 检查 `/mnt/gfsA/B/C` 是空目录或已挂载。
@@ -503,28 +506,37 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
 11. 停 glusterd。
 12. 等 glusterd inactive；等所有 `glusterfsd`/`glustershd` 退出。
     残留进程先 TERM，再 KILL。
-13. 运行 `bootstrap.py`：
+13. 停旧的 ucov broker。
+14. 运行 `bootstrap.py`：
     - 210 个 server shm
     - 16 个 client shm
     - `/root/areas`、`/root/areas-collect`
     - `/root/shmID-tid-A/B/C`
     - `/root/horcrux-ucov-pool.json`
-14. 启动 glusterd。
-15. 校验 volume；如果 `Status: Started` 但 brick 不齐，stop force 后重新
+15. 启动 `broker.py`，让它打开 `/root/areas` 和 `/root/areas-collect`、
+    写入 210 个 server shmid，并保持 fd 打开。
+16. 启动 glusterd。
+17. 校验 volume；如果 `Status: Started` 但 brick 不齐，stop force 后重新
     start force。
-16. 检查 ucov pool 和 server brick 的 `UCOV_ROLE=server`。
-17. 用 `env -u UCOV_ROLE UCOV_SPEC_FIFO=A/B/C` 挂载三个 FUSE，
-    `attribute-timeout=0,entry-timeout=0`。
-18. 校验三个 mount 是同一个 volume。
-19. 校验每个 FUSE：
+18. 检查 ucov pool 和 server brick 的 `UCOV_ROLE=server`。
+19. 用 `env -u UCOV_ROLE UCOV_SPEC_FIFO=A/B/C UCOV_SPEC_SHMS=<16 ids>`
+    挂载三个 FUSE，`attribute-timeout=0,entry-timeout=0`。
+20. 校验三个 mount 是同一个 volume。
+21. 校验每个 FUSE：
     - 自己的 `UCOV_SPEC_FIFO`
+    - `UCOV_SPEC_SHMS` 是 pool 里的 16 个 id
     - 没有 `UCOV_ROLE=server`
     - 16 个 SYSV client area
-20. 如果传了 `--seed-source`：
+22. 校验至少一个 brick 有 `SYSV > 0`；否则说明 broker 没生效。
+23. 如果传了 `--seed-source`：
     - 铺 TOP
     - 铺 baseline
     - 校验 A/B/C 三视图一致
-21. 打印 fuzzer 应使用的 `--mounts`（三个 TOP）。
+24. 打印 fuzzer 应使用的 `--mounts`（三个 TOP）。
+
+FIFO 是 pipe，不是持久队列：所有 fd 关闭后，未读 shmid 会被丢弃。
+所以 `bootstrap.py` 不能只写 FIFO 后退出；server 侧必须由 broker 持有，
+client 侧改用 `UCOV_SPEC_SHMS`。
 
 `attribute-timeout`/`entry-timeout` 是 GlusterFS 用户态选项，不会出现在
 `findmnt` / `/proc/mounts`；不要用 `findmnt` 判断。
@@ -607,10 +619,18 @@ done
 
 ### 10.2 FUSE
 
+先触发一次 FUSE 请求，再检查 client area：
+
 ```bash
+for m in /mnt/gfsA /mnt/gfsB /mnt/gfsC; do
+  /usr/bin/stat "$m" >/dev/null
+  ls -la "$m" >/dev/null
+done
+
 for p in $(pgrep -x glusterfs); do
   echo "== $p"
-  tr '\0' '\n' < /proc/$p/environ | grep UCOV_SPEC_FIFO
+  tr '\0' '\n' < /proc/$p/environ | grep -E \
+    'UCOV_SPEC_FIFO|UCOV_SPEC_SHMS'
   tr '\0' '\n' < /proc/$p/environ | grep UCOV_ROLE=server && echo BAD
   grep -c SYSV /proc/$p/maps
 done
@@ -620,8 +640,29 @@ done
 
 ```text
 UCOV_SPEC_FIFO=/root/shmID-tid-A / B / C
+UCOV_SPEC_SHMS=<pool client 16 ids>
 没有 UCOV_ROLE=server
 每个 FUSE 16 个 SYSV
+```
+
+刚 mount 完、还没访问时，0 个 SYSV 是正常的；先 `stat`/`ls` 触发
+`fuse_dispatch`，libucov 才会 attach。
+
+brick 侧检查（至少一个 brick 的 `SYSV > 0`）：
+
+```bash
+for p in $(pgrep -x glusterfsd); do
+  echo "== $p"
+  tr '\0' '\n' < /proc/$p/environ | grep UCOV_ROLE=server
+  grep -c SYSV /proc/$p/maps
+done
+```
+
+server 覆盖为 0 通常说明 broker 没运行或 `/root/areas` 没有持有者：
+
+```bash
+cat /run/horcrux-ucov-broker.pid
+tail -n 50 /var/log/horcrux-ucov-broker.log
 ```
 
 ### 10.3 ucov pool
@@ -630,9 +671,23 @@ UCOV_SPEC_FIFO=/root/shmID-tid-A / B / C
 ls -l /root/areas /root/areas-collect \
       /root/shmID-tid-A /root/shmID-tid-B /root/shmID-tid-C
 
+cat /run/horcrux-ucov-broker.pid
 python3 -m json.tool /root/horcrux-ucov-pool.json
 ipcs -m | grep 262144 | wc -l      # 期望 226
+
+python3 - <<'PY'
+import fcntl, os, struct, termios
+for p in ("/root/areas", "/root/areas-collect"):
+    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+    n = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD,
+                                       b"\0\0\0\0"))[0]
+    os.close(fd)
+    print(p, n)
+PY
 ```
+
+`/root/areas` 应该仍有 server shmid（broker 持有 pipe）。如果 broker
+没运行，FIFO 里会是 0。
 
 ### 10.4 mount
 
@@ -1013,16 +1068,16 @@ restore_glusterfs.sh
 原版脚本只作参考，不是单机启动路径：
 
 - `glusterfs-config.sh` 会创建/启动 `test-volume`、probe 多个 server、挂载单个
-  client；不处理单机 3 个 FUSE 和 per-mount `UCOV_SPEC_FIFO`。
+  client；不处理单机 3 个 FUSE、`UCOV_SPEC_SHMS` 和 server broker。
 - `glusterfs-node-up.sh` 会 remount `/root/glusterfs-client`；正常 restore
-  不能 remount，否则会消耗 ucov spec FIFO。
+  不能 remount。
 - `glusterfs-node-down.sh` 只在 failure/crash 场景使用，normal restore 不调用。
 
 ## 14. 常见错误
 
 | 错误 | 原因 | 处理 |
 |---|---|---|
-| `libucov ... missing UCOV_ROLE/UCOV_SPEC_FIFO` | 还是 EIFuzz 原版库 | 在 focal 环境重编并替换 |
+| `libucov ... missing UCOV_ROLE/UCOV_SPEC_FIFO/UCOV_SPEC_SHMS` | 还是旧版/EIFuzz 原版库 | 在 focal 环境重编并替换 |
 | `GLIBC_2.34 not found` | host 2.35 编的库放进 2.31 镜像 | 用 focal 容器/VM 重编 |
 | `Connection failed. Please check if gluster daemon is operational.` | glusterd 没启动，或 `setup --rebootstrap` 停掉后失败 | `systemctl status glusterd`；`systemctl start glusterd`；`journalctl -u glusterd -n 100 --no-pager` |
 | `required command not found in PATH: glusterfs` | PATH 缺少 `/usr/local/sbin` | `export PATH=/usr/local/sbin:$PATH` |
@@ -1031,7 +1086,11 @@ restore_glusterfs.sh
 | `--feedback-keep summary requires --dag-bin` | summary 模式没编/没传 DAG | 编译 `horcrux-dag`，传 `--dag-bin` |
 | `initial tree is empty` | TOP 没铺 | setup `--seed-source` 或手动 rsync baseline |
 | `cleanup refused ... test_dfs_fuzzer` | fuzzer `--mounts` 用了挂载根 | 改成三个 TOP |
-| FUSE 的 SYSV 不是 16 | FIFO 未消费/旧 mount/库不对 | 重跑 rebootstrap，确认 `UCOV_SPEC_FIFO` |
+| 刚 mount 后 FUSE `SYSV=0` | 还没有 FUSE 请求，libucov 是 lazy attach | 先 `stat`/`ls` mount；不要把它当最终状态 |
+| `FUSE client ... has no process with 16 ucov client areas` | `UCOV_SPEC_SHMS` 没传、旧 `libucov`、mount 不在同一 volume | 确认 mount env 有 `UCOV_SPEC_SHMS`；重跑 rebootstrap；检查 `strings libucov.so` |
+| FUSE 的 SYSV 不是 16 | 旧 mount/库不对/SHMS id 不对 | 重跑 rebootstrap，确认 `UCOV_SPEC_SHMS` 与 pool `client` 一致 |
+| `server ucov areas are empty` | broker 没运行，或 `/root/areas` 没有持有者 | `cat /run/horcrux-ucov-broker.pid`；`tail /var/log/horcrux-ucov-broker.log`；重跑 rebootstrap |
+| `ucov broker did not become ready` | 旧 broker/pidfile、FIFO 缺失、pool JSON 不对 | 停旧 broker，检查 `/run/horcrux-ucov-broker.pid` 和 broker 日志 |
 | brick 没有 `UCOV_ROLE=server` | drop-in 未生效或 brick 不是 glusterd 启动 | `daemon-reload`，重启 glusterd，检查 brick 单位 |
 | `glusterfsd/brick/shd processes are still running` | volume 没先停，或 brick 没跟 glusterd 退出 | 新脚本会自动 `volume stop` + TERM/KILL；旧脚本手工 `systemctl start glusterd` -> `gluster volume stop <volume> force` -> `systemctl stop glusterd` -> `pkill -TERM/-KILL -x glusterfsd/glustershd` |
 | `TOP ... missing zero-timeout mount options` | `findmnt` 不显示 GlusterFS 用户态 timeout（旧版 setup 误报） | 更新 `setup_glusterfs.py`；不要用 findmnt 判断 |
@@ -1055,8 +1114,12 @@ destr_fn: before unspec_area == NULL, shmid 0 ...
 [ ] EIFuzz 对齐 volume 参数已设置
 [ ] setup 后抽查 volume options 仍在
 [ ] Horcrux libucov 已编译/替换，ldd 能看到
+[ ] libucov 有 UCOV_SPEC_SHMS 标记（新 client hand-off）
 [ ] glusterd unit 有 UCOV_ROLE=server
 [ ] pkill 可用（rebootstrap 清理残留 brick/shd）
+[ ] ucov broker 在运行（/run/horcrux-ucov-broker.pid）
+[ ] 至少一个 brick 的 SYSV > 0
+[ ] 每个 FUSE 的 UCOV_SPEC_SHMS 与 pool client 一致、SYSV=16
 [ ] baseline 没有 shared/ 这一层
 [ ] /mnt/gfsA/B/C 是空目录或已正确挂载
 [ ] 没有提前放 test_dfs_fuzzer

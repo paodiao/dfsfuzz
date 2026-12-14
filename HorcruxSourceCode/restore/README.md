@@ -305,12 +305,16 @@ If you open a new shell, re-export `BRICK_HOST` or pass the IP directly
 to `--server`.  `127.0.0.1` is also allowed for the client mount.
 
 The setup script creates the FUSE mountpoints, remounts with
-`attribute-timeout=0,entry-timeout=0`, assigns the per-mount
-`UCOV_SPEC_FIFO`, and optionally seeds TOP/baseline.  The timeout options
-are GlusterFS userspace options; `findmnt` / `/proc/mounts` do not expose
-them, so do not use findmnt to check them.  It is intentionally
-separate from `restore_glusterfs.sh`: a remount consumes the ucov spec
-FIFOs, so it must not happen during normal per-round restore.
+`attribute-timeout=0,entry-timeout=0`, passes the 16 client shmids as
+`UCOV_SPEC_SHMS` (with `UCOV_SPEC_FIFO` kept as a compatibility identity),
+and optionally seeds TOP/baseline.  It also starts
+`native/ucov/broker.py` before glusterd so the 210 server areas stay in
+`/root/areas`; the broker log is
+`/var/log/horcrux-ucov-broker.log` and its pid file is
+`/run/horcrux-ucov-broker.pid`.  The timeout options are GlusterFS
+userspace options; `findmnt` / `/proc/mounts` do not expose them, so do not
+use findmnt to check them.  The setup is intentionally separate from
+`restore_glusterfs.sh`; per-round restore must never remount.
 `setup_glusterfs.py --mounts` are the three FUSE mount roots
 (`/mnt/gfsA`, `/mnt/gfsB`, `/mnt/gfsC`).  The fuzzer `--mounts` must be
 the TOP paths (`<root>/test_dfs_fuzzer`); using the mount roots bypasses
@@ -325,8 +329,8 @@ three online brick PIDs, the glusterd unit environment
 `bootstrap.py` runs.  It fails instead of deleting live ucov shm/FIFO state.
 Before unmounting or stopping glusterd it also resolves the `libucov.so`
 used by `glusterfs` and `glusterfsd` and requires the Horcrux markers
-`UCOV_ROLE`/`UCOV_SPEC_FIFO`; a stock GlusterFS or the EIFuzz-original
-library is rejected without changing the running setup.
+`UCOV_ROLE`/`UCOV_SPEC_FIFO`/`UCOV_SPEC_SHMS`; a stock GlusterFS or the
+EIFuzz-original library is rejected without changing the running setup.
 
 ## NFS
 

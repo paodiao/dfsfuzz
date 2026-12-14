@@ -115,16 +115,17 @@ ps -ef | grep '[g]lusterfs'
 - `ps -ef | grep '[g]lusterfs'`：能看到多个 client/brick 进程；
   三个 mount 各自有独立的 client 上下文。
 
-### 3.4 ucov 池、角色和 per-mount FIFO（feedback 必需）
+### 3.4 ucov 池、角色和 client/server hand-off（feedback 必需）
 
 只有 GlusterFS 且启用 `--collect-feedback` 时需要；HMDFS/NFS 不使用 libucov。
 顺序必须固定为：
 
 ```text
 native/ucov/bootstrap.py
-  -> systemctl start glusterd   （UCOV_ROLE=server）
+  -> native/ucov/broker.py       （持有 /root/areas + areas-collect）
+  -> systemctl start glusterd    （UCOV_ROLE=server）
   -> gluster volume start
-  -> 3 个 mount                 （各自 UCOV_SPEC_FIFO）
+  -> 3 个 mount                  （UCOV_SPEC_SHMS + 各自的 UCOV_SPEC_FIFO）
   -> fuzzer
 ```
 
@@ -140,6 +141,17 @@ sudo python3 HorcruxSourceCode/native/ucov/bootstrap.py
 `--spec-fifos` 至少 3 条且不能重复。池只能由 bootstrap 创建，fuzzer 只
 attach；`--reset` 会删除旧 shm/FIFO 后重建，必须在 glusterd 停止时执行。
 
+FIFO 是 pipe，close 后未读数据会丢。bootstrap 退出后不能靠它预填；
+server 侧启动 broker 持有 fd：
+
+```bash
+sudo python3 HorcruxSourceCode/native/ucov/broker.py \
+  --pool-file /root/horcrux-ucov-pool.json \
+  --areas-fifo /root/areas \
+  --collect-fifo /root/areas-collect \
+  --pid-file /run/horcrux-ucov-broker.pid &
+```
+
 2. glusterd 用 server 角色启动，brick 继承同一环境：
 
 ```bash
@@ -150,16 +162,22 @@ sudo systemctl daemon-reload
 sudo systemctl start glusterd
 ```
 
-3. 每个 mount 使用自己的 FIFO，并显式去掉 server 角色：
+3. 每个 mount 用自己的 FIFO 身份，并通过 `UCOV_SPEC_SHMS` 传 16 个
+client shmid，同时去掉 server 角色：
 
 ```bash
-sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-A \
+SHMS=$(python3 -c 'import json; print(",".join(str(x) for x in json.load(open("/root/horcrux-ucov-pool.json"))["client"]))')
+
+sudo env -u UCOV_ROLE \
+  UCOV_SPEC_FIFO=/root/shmID-tid-A UCOV_SPEC_SHMS="$SHMS" \
   mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
   127.0.0.1:/test-volume /mnt/gfsA
-sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-B \
+sudo env -u UCOV_ROLE \
+  UCOV_SPEC_FIFO=/root/shmID-tid-B UCOV_SPEC_SHMS="$SHMS" \
   mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
   127.0.0.1:/test-volume /mnt/gfsB
-sudo env -u UCOV_ROLE UCOV_SPEC_FIFO=/root/shmID-tid-C \
+sudo env -u UCOV_ROLE \
+  UCOV_SPEC_FIFO=/root/shmID-tid-C UCOV_SPEC_SHMS="$SHMS" \
   mount -t glusterfs -o attribute-timeout=0,entry-timeout=0 \
   127.0.0.1:/test-volume /mnt/gfsC
 ```
@@ -172,18 +190,20 @@ systemd drop-in 或启动环境中设置 `LD_PRELOAD=/root/dfs-fuzzing/libucov.s
 
 ```bash
 ipcs -m | grep 262144 | wc -l        # 226
+cat /run/horcrux-ucov-broker.pid
 tr '\0' '\n' < /proc/<brick-pid>/environ | grep UCOV_ROLE=server
-tr '\0' '\n' < /proc/<fuse-pid>/environ  | grep UCOV_SPEC_FIFO
+tr '\0' '\n' < /proc/<fuse-pid>/environ  | grep UCOV_SPEC_SHMS
 tr '\0' '\n' < /proc/<fuse-pid>/environ  | grep UCOV_ROLE=server  # 应无输出
-grep -c SYSV /proc/<fuzzer-pid>/maps     # 226（210 server + 16 client）
+grep -c SYSV /proc/<brick-pid>/maps      # > 0
 grep -c SYSV /proc/<fuse-pid>/maps       # 16 个 client area
 ```
 
-FIFO 读完即关闭，所以不要用 `/proc/<fuse-pid>/fd` 判断映射；用 environ
-和 `maps`。池缺失或损坏时 `FeedbackSession` 直接 `RuntimeError`，不会以
-0 覆盖率继续。每个通过一致性检查的轮次应留下非空的
-`clientN.ucov.jsonl` 和 `server.ucov.jsonl`。构建和部署细节见
-`HorcruxSourceCode/native/ucov/README.md`。
+刚 mount 完还没访问时，FUSE 的 `SYSV` 可能是 0；先 `stat`/`ls` mount
+触发首个 FUSE 请求。FIFO 是 pipe，不是持久文件，读完后 fd 会关闭；不要用
+`/proc/<fuse-pid>/fd` 判断映射，用 environ 和 `maps`。池缺失或损坏时
+`FeedbackSession` 直接 `RuntimeError`，不会以 0 覆盖率继续。每个通过一致性
+检查的轮次应留下非空的 `clientN.ucov.jsonl` 和 `server.ucov.jsonl`。
+构建和部署细节见 `HorcruxSourceCode/native/ucov/README.md`。
 
 ### 3.5 fuzzer 路径和 restore
 
@@ -222,13 +242,14 @@ sudo python3 restore/setup_glusterfs.py --rebootstrap \
 `"$BRICK_HOST"` 来自前面 volume create 的例子；新 shell 先重新
 `export BRICK_HOST=<IPv4>`，或者直接把 IP 填到 `--server`。
 
-这个脚本不参与每轮 restore。`--rebootstrap` 会重新 bootstrap ucov FIFO，
-所以不能被塞进 `restore_glusterfs.sh`。它要求 volume 是 replica 3 /
-`1 x 3`、三个 brick online，并等待所有 `glusterfsd`/shd 停止后才重建
-ucov shm/FIFO；不会在 shd 还映射旧 shm 时执行 `--reset`。在卸载或停
-glusterd 之前，它还会解析 `glusterfs`/`glusterfsd` 实际加载的
-`libucov.so`，要求包含 Horcrux 的 `UCOV_ROLE`/`UCOV_SPEC_FIFO`；stock
-GlusterFS 或 EIFuzz 原版库会直接失败，不会先拆环境。
+这个脚本不参与每轮 restore。`--rebootstrap` 会重新 bootstrap ucov 池并
+重启 broker，所以不能被塞进 `restore_glusterfs.sh`。它要求 volume 是
+replica 3 / `1 x 3`、三个 brick online，并等待所有 `glusterfsd`/shd
+停止后才重建 ucov shm/FIFO；不会在 shd 还映射旧 shm 时执行 `--reset`。
+在卸载或停 glusterd 之前，它还会解析 `glusterfs`/`glusterfsd` 实际加载的
+`libucov.so`，要求包含 Horcrux 的
+`UCOV_ROLE`/`UCOV_SPEC_FIFO`/`UCOV_SPEC_SHMS`；stock GlusterFS 或
+EIFuzz 原版库会直接失败，不会先拆环境。
 
 `setup_glusterfs.py --mounts` 是三个 FUSE 挂载根
 （`/mnt/gfsA`、`/mnt/gfsB`、`/mnt/gfsC`）；fuzzer 的 `--mounts` 必须是

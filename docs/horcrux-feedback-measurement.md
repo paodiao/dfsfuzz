@@ -281,11 +281,15 @@ KCOV_REMOTE_ENABLE(0x30 + i)
 - GlusterFS client/brick 必须已经用
   `-fsanitize-coverage=trace-pc` 和 `__ucov_start` 插桩；
 - `native/ucov/bootstrap.py` 在 GlusterFS 启动前创建 210 个 server area、
-  16 个 client area 和三条 spec FIFO；
+  16 个 client area、`/root/areas`、`/root/areas-collect` 和
+  `/root/horcrux-ucov-pool.json`；
+- `native/ucov/broker.py` 在 glusterd 前启动，持有 `/root/areas` 和
+  `/root/areas-collect` 的 fd，并写入 210 个 server shmid；
 - `feedback/ucov.py` 只 attach 池、清零/collect，并维护
   `/root/areas-collect` 回到 `/root/areas` 的回收线程；
-- server 进程设 `UCOV_ROLE=server`；每个 FUSE mount 使用独立的
-  `UCOV_SPEC_FIFO`；
+- server 进程设 `UCOV_ROLE=server`；每个 FUSE mount 用
+  `UCOV_SPEC_SHMS` 接收 16 个 client shmid，`UCOV_SPEC_FIFO` 只保留为
+  兼容身份/fallback；
 - `libucov.so` 必须 preload 到 `glusterfs`/`glusterfsd`。
 
 只拷 Horcrux 不能给未插桩的 GlusterFS 产生 ucov 覆盖；这一点必须在
@@ -1149,31 +1153,35 @@ build/smoke pending。
 
 ### 10.3 GlusterFS ucov
 
-实现：`HorcruxSourceCode/native/ucov/`（Horcrux copy + `bootstrap.py`）+
-`HorcruxSourceCode/feedback/ucov.py`。池在 GlusterFS 启动前由 bootstrap
-创建；fuzzer 只 attach，不再每轮 `shmget` 或写 FIFO。
+实现：`HorcruxSourceCode/native/ucov/`（Horcrux copy + `bootstrap.py` +
+`broker.py`）+ `HorcruxSourceCode/feedback/ucov.py`。池在 GlusterFS 启动前
+由 bootstrap 创建；broker 在 glusterd 前持有 server FIFO；fuzzer 只 attach，
+不再每轮 `shmget` 或写 FIFO。
 
 角色（`UCOV_ROLE`）：
 
 ```text
 server（glusterd/brick）: /root/areas + /root/areas-collect，210 个 unspec area
-client（FUSE，unset/其他）: UCOV_SPEC_FIFO 指向的 16 个 spec area
+client（FUSE，unset/其他）: UCOV_SPEC_SHMS 的 16 个 spec area
 ```
 
 Client 侧：
 
-1. `bootstrap.py` 创建 16 个 client area，把同一组 shmid 写入
-   `/root/shmID-tid-A/B/C`；
-2. 每个 FUSE mount 用独立的 `UCOV_SPEC_FIFO` 启动，libucov 在
-   `__ucov_start` 里只读一次并 `shmat` 16 个 area；
-3. child 从 pool JSON 取 `pool.client[client]`，把 `[2]` 设成自己的 pid；
-4. `__ucov_start(finh->pid)` 按 `[2]` 找到 area，`__ucov_stop` 把
+1. `bootstrap.py` 创建 16 个 client area；
+2. `setup_glusterfs.py` 从 pool JSON 取 16 个 shmid，mount 时传入
+   `UCOV_SPEC_SHMS`；
+3. libucov 在 `__ucov_start` 里优先解析这个环境变量，直接 `shmat` 16 个
+   area；没有该变量时回退 `UCOV_SPEC_FIFO`；
+4. child 从 pool JSON 取 `pool.client[client]`，把 `[2]` 设成自己的 pid；
+5. `__ucov_start(finh->pid)` 按 `[2]` 找到 area，`__ucov_stop` 把
    thread-local 覆盖并入；
-5. child 在 `finally` 读取 area、写 `clientN.ucov.jsonl`、detach。
+6. child 在 `finally` 读取 area、写 `clientN.ucov.jsonl`、detach。
 
 Server 侧：
 
-- bootstrap 创建 210 个 unspec area，写入 `/root/areas`；
+- bootstrap 创建 210 个 unspec area；
+- `broker.py` 在 glusterd 前打开 `/root/areas` 和 `/root/areas-collect`，
+  向 `/root/areas` 写入 210 个 shmid，并保持 fd 打开；
 - brick 线程通过 `__setup_unspec_area` 领取，退出时把 shmid 写回
   `/root/areas-collect`；
 - `UcovServer` 的 drain 线程把 collect 队列中的 shmid 重新写回
@@ -1182,7 +1190,9 @@ Server 侧：
   `server.ucov.jsonl`；
 - 不能按 client 归属时只报 `srv_new/srv_total`。
 
-池缺失/损坏时 GlusterFS feedback 直接失败（`RuntimeError`），不会以 0 覆盖
+FIFO 是 pipe，不是持久文件；所有 fd 关闭后未读数据会丢。因此 server
+必须由 broker 持有，client 不再依赖预填 FIFO。池缺失/损坏时 GlusterFS
+feedback 直接失败（`RuntimeError`），不会以 0 覆盖
 继续。完整设计、部署和 verify 见 `docs/horcrux-review-findings.md` §3.7 和
 `HorcruxSourceCode/native/ucov/README.md`。
 
@@ -1497,8 +1507,10 @@ async 事件不进入 `dag.csv`/`summary.json` 的 pair 统计，只在
   server collect + FIFO2 drain；不再每轮创建 shm/FIFO。
 - [ ] `native/ucov/bootstrap.py`：210 server + 16 client area、三条 spec FIFO、
   pool JSON；在 glusterd/mount 之前运行。
-- [ ] `UCOV_ROLE=server` 配置到 glusterd/brick；每个 FUSE mount 使用独立的
-  `UCOV_SPEC_FIFO`；见 `native/ucov/README.md`。
+- [ ] `native/ucov/broker.py`：持有 `/root/areas` 和 `/root/areas-collect`，
+  在 glusterd 前启动；否则 server area 会因 FIFO close 而丢失。
+- [ ] `UCOV_ROLE=server` 配置到 glusterd/brick；每个 FUSE mount 使用
+  `UCOV_SPEC_SHMS`（`UCOV_SPEC_FIFO` 兼容）；见 `native/ucov/README.md`。
 - [ ] 校验 `libucov.so` 已 preload 到 `glusterfs`/`glusterfsd`；
   镜像已插桩时只做运行时确认，不在 Horcrux 内重建。
 - [ ] 确认 GlusterFS client/brick 已用 `-fsanitize-coverage` 和
