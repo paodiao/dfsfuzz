@@ -347,8 +347,8 @@ together, because an old binary without ``--ready`` is treated as
 unavailable after a 10s timeout.  Build the helper with:
 
 ```bash
-cd dag_baseline
-CGO_ENABLED=0 GOOS=linux go build -o ../bin/horcrux-dag ./cmd/horcrux-dag
+cd dag_baseline/cmd/horcrux-dag
+CGO_ENABLED=0 GOOS=linux go build -o horcrux-dag .
 ```
 
 Its design and file layout are in

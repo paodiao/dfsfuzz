@@ -8,7 +8,7 @@
     "--restore-conf", "/home/HorcruxSourceCode/restore/restore.conf",
     "--collect-feedback",
     "--feedback-keep", "raw",
-    "--dag-bin", "/home/HorcruxSourceCode/bin/horcrux-dag",
+    "--dag-bin", "/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag",
     "--trace-bin", "/home/HorcruxSourceCode/native/trace/horcrux-trace-gfs",
     "--trace-bpf", "/home/HorcruxSourceCode/native/bpf/glusterfs_nfs/glusterfs_trace.bpf.o",
     "--glusterfs-fuse-so", "/usr/local/lib/glusterfs/11dev/xlator/mount/fuse.so"

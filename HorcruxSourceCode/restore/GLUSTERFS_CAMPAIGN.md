@@ -88,9 +88,10 @@ JSON fuzzer config:
     "--restore-conf", "/home/HorcruxSourceCode/restore/restore.conf",
     "--collect-feedback",
     "--feedback-keep", "raw",
-    "--dag-bin", "/home/HorcruxSourceCode/bin/horcrux-dag",
-    "--trace-bin", "/home/HorcruxSourceCode/bin/horcrux-trace-gfs",
-    "--server-cov-bin", "/home/HorcruxSourceCode/bin/horcrux-cov-server"
+    "--dag-bin", "/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag",
+    "--trace-bin", "/home/HorcruxSourceCode/native/trace/horcrux-trace-gfs",
+    "--trace-bpf", "/home/HorcruxSourceCode/native/bpf/glusterfs_nfs/glusterfs_trace.bpf.o",
+    "--glusterfs-fuse-so", "/usr/local/lib/glusterfs/11dev/xlator/mount/fuse.so"
   ]
 }
 ```
@@ -99,7 +100,8 @@ JSON fuzzer config:
 does not compile it. Build it with the Go 1.22+ command in
 [`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md) section 12.3, and
 make sure the path matches the `go build -o` output (the example uses
-`/home/HorcruxSourceCode/bin/horcrux-dag`).
+`/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag`).
+`--server-cov-bin` is NFS-only and is not needed for GlusterFS.
 
 The runner appends `--top-marker`, `--mounts`, `--run-dir`, `--duration`,
 optional `--feedback-dir`, and `--resume-feedback` when a feedback state

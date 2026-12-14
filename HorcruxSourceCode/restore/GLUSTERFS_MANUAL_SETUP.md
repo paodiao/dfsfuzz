@@ -969,7 +969,7 @@ feedback 采集参数也要按上次补齐，否则新轮次可能没有对应�
 
 ```bash
 --feedback-keep summary \
---dag-bin /home/HorcruxSourceCode/bin/horcrux-dag
+--dag-bin /home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag
 ```
 
 #### CLI 前提
@@ -1107,7 +1107,7 @@ feedback/round-* 原始数据（默认 --feedback-keep raw）
 ```bash
 --collect-feedback \
 --feedback-keep summary \
---dag-bin /home/HorcruxSourceCode/bin/horcrux-dag
+--dag-bin /home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag
 ```
 
 `--feedback-keep summary` **要求 `--dag-bin`**；否则 fuzzer 启动时报错：
@@ -1139,14 +1139,14 @@ go version
 如果没有 Go 或版本低于 1.22，请先从 <https://go.dev/dl/> 安装。然后编译：
 
 ```bash
-cd /home/HorcruxSourceCode/dag_baseline
-mkdir -p ../bin
+cd /home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -o ../bin/horcrux-dag ./cmd/horcrux-dag
+  go build -o horcrux-dag .
 ```
 
-Go helper 可以跨平台编译，产物是静态 Go 二进制，不受镜像 glibc 版本影响。
+生成 `dag_baseline/cmd/horcrux-dag/horcrux-dag`。Go helper 可以跨平台编译，
+产物是静态 Go 二进制，不受镜像 glibc 版本影响。
 
 ### 12.4 完整事件 DAG：再加 BPF tracer
 
