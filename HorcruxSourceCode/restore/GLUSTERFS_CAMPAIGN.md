@@ -50,10 +50,25 @@ It requires:
 A dead FUSE mount is detected by exact target (`findmnt -M` or
 `/proc/self/mountinfo`), not by `findmnt -T` (which can resolve a parent
 mount).  FUSE clients are force-stopped only through their per-mount
-`UCOV_SPEC_FIFO` identity.  The campaign now force-stops those clients at
-the start of `--remount`/`--rebootstrap`, before brick/ucov validation and
-unmount path resolution, so a slow validation cannot keep the old FUSE
-generation alive.
+`UCOV_SPEC_FIFO` identity.
+
+`--remount` and `--rebootstrap` execute in this order:
+
+```text
+fuzzer_running() check
+-> check_ucov_binaries()      # libucov/ldd binary preflight
+-> force_stop_fuse_clients()  # by UCOV_SPEC_FIFO
+-> glusterd/volume/brick/ucov pool/broker/server-area validation
+-> unmount / mount / verify
+```
+
+The early force-stop happens after the libucov binary preflight but before
+the slow server/brick/ucov-area validation and unmount path resolution, so a
+slow validation cannot keep the old FUSE generation alive into the 600s ASan
+window.  If validation fails after the FUSE clients were already stopped,
+the mounts are left down; the campaign treats that as a normal remount
+failure and escalates to recovery/re-bootstrap (a manual rerun should use
+`--rebootstrap`, or `--remount` once all server checks pass).
 
 ## Campaign runner
 
@@ -80,11 +95,14 @@ JSON fuzzer config:
 
 The runner appends `--top-marker`, `--mounts`, `--run-dir`, `--duration`,
 optional `--feedback-dir`, and `--resume-feedback` when a feedback state
-exists.  It also passes `--stop-on-bug` and a campaign-owned `--stop-marker`,
-so the fuzzer records the bug and exits before the campaign rebootstraps.
-If the fuzzer config explicitly sets `--top-marker`, it must match the
-campaign `--top-marker`.  The runner rejects fuzzer args that would conflict
-with these.
+exists.  When `--recover-on-bug` is enabled (default), it also passes
+`--stop-on-bug` and a campaign-owned `--stop-marker`, so the fuzzer records
+the bug and exits before the campaign rebootstraps.  With
+`--no-recover-on-bug`, those flags are omitted: the fuzzer uses its own
+restore/continue behavior until the segment ends, and the campaign stops
+with status 3 unless `--continue-on-bug` is also set.  If the fuzzer config
+explicitly sets `--top-marker`, it must match the campaign `--top-marker`.
+The runner rejects fuzzer args that would conflict with these.
 
 ```bash
 sudo python3 /home/HorcruxSourceCode/run_glusterfs_campaign.py \
@@ -118,6 +136,64 @@ To resume an existing run-dir, use the same command **without** any
 action is that recovery; otherwise the first action is a normal `--remount`.
 Cumulative feedback/guidance continue.
 
+## Segment execution loop
+
+Startup:
+
+1. Load `campaign_state.json`, log the resume summary, apply
+   `--total-fuzz-sec` if supplied (omitted keeps the stored target; `0`
+   clears it), update start timestamps and `next_segment`, and write state.
+2. Load and validate the fuzzer config (`--top-marker`, `--restore-conf`,
+   recovery source).  On a fresh run with `--initial-rebootstrap`, run
+   `setup_glusterfs.py --rebootstrap` (and seed if requested).
+3. Read any pending recovery marker, the prior summary/bug count (the
+   feedback journal is authoritative), and the prior guidance state.
+
+Each loop iteration:
+
+1. If `campaign/recovery_pending.json` exists, run recovery **before** the
+   target check and normal remount.  Recovery failure increments the
+   failure/streak counters and stops at their limits; recovery success
+   skips the normal `--remount` for this iteration (recovery already
+   remounted/rebootstrapped the stack).
+2. Check the cumulative fuzzing target (`--total-fuzz-sec`) and the
+   per-invocation wall limit (`--total-sec`); exit 0 when reached.
+3. If no pending recovery was processed, run a normal
+   `setup_glusterfs.py --remount`.  A failure writes pending
+   `remount_failure`, increments the streak, and loops to recovery (or
+   stops with 6 at the streak limit).
+4. Run `_mounts_healthy()` (FIFO PIDs + exact
+   `/proc/self/mountinfo` entry).  If the mounts are unhealthy **after**
+   setup (normal remount or recovery), write pending `unhealthy`, increment
+   the streak, and loop directly to recovery; this is not the soft-remount
+   path used for an unhealthy segment detected by the monitor.
+5. Increment the global segment number, clear stale `summary.json` and
+   `fuzzer_started.json`, and launch the fuzzer with `--resume-feedback`
+   when a feedback state exists.
+6. Monitor the segment with the non-blocking health check and hard-age
+   deadline; deadline wins over unhealthy.  Stop the fuzzer with one SIGINT
+   (urgent grace for hard timeout or unhealthy in the last 30s, normal stop
+   grace otherwise).
+7. Read `summary.json`, pending marker, guidance, and ASan logs; derive bug
+   counts from summary + marker + feedback journal; write the segment
+   record, apply the decision below, and write state.
+8. Decisions, in actual code order:
+   - real-ASan disabled check (`--no-recover-on-asan` stops 4);
+   - new-bug disabled check (`--no-recover-on-bug` stops 3 unless
+     `--continue-on-bug`);
+   - fatal guidance faults (if a recovery reason exists, perform inline
+     recovery first, then stop 6);
+   - timeout-disabled check (`--no-recover-on-timeout` stops 6 only if no
+     recovery reason is present);
+   - fuzzer failures and abnormal stop reasons when no recovery reason is
+     present (retry after a recovery, or stop 5/6);
+   - enabled recovery reasons: real ASan > new bug > hard timeout (write
+     pending recovery);
+   - known ASan (record and normal remount; never stop/escalate by itself);
+   - monitor-detected mount failures (`unhealthy` / `oracle_errors`) with
+     the layered soft-remount-then-recovery policy;
+   - normal segment (reset counters, continue).
+
 ## Recovery
 
 The campaign always has a `recover(reason)` path:
@@ -139,18 +215,28 @@ Recovery triggers:
 - repeated mount failures: `unhealthy` or fuzzer `stop_reason ==
   "oracle_errors"` (`--mount-failure-escalate-after`, default 2).
 
-A single `unhealthy`/`oracle_errors` segment takes the cheap path first: a
-normal `--remount` (which still validates glusterd, volume, bricks, ucov
-pool/broker and server areas; any failure escalates to recovery).  A
-persisted `consecutive_mount_failures` counter resets only on a segment with
-no mount failure or after a successful recovery; after
+A single **monitor-detected** `unhealthy`/`oracle_errors` segment takes the
+cheap path first: a normal `--remount` (which still validates glusterd,
+volume, bricks, ucov pool/broker and server areas; any failure escalates to
+recovery).  A persisted `consecutive_mount_failures` counter resets only on
+a segment with no mount failure or after a successful recovery; after
 `--mount-failure-escalate-after` consecutive mount failures the campaign
 writes a pending recovery and does a full rebootstrap + tree restore.  The
 same mount-failure path also respects `--max-recovery-streak`.
 
-A known 600-second fiber ASan is infra, not a finding: it is recorded and
-the next segment uses a normal `--remount`; it does not stop the campaign and
-does not increment/escalate the mount-failure counter.
+This is distinct from `_mounts_healthy()` failing **after** setup: after a
+normal `--remount` or a completed recovery the campaign writes pending
+`unhealthy`, increments the streak, and goes directly to recovery (the
+remount just happened, so another soft remount is skipped).  A health check
+failure inside `_perform_recovery()` counts as a recovery failure
+(`failures`/`streak`).
+
+A known 600-second fiber ASan is infra, not a finding: when no other
+recovery trigger is present it is recorded and the next segment uses a
+normal `--remount`; it does not stop the campaign and does not
+increment/escalate the mount-failure counter.  If it coincides with real
+ASan, a new bug, or a hard timeout, that other trigger keeps its normal
+priority; known ASan itself is never the reason to stop or recover.
 
 The tree restore source is chosen in this order:
 
@@ -182,12 +268,13 @@ Recovery limits:
 
 - `failures`: recovery command, seed/restore, or the next fuzzer startup
   failed.  A successful recovery alone does **not** reset this counter; it
-  is reset once the next fuzzer actually starts fuzzing (proved by
-  `fuzzer_started.json` written after the startup check and guidance/CSV
-  initialization, or by a final summary with `startup_allowed=true` and no
-  guidance save error).  A later hard timeout, ASan or new
-  bug still counts as a started segment and is handled by the streak
-  counter.
+  is reset once the next fuzzer actually starts fuzzing: either
+  `fuzzer_started.json` exists (written after the startup check and
+  guidance/CSV initialization) or a final summary proves
+  `startup_allowed=true`; in either case the final summary must not report
+  `guidance_save_error` (if the summary is absent, the marker alone is
+  sufficient).  A later hard timeout, ASan or new bug still counts as a
+  started segment and is handled by the streak counter.
 - `streak`: consecutive recoveries with no normal-duration segment and no
   new oracle bug, DAG pair hash, DAG sched bit, or client/server coverage.
   Any of those resets it.
@@ -213,6 +300,35 @@ running segment from a startup hang when deciding whether to reset the
 failure counter.  DAG/coverage
 totals are not reconstructed when the summary is lost; the streak counter
 treats such a segment conservatively.
+
+## Disabled recovery flags
+
+The default is `--recover-on-bug`, `--recover-on-asan`, and
+`--recover-on-timeout` all enabled.
+
+- `--no-recover-on-asan`: a real ASan segment stops with status 4 (this
+  check runs before the disabled-new-bug check).
+- `--no-recover-on-bug`: a new bug stops with status 3 unless the deprecated
+  `--continue-on-bug` is also set (the parser requires
+  `--no-recover-on-bug` with it); with `--continue-on-bug` the fuzzer does
+  not receive `--stop-on-bug` and the campaign continues normally.
+- `--no-recover-on-timeout`: a hard timeout stops with status 6 only when
+  no other enabled trigger (real ASan or new bug) applies; an enabled other
+  trigger still recovers.
+
+## Abnormal fuzzer exits
+
+When the monitor outcome is `exited`:
+
+- `summary.stop_reason == "oracle_errors"` is treated as a mount failure
+  (`oracle_errors` layered path).
+- `stop_reason` in `interrupted`, `initial`, or `max_iterations`, or
+  `stop_on_bug` without a detected new bug, or a non-zero return code that
+  is not a known-ASan exit and not an oracle-errors mount failure, is a
+  `fuzzer_failure`.
+- A `fuzzer_failure` after a recovery increments `failures`/`streak` and
+  schedules `recovery_startup`; otherwise it exits 5 (if fuzzer startup was
+  not allowed) or 6.
 
 ## Campaign state and resume
 
@@ -297,8 +413,9 @@ If the known log carries a stable follow-on CHECK, add that exact
 file:line to `KNOWN_ASAN_EXTRA_CHECKS` in `run_glusterfs_campaign.py`
 instead of loosening the match to "any marker".
 
-Known ASan is not a reason to stop; use the normal remount path.  Real ASan
-is recorded and recovered.
+Known ASan is not a sole reason to stop or recover; use the normal remount
+path unless another recovery trigger applies.  Real ASan is recorded and
+recovered.
 
 ## Operational limits
 
@@ -307,12 +424,34 @@ is recorded and recovered.
 - hard timeout uses one SIGINT and a short urgent stop grace; early
   unhealthy stops use the configured stop grace, and unhealthy stops within
   the last 30 seconds of the hard-age window use the urgent grace;
-- remount before every segment, including the first;
+- a normal `--remount` runs before every segment, including the first; a
+  pending recovery replaces the normal remount for that iteration because
+  recovery performs its own remount/rebootstrap;
 - recovery pending state is in `campaign/recovery_pending.json`;
 - SIGTERM/SIGHUP are handled by stopping the active fuzzer and exiting with
   state written; avoid SIGKILL if you need cleanup;
+- a FUSE client or fuzzer in uninterruptible `D` state cannot be killed by
+  SIGINT/SIGTERM/SIGKILL or user-space timeouts.  `force_stop_fuse_clients()`
+  times out and returns false, recovery counts `failures`/`streak`, and the
+  campaign eventually stops with pending/logs preserved; without a VM reboot,
+  recovery is not guaranteed.  Timeouts only keep the campaign bounded.
 - do not resume `gfs_feedback_smoke2` or any run without guidance state;
 - do not leave a FUSE generation idle for 600 seconds;
 - real ASan and oracle bugs are recovered by default; use
   `--no-recover-on-bug` / `--no-recover-on-asan` only when preserving a
-  finding is more important than continuing the campaign.
+  finding is more important than continuing the campaign;
+  `--no-recover-on-timeout` disables hard-timeout recovery.
+
+## Exit codes
+
+- `0`: target or per-invocation wall limit reached.
+- `2`: config/state/I/O/setup/lock failure, missing recovery source, or
+  resume without guidance when not allowed.
+- `3`: new bug with `--no-recover-on-bug` (and not `--continue-on-bug`).
+- `4`: real ASan with `--no-recover-on-asan`.
+- `5`: fuzzer startup consistency check refused (`startup_allowed=false`)
+  outside a recovery retry.
+- `6`: recovery failure/streak limit, fatal guidance missing/regressed,
+  fuzzer failure, hard timeout with `--no-recover-on-timeout`, or recovery
+  retry limit.
+- `130`: interrupted by SIGINT/SIGTERM/SIGHUP.
