@@ -489,6 +489,10 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
   --seed-source /home/HorcruxSourceCode/shared
 ```
 
+VM 重启后 broker 不会自动在 glusterd 前启动。必须重新跑
+`--rebootstrap`；不要直接跑 `--no-rebootstrap`。否则 glusterd 可能先启动，
+brick 会在 `/root/areas` 为空时 latch，server 覆盖无法恢复。
+
 ### 8.3 setup 实际做什么
 
 1. 检查 root、PATH、`gluster`、`systemctl`、`mount`、`umount`、`rsync`、`pgrep`、`pkill`。
@@ -648,7 +652,8 @@ UCOV_SPEC_SHMS=<pool client 16 ids>
 刚 mount 完、还没访问时，0 个 SYSV 是正常的；先 `stat`/`ls` 触发
 `fuse_dispatch`，libucov 才会 attach。
 
-brick 侧检查（至少一个 brick 的 `SYSV > 0`）：
+brick 侧检查（至少一个 brick 的 `SYSV > 0`；setup 会对部分覆盖给
+warning）：
 
 ```bash
 for p in $(pgrep -x glusterfsd); do
@@ -658,7 +663,7 @@ for p in $(pgrep -x glusterfsd); do
 done
 ```
 
-server 覆盖为 0 通常说明 broker 没运行或 `/root/areas` 没有持有者：
+server 覆盖全为 0 通常说明 broker 没运行或 `/root/areas` 没有持有者：
 
 ```bash
 cat /run/horcrux-ucov-broker.pid
@@ -686,8 +691,9 @@ for p in ("/root/areas", "/root/areas-collect"):
 PY
 ```
 
-`/root/areas` 应该仍有 server shmid（broker 持有 pipe）。如果 broker
-没运行，FIFO 里会是 0。
+`/root/areas` 有数据说明 broker 还持有 pipe；如果 210 个 server area 都已
+被 brick 线程领取，这里可以是 0，不单独作为失败。判断 server 覆盖要看
+brick 的 `SYSV`；FIFO 和 SYSV 都为 0 才说明 broker 没生效。
 
 ### 10.4 mount
 
@@ -1091,6 +1097,7 @@ restore_glusterfs.sh
 | FUSE 的 SYSV 不是 16 | 旧 mount/库不对/SHMS id 不对 | 重跑 rebootstrap，确认 `UCOV_SPEC_SHMS` 与 pool `client` 一致 |
 | `server ucov areas are empty` | broker 没运行，或 `/root/areas` 没有持有者 | `cat /run/horcrux-ucov-broker.pid`；`tail /var/log/horcrux-ucov-broker.log`；重跑 rebootstrap |
 | `ucov broker did not become ready` | 旧 broker/pidfile、FIFO 缺失、pool JSON 不对 | 停旧 broker，检查 `/run/horcrux-ucov-broker.pid` 和 broker 日志 |
+| `multiple ucov brokers are running` | pidfile 丢失或手工启动了两个 broker | `pgrep -af broker.py`；全部停掉后重跑 `--rebootstrap` |
 | brick 没有 `UCOV_ROLE=server` | drop-in 未生效或 brick 不是 glusterd 启动 | `daemon-reload`，重启 glusterd，检查 brick 单位 |
 | `glusterfsd/brick/shd processes are still running` | volume 没先停，或 brick 没跟 glusterd 退出 | 新脚本会自动 `volume stop` + TERM/KILL；旧脚本手工 `systemctl start glusterd` -> `gluster volume stop <volume> force` -> `systemctl stop glusterd` -> `pkill -TERM/-KILL -x glusterfsd/glustershd` |
 | `TOP ... missing zero-timeout mount options` | `findmnt` 不显示 GlusterFS 用户态 timeout（旧版 setup 误报） | 更新 `setup_glusterfs.py`；不要用 findmnt 判断 |

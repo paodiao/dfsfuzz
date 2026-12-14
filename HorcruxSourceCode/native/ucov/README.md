@@ -73,6 +73,11 @@ fresh broker before `glusterd`, and leaves it running for the fuzzer.
 returned shmids into `areas`.  The broker's open descriptors keep the pipe
 alive; they do not consume entries.
 
+After a VM reboot the broker is not started automatically.  Run
+`setup_glusterfs.py --rebootstrap`; do not use `--no-rebootstrap` while
+glusterd/bricks are already running, because the bricks may have read an
+empty `/root/areas` and latched.
+
 `__ucov_start` still supports the old FIFO path, but it stops on a short
 read, validates `shmat`, resets an empty FIFO for a later retry, and closes
 the fd.
