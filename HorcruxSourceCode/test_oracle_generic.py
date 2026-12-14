@@ -8,6 +8,7 @@ import contextlib
 import csv
 import errno
 import io
+import json
 import os
 import random
 import shutil
@@ -21,6 +22,7 @@ from commands import (Ano, Command, Relation, configure_commands, get_commands)
 from commands_map import CommandMap
 from config import Config, parse_args, resolve_executable
 from dfsFuzzer import (Eris, _startup_continue_dirty, _write_aborted_row,
+                       _write_stop_marker,
                        hmdfs_same_dir_rename_target, remap_path, select_para,
                        select_para_under_guidance, should_update_guidance,
                        startup_oracle_settings,
@@ -100,6 +102,27 @@ class OracleMountErrorTest(unittest.TestCase):
             with self.assertRaises(OracleError):
                 check_round(["/mnt/a"], "glusterfs", retries=1,
                             retry_sec=0.0, settle_sec=0.0)
+
+
+class CampaignMarkerConfigTest(unittest.TestCase):
+    def test_stop_marker_and_config(self):
+        with tempfile.TemporaryDirectory() as mount, \
+                tempfile.TemporaryDirectory() as out:
+            marker = os.path.join(out, "recovery_pending.json")
+            args = parse_args([
+                "--dfs-type", "glusterfs",
+                "--mounts", mount,
+                "--stop-on-bug",
+                "--stop-marker", marker,
+            ])
+            self.assertTrue(args.stop_on_bug)
+            self.assertEqual(args.stop_marker, marker)
+            _write_stop_marker(marker, {
+                "reason": "bug", "bug_id": "bug_1", "iteration": 1})
+            with open(marker, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            self.assertEqual(payload["reason"], "bug")
+            self.assertEqual(payload["bug_id"], "bug_1")
 
 
 class StartupDirtyBaselineTest(unittest.TestCase):

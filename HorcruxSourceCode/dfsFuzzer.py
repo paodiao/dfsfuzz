@@ -2468,6 +2468,29 @@ def _startup_continue_dirty(baseline_dirty, startup_error):
     return bool(baseline_dirty and startup_error is None)
 
 
+def _write_stop_marker(path: str, payload: dict) -> None:
+    """Atomically write the campaign recovery marker before exiting."""
+    if not path:
+        return
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 class MetaDataVariant:
     def __init__(self):
         self.max_delta_width = 0
@@ -2900,6 +2923,7 @@ def run_fuzzing(config):
     start_time = time.time()
     deadline = start_time + config.duration_sec if config.duration_sec > 0 else None
     active_processes = []
+    stop_reason = "initial"
 
     def save_guidance_state() -> None:
         nonlocal guidance_save_error
@@ -2943,9 +2967,11 @@ def run_fuzzing(config):
         while True:
             if deadline is not None and time.time() >= deadline:
                 driver_log.info("duration reached")
+                stop_reason = "duration"
                 break
             if config.max_iterations and iteration >= config.max_iterations:
                 driver_log.info("max iterations reached")
+                stop_reason = "max_iterations"
                 break
 
             iteration += 1
@@ -3125,6 +3151,7 @@ def run_fuzzing(config):
                     driver_log.error(
                         "stopping after %d consecutive oracle errors"
                         % consecutive_oracle_errors)
+                    stop_reason = "oracle_errors"
                     break
                 continue
             consecutive_oracle_errors = 0
@@ -3138,6 +3165,7 @@ def run_fuzzing(config):
             bug_id = ""
             signature = ""
             result = "PASS"
+            stop_after_bug = False
 
             # A diff found while the baseline is already dirty: confirm a
             # genuinely new path/field after 10s before recording/restoring.
@@ -3212,10 +3240,22 @@ def run_fuzzing(config):
                 else:
                     driver_log.info("known diff %s; not recorded" % signature[:8])
 
+                # Campaign mode: the parent recovers the server and the
+                # initial tree.  Persist the bug/signature/guidance first,
+                # then stop without a second in-fuzzer rsync.
+                skip_restore = bool(config.stop_on_bug and is_new)
+                if skip_restore:
+                    baseline_dirty = True
+                    if baseline_dirty_since_iteration < 0:
+                        baseline_dirty_since_iteration = iteration
+                    result = "FAIL_DIRTY"
+                    stop_after_bug = True
+
                 # Only a new bug, or a failure while the baseline is clean,
                 # triggers restore.  A known baseline diff waits for the
                 # periodic recheck; otherwise every dirty round would rsync.
-                if config.restore_cmd and (is_new or not baseline_dirty):
+                if not skip_restore and config.restore_cmd and \
+                        (is_new or not baseline_dirty):
                     restored = False
                     last_snaps2 = snaps
                     for attempt in range(2):
@@ -3260,7 +3300,7 @@ def run_fuzzing(config):
                         else:
                             runtime_tree.rebuild_from_mounts(mounts)
                         result = "FAIL_DIRTY"
-                else:
+                elif not skip_restore:
                     baseline_dirty = True
                     if baseline_dirty_since_iteration < 0:
                         baseline_dirty_since_iteration = iteration
@@ -3272,7 +3312,7 @@ def run_fuzzing(config):
 
                 # While the baseline is dirty, retry a full restore only
                 # occasionally; otherwise every round pays the retry cost.
-                if (baseline_dirty and config.restore_cmd and
+                if (not skip_restore and baseline_dirty and config.restore_cmd and
                         config.baseline_recheck_every > 0 and
                         iteration % config.baseline_recheck_every == 0):
                     try:
@@ -3314,7 +3354,29 @@ def run_fuzzing(config):
                 % (iteration, each_command, exec_period, oracle_sec,
                    confirm_period, max_period, 1 if updated else 0, result))
 
+            if stop_after_bug:
+                stop_reason = "stop_on_bug"
+                marker = config.stop_marker or os.path.join(
+                    config.run_dir, "recovery_pending.json")
+                try:
+                    _write_stop_marker(marker, {
+                        "reason": "bug",
+                        "bug_id": bug_id,
+                        "iteration": iteration,
+                        "run_dir": config.run_dir,
+                        "recorded_at": time.time(),
+                    })
+                except Exception as exc:
+                    driver_log.error(
+                        "could not write recovery marker %s: %s"
+                        % (marker, exc))
+                driver_log.warning(
+                    "stop-on-bug: recorded %s; exiting for campaign recovery"
+                    % bug_id)
+                break
+
     except KeyboardInterrupt:
+        stop_reason = "interrupted"
         driver_log.warning("interrupted")
     finally:
         for process in active_processes:
@@ -3341,6 +3403,7 @@ def run_fuzzing(config):
             "startup_ok": startup_ok,
             "startup_allowed": startup_allowed,
             "startup_dirty_continued": startup_dirty_continued,
+            "stop_reason": stop_reason,
             "iterations": iteration,
             "rounds_executed": completed_rounds,
             "bugs": bug_count,

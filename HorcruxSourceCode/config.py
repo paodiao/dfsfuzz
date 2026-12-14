@@ -110,6 +110,8 @@ class Config:
     restore_cmd: str = ""
     restore_conf: str = ""
     restore_timeout_sec: float = 600.0
+    stop_on_bug: bool = False
+    stop_marker: str = ""
 
     max_iterations: int = 0
     serial: bool = False
@@ -199,6 +201,8 @@ class Config:
             "restore_cmd": self.restore_cmd,
             "restore_conf": self.restore_conf,
             "restore_timeout_sec": self.restore_timeout_sec,
+            "stop_on_bug": self.stop_on_bug,
+            "stop_marker": self.stop_marker,
             "max_iterations": self.max_iterations,
             "serial": self.serial,
             "verbose": self.verbose,
@@ -299,6 +303,11 @@ def parse_args(argv=None) -> Config:
                         help="config file exported to the restore script as "
                              "HORCRUX_RESTORE_CONF")
     parser.add_argument("--restore-timeout-sec", type=float, default=600.0)
+    parser.add_argument("--stop-on-bug", action="store_true",
+                        help="stop after the first new oracle bug")
+    parser.add_argument("--stop-marker", default="",
+                        help="write recovery_pending JSON here before "
+                             "--stop-on-bug exits")
     parser.add_argument("--max-iterations", type=int, default=0)
     parser.add_argument("--serial", action="store_true",
                         help="run the per-client operations one after another")
@@ -419,6 +428,8 @@ def parse_args(argv=None) -> Config:
         restore_conf = os.path.abspath(os.path.expanduser(args.restore_conf))
         if not os.path.isfile(restore_conf):
             parser.error("--restore-conf not found: %s" % restore_conf)
+    stop_marker = (os.path.abspath(os.path.expanduser(args.stop_marker))
+                   if args.stop_marker else "")
 
     return Config(
         dfs_type=args.dfs_type,
@@ -450,6 +461,8 @@ def parse_args(argv=None) -> Config:
         restore_cmd=args.restore_cmd,
         restore_conf=restore_conf,
         restore_timeout_sec=args.restore_timeout_sec,
+        stop_on_bug=args.stop_on_bug,
+        stop_marker=stop_marker,
         max_iterations=args.max_iterations,
         serial=args.serial,
         verbose=args.verbose,
