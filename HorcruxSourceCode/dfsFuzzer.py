@@ -2803,6 +2803,7 @@ def run_fuzzing(config):
         len(seed_tree.files), len(seed_tree.dirs)))
 
     startup_ok = True
+    startup_allowed = True
     startup_error = None
     startup_dirty_continued = False
     if not config.skip_initial_check:
@@ -2841,13 +2842,15 @@ def run_fuzzing(config):
                     handle.write(str(item) + "\n")
             if _startup_continue_dirty(baseline_dirty, startup_error):
                 startup_dirty_continued = True
-                startup_ok = True
+                # Keep startup_ok false: the check did find differences.
+                # startup_allowed is the "fuzzing may continue" flag.
                 driver_log.warning(
                     "startup tree is inconsistent; continuing with the "
                     "restored dirty baseline (see startup_diff.txt)")
             else:
                 failure_summary = {
                     "startup_ok": False,
+                    "startup_allowed": False,
                     "iterations": 0,
                     "rounds_executed": 0,
                     "bugs": 0,
@@ -3336,6 +3339,7 @@ def run_fuzzing(config):
         total_cells = sum(len(row) for row in command_map.map.values())
         summary = {
             "startup_ok": startup_ok,
+            "startup_allowed": startup_allowed,
             "startup_dirty_continued": startup_dirty_continued,
             "iterations": iteration,
             "rounds_executed": completed_rounds,
