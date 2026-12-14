@@ -789,14 +789,14 @@ done
 首次启动（示例）：
 
 ```bash
-sudo mkdir -p /root/horcrux-runs/gfs_campaign3
+sudo mkdir -p /root/horcrux-runs/gfs_campaign1
 
 sudo python3 /home/HorcruxSourceCode/run_glusterfs_campaign.py \
-  --run-dir /root/horcrux-runs/gfs_campaign3 \
-  --feedback-dir /root/horcrux-runs/gfs_campaign3 \
+  --run-dir /root/horcrux-runs/gfs_campaign1 \
+  --feedback-dir /root/horcrux-runs/gfs_campaign1 \
   --mounts /mnt/gfsA /mnt/gfsB /mnt/gfsC \
   --top-marker test_dfs_fuzzer \
-  --fuzzer-config /root/gfs_campaign3.fuzzer.json \
+  --fuzzer-config /root/gfs_campaign1.fuzzer.json \
   --setup-server "$BRICK_HOST" \
   --setup-volume horcrux-test-volume \
   --segment-sec 6m \
@@ -813,19 +813,19 @@ feedback-dir 里还没有 feedback/guidance 状态；旧 run-dir 不能加。
 运行中只看 campaign 日志/状态，不要同时启动第二个 fuzzer：
 
 ```bash
-tail -f /root/horcrux-runs/gfs_campaign3/campaign/campaign.log
-cat /root/horcrux-runs/gfs_campaign3/campaign/campaign_state.json
+tail -f /root/horcrux-runs/gfs_campaign1/campaign/campaign.log
+cat /root/horcrux-runs/gfs_campaign1/campaign/campaign_state.json
 ```
 
 停止后恢复使用同一 run-dir/config/mounts，**去掉所有 `--initial-*`**：
 
 ```bash
 sudo python3 /home/HorcruxSourceCode/run_glusterfs_campaign.py \
-  --run-dir /root/horcrux-runs/gfs_campaign3 \
-  --feedback-dir /root/horcrux-runs/gfs_campaign3 \
+  --run-dir /root/horcrux-runs/gfs_campaign1 \
+  --feedback-dir /root/horcrux-runs/gfs_campaign1 \
   --mounts /mnt/gfsA /mnt/gfsB /mnt/gfsC \
   --top-marker test_dfs_fuzzer \
-  --fuzzer-config /root/gfs_campaign3.fuzzer.json \
+  --fuzzer-config /root/gfs_campaign1.fuzzer.json \
   --setup-server "$BRICK_HOST" \
   --setup-volume horcrux-test-volume \
   --segment-sec 6m \

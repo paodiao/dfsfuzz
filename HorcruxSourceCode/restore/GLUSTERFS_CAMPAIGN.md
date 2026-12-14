@@ -108,11 +108,11 @@ The runner rejects fuzzer args that would conflict with these.
 
 ```bash
 sudo python3 /home/HorcruxSourceCode/run_glusterfs_campaign.py \
-  --run-dir /root/horcrux-runs/gfs_campaign3 \
-  --feedback-dir /root/horcrux-runs/gfs_campaign3 \
+  --run-dir /root/horcrux-runs/gfs_campaign1 \
+  --feedback-dir /root/horcrux-runs/gfs_campaign1 \
   --mounts /mnt/gfsA /mnt/gfsB /mnt/gfsC \
   --top-marker test_dfs_fuzzer \
-  --fuzzer-config /root/gfs_campaign3.fuzzer.json \
+  --fuzzer-config /root/gfs_campaign1.fuzzer.json \
   --setup-server "$BRICK_HOST" \
   --setup-volume horcrux-test-volume \
   --segment-sec 6m \

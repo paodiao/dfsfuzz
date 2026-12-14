@@ -1,0 +1,16 @@
+{
+  "fuzzer": "/home/HorcruxSourceCode/dfsFuzzer.py",
+  "args": [
+    "--dfs-type", "glusterfs",
+    "--initial-tree", "generated",
+    "--seed", "1",
+    "--restore-cmd", "bash /home/HorcruxSourceCode/restore/restore_glusterfs.sh",
+    "--restore-conf", "/home/HorcruxSourceCode/restore/restore.conf",
+    "--collect-feedback",
+    "--feedback-keep", "raw",
+    "--dag-bin", "/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag",
+    "--trace-bin", "/home/HorcruxSourceCode/native/trace/horcrux-trace-gfs",
+    "--trace-bpf", "/home/HorcruxSourceCode/native/bpf/glusterfs_nfs/glusterfs_trace.bpf.o",
+    "--glusterfs-fuse-so", "/usr/local/lib/glusterfs/11dev/xlator/mount/fuse.so"
+  ]
+}
