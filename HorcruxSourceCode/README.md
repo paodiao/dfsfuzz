@@ -1,6 +1,6 @@
 # Horcrux: single-host DFS metadata fuzzer
 
-> Status: current entry point. Last reviewed: 2026-12-13.
+> Status: current entry point. Last reviewed: 2026-12-14.
 > Documentation map: [`../docs/README.md`](../docs/README.md).
 
 This directory is a port of the Horcrux command engine to a single host
@@ -14,8 +14,10 @@ documented in
 
 ## Documentation
 
-- GlusterFS single-host setup and resume:
+- GlusterFS single-host manual preparation / standalone fuzzer resume:
   [`restore/GLUSTERFS_MANUAL_SETUP.md`](restore/GLUSTERFS_MANUAL_SETUP.md)
+- GlusterFS 72h segmented campaign / recovery / state:
+  [`restore/GLUSTERFS_CAMPAIGN.md`](restore/GLUSTERFS_CAMPAIGN.md)
 - NFS single-host 3-mount runbook:
   [`RUN_NFS_48H.md`](RUN_NFS_48H.md)
 - HMDFS/GlusterFS/NFS restore scripts:

@@ -12,7 +12,9 @@
 > 只采集两类指标，用于和 EIFuzz/Monarch 基线对比。
 > 当前操作入口：
 > [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)
-> 11.2；文档索引：[`README.md`](README.md)。
+> 11.3（standalone resume）；72h campaign 见
+> [`HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md)；
+> 文档索引：[`README.md`](README.md)。
 > 相关：`docs/single-host-multi-client.md`、
 > `HorcruxSourceCode/README.md`、
 > `HorcruxSourceCode/nfssvc.c`、
@@ -1385,7 +1387,9 @@ command map、RNG、corpus 或搜索轨迹；崩溃后仍需先恢复 mount/TOP/
 - **单写者**：同一个 feedback root 不要同时跑两个 fuzzer；当前没有锁文件。
 
 完整操作步骤和 Resume Checklist 见
-`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md` 的 11.2 节。
+`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md` 的 11.3 节；
+72h 自动分段/恢复 campaign 见
+`HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md`。
 
 新 journal 的 DAG 记录同时保存该轮完整 `row_pair_hashes`，重放 `dag.csv` 时
 `pair_hashes` 列与原始 helper 输出一致；旧格式记录没有该字段，不会补对应

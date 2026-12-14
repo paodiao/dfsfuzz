@@ -2,6 +2,8 @@
 
 This runbook is for the current single-host, three-FUSE-client Horcrux
 GlusterFS setup.  It is separate from the historical design/review notes.
+Manual environment preparation and the standalone fuzzer/debug flow are in
+[`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md).
 
 ## Why segments
 

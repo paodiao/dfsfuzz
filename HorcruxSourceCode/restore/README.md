@@ -1,8 +1,10 @@
 # Horcrux restore scripts
 
-> Status: current restore-script reference. Last reviewed: 2026-12-13.
-> GlusterFS single-host setup/resume:
+> Status: current restore-script reference. Last reviewed: 2026-12-14.
+> GlusterFS single-host manual setup / standalone fuzzer resume:
 > [`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md).
+> GlusterFS 72h segmented campaign, recovery, and state runbook:
+> [`GLUSTERFS_CAMPAIGN.md`](GLUSTERFS_CAMPAIGN.md).
 > Documentation map: [`../../docs/README.md`](../../docs/README.md).
 
 This directory contains the per-DFS restore hooks used by
