@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import shlex
 import shutil
 import signal
@@ -39,6 +40,10 @@ from restore import setup_glusterfs as setup
 KNOWN_ASAN_CHECK = "asan_poisoning.cc:37"
 KNOWN_ASAN_EXTRA_CHECKS: tuple[str, ...] = ()
 KNOWN_ASAN_STACK = "__nptl_deallocate_tsd"
+URGENT_STOP_GRACE_SEC = 10.0
+URGENT_TERM_GRACE_SEC = 5.0
+URGENT_AGE_MARGIN_SEC = 30.0
+HEALTH_PROBE_RESERVE_SEC = 5.0
 RESERVED_FUZZER_OPTIONS = {
     "--mounts": 3,
     "--run-dir": 1,
@@ -124,8 +129,14 @@ def _load_fuzzer_config(path: str) -> dict:
         raise CampaignError("campaign requires --dfs-type glusterfs")
     if "--collect-feedback" not in args:
         raise CampaignError("campaign requires --collect-feedback in fuzzer args")
-    restore_cmd = _option_value(args, "--restore-cmd") or ""
-    restore_conf = _option_value(args, "--restore-conf") or ""
+    restore_cmd = (_option_value(args, "--restore-cmd") or "").strip()
+    restore_conf_raw = (_option_value(args, "--restore-conf") or "").strip()
+    restore_conf = ""
+    if restore_conf_raw:
+        restore_conf = os.path.abspath(os.path.expanduser(restore_conf_raw))
+        if not os.path.isfile(restore_conf):
+            raise CampaignError("--restore-conf not found: %s" %
+                                restore_conf)
     restore_timeout = _option_float(args, "--restore-timeout-sec", 600.0)
     index = 0
     while index < len(args):
@@ -149,6 +160,7 @@ def _load_fuzzer_config(path: str) -> dict:
         "restore_conf": restore_conf,
         "restore_timeout": restore_timeout,
         "dfs_type": _option_value(args, "--dfs-type"),
+        "top_marker": _option_value(args, "--top-marker"),
     }
 
 
@@ -159,6 +171,7 @@ def _fuzzer_command(config: dict, *, run_dir: str, mounts: list[str],
                     stop_marker: str = "") -> list[str]:
     tops = [os.path.join(mount, top_marker) for mount in mounts]
     command = [sys.executable, config["fuzzer"]] + list(config["args"])
+    command.extend(["--top-marker", top_marker])
     command.extend(["--mounts", *tops])
     command.extend(["--run-dir", run_dir])
     command.extend(["--duration", "%ds" % segment_sec])
@@ -217,6 +230,32 @@ def _clear_summary(run_dir: str) -> None:
     except OSError as exc:
         raise CampaignError("cannot clear stale summary %s: %s" %
                             (path, exc)) from exc
+
+
+STARTED_MARKER_FILENAME = "fuzzer_started.json"
+
+
+def _started_marker_path(run_dir: str) -> str:
+    return os.path.join(run_dir, STARTED_MARKER_FILENAME)
+
+
+def _clear_started_marker(run_dir: str) -> None:
+    path = _started_marker_path(run_dir)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise CampaignError("cannot clear started marker %s: %s" %
+                            (path, exc)) from exc
+
+
+def _fuzzer_started(run_dir: str) -> bool:
+    path = _started_marker_path(run_dir)
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
 
 
 def _feedback_bug_count(feedback_root: str) -> int | None:
@@ -304,6 +343,8 @@ DEFAULT_CAMPAIGN_STATE = {
     "total_recoveries": 0,
     "consecutive_failures": 0,
     "consecutive_streak": 0,
+    "consecutive_mount_failures": 0,
+    "coverage_epoch": 1,
     "last_recovery_reason": "",
     "last_dag_pairs": 0,
     "last_dag_sched": 0,
@@ -437,7 +478,7 @@ def _format_stamp(value) -> str:
 def _print_campaign_state(label: str, state: dict) -> None:
     log("%s: last stopped=%s last segment=%s last invocation=%s "
         "total fuzz=%s target=%s remaining=%s recoveries=%d failures=%d "
-        "streak=%d" % (
+        "streak=%d mount_failures=%d epoch=%d" % (
             label,
             _format_stamp(state.get("last_stopped_at", 0)),
             _format_seconds(state.get("last_segment_elapsed_sec", 0)),
@@ -449,7 +490,9 @@ def _print_campaign_state(label: str, state: dict) -> None:
             if state.get("target_fuzz_sec", 0) else "unlimited",
             int(state.get("total_recoveries", 0) or 0),
             int(state.get("consecutive_failures", 0) or 0),
-            int(state.get("consecutive_streak", 0) or 0)))
+            int(state.get("consecutive_streak", 0) or 0),
+            int(state.get("consecutive_mount_failures", 0) or 0),
+            int(state.get("coverage_epoch", 1) or 1)))
 
 
 def _segment_progress(summary: dict, state: dict, *, asan: str,
@@ -491,6 +534,42 @@ def _recovery_reason_for(asan: str, new_bug: bool, outcome: str,
     if outcome == "hard_timeout" and args.recover_on_timeout:
         return "hard_timeout"
     return ""
+
+
+def _mount_failure_kind(outcome: str, summary: dict) -> str:
+    if outcome == "unhealthy":
+        return "unhealthy"
+    if outcome == "exited" and \
+            str(summary.get("stop_reason") or "") == "oracle_errors":
+        return "oracle_errors"
+    return ""
+
+
+def _unexpected_stop_reason(outcome: str, summary: dict,
+                            new_bug: bool) -> str:
+    if outcome != "exited":
+        return ""
+    reason = str(summary.get("stop_reason") or "")
+    if reason in ("interrupted", "initial", "max_iterations"):
+        return reason
+    if reason == "stop_on_bug" and not new_bug:
+        return reason
+    return ""
+
+
+def _register_mount_failure(state: dict, progress: bool,
+                            args: argparse.Namespace
+                            ) -> tuple[int, bool, bool]:
+    """Update mount-failure/streak counters and return action flags."""
+    count = int(state.get("consecutive_mount_failures", 0) or 0) + 1
+    state["consecutive_mount_failures"] = count
+    state["consecutive_streak"] = 0 if progress else int(
+        state.get("consecutive_streak", 0) or 0) + 1
+    escalate = count >= args.mount_failure_escalate_after
+    streak_limit = (
+        args.max_recovery_streak > 0 and
+        state["consecutive_streak"] >= args.max_recovery_streak)
+    return count, escalate, streak_limit
 
 
 def _update_progress_baselines(state: dict, summary: dict) -> None:
@@ -627,8 +706,21 @@ def _initial_run_state_exists(run_dir: str, feedback_root: str) -> bool:
     return _resume_ready(feedback_root)
 
 
-def _fuse_pids_by_mount(mounts: list[str]) -> dict[str, list[int]]:
+def _fuse_pids_by_mount(mounts: list[str],
+                        fifos: list[str] | None = None
+                        ) -> dict[str, list[int]]:
     result = {mount: [] for mount in mounts}
+    if fifos is not None:
+        if len(fifos) != len(mounts):
+            return result
+        try:
+            by_fifo = setup.fuse_processes_by_fifo()
+        except OSError:
+            return result
+        for mount, fifo in zip(mounts, fifos):
+            result[mount] = list(by_fifo.get(fifo, []))
+        return result
+    # Legacy cmdline fallback for callers without configured FIFOs.
     try:
         names = os.listdir("/proc")
     except OSError:
@@ -656,21 +748,47 @@ def _fuse_pids_by_mount(mounts: list[str]) -> dict[str, list[int]]:
     return result
 
 
-def _mounts_healthy(mounts: list[str]) -> tuple[bool, dict[str, list[int]]]:
-    pids = _fuse_pids_by_mount(mounts)
+def _mounts_healthy(mounts: list[str], fifos: list[str] | None = None
+                    ) -> tuple[bool, dict[str, list[int]]]:
+    """Fast, non-blocking FUSE/mount-table liveness check.
+
+    The monitor runs every few seconds.  Do not use findmnt here: resolving a
+    dead FUSE path can block for its full timeout.  Per-mount identity comes
+    from UCOV_SPEC_FIFO (the identity libucov itself uses), and the exact
+    mount entry comes directly from /proc/self/mountinfo.
+    """
+    pids = _fuse_pids_by_mount(mounts, fifos)
     for mount in mounts:
         if not pids.get(mount):
             return False, pids
-        info = setup.findmnt_exact(mount)
+        try:
+            info = setup.mountinfo_exact(mount)
+        except OSError:
+            info = None
         if not info or info.get("target") != mount:
+            return False, pids
+        if info.get("fstype") not in setup.GLUSTER_FSTYPES:
             return False, pids
     return True, pids
 
 
 def _stop_fuzzer(proc: subprocess.Popen, grace_sec: float,
-                 term_sec: float) -> None:
+                 term_sec: float, *, urgent: bool = False) -> None:
+    """Stop the fuzzer exactly once with SIGINT, then TERM/KILL if needed.
+
+    ``urgent`` uses a short grace for hard-timeout/over-age paths so the old
+    FUSE generation can be force-stopped well before the 600s ASan window.
+    The caller must not send a separate SIGINT before calling this function.
+    """
     if proc.poll() is not None:
         return
+    grace = max(0.0, float(grace_sec))
+    term = max(0.0, float(term_sec))
+    kill_wait = 10.0
+    if urgent:
+        grace = min(grace, URGENT_STOP_GRACE_SEC)
+        term = min(term, URGENT_TERM_GRACE_SEC)
+        kill_wait = 5.0
     try:
         if os.name == "posix":
             os.killpg(proc.pid, signal.SIGINT)
@@ -679,7 +797,7 @@ def _stop_fuzzer(proc: subprocess.Popen, grace_sec: float,
     except (OSError, ProcessLookupError):
         pass
     try:
-        proc.wait(timeout=grace_sec)
+        proc.wait(timeout=grace)
         return
     except subprocess.TimeoutExpired:
         pass
@@ -691,7 +809,7 @@ def _stop_fuzzer(proc: subprocess.Popen, grace_sec: float,
     except (OSError, ProcessLookupError):
         pass
     try:
-        proc.wait(timeout=term_sec)
+        proc.wait(timeout=term)
         return
     except subprocess.TimeoutExpired:
         pass
@@ -703,48 +821,49 @@ def _stop_fuzzer(proc: subprocess.Popen, grace_sec: float,
     except (OSError, ProcessLookupError):
         pass
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=kill_wait)
     except subprocess.TimeoutExpired:
         pass
 
 
 def _monitor_fuzzer(proc: subprocess.Popen, mounts: list[str],
-                    mount_start: float, hard_age_sec: float,
-                    interval_sec: float) -> str:
+                    fifos: list[str] | None, mount_start: float,
+                    hard_age_sec: float, interval_sec: float) -> str:
+    """Watch a segment and return why it should stop.
+
+    Deadline has priority over the health result.  The monitor never sends
+    signals itself; the caller stops the process once in its finally block.
+    """
+    deadline = mount_start + hard_age_sec
+    interval = max(0.2, float(interval_sec))
+    reserve = min(HEALTH_PROBE_RESERVE_SEC,
+                  max(0.0, float(hard_age_sec) * 0.1))
     while True:
         if proc.poll() is not None:
             return "exited"
-        if time.monotonic() - mount_start >= hard_age_sec:
-            try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGINT)
-                else:  # pragma: no cover
-                    proc.send_signal(signal.SIGINT)
-            except (OSError, ProcessLookupError):
-                pass
+        now = time.monotonic()
+        if now >= deadline:
             return "hard_timeout"
-        healthy, _pids = _mounts_healthy(mounts)
+        remaining = deadline - now
+        # Do not start a potentially blocking probe at the very end of the
+        # generation's life; sleep boundedly to the deadline instead.
+        if remaining <= reserve:
+            time.sleep(max(0.0, min(interval, remaining)))
+            continue
+        try:
+            healthy, _pids = _mounts_healthy(mounts, fifos)
+        except OSError:
+            healthy = False
+        if proc.poll() is not None:
+            return "exited"
+        if time.monotonic() >= deadline:
+            return "hard_timeout"
         if not healthy:
-            try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGINT)
-                else:  # pragma: no cover
-                    proc.send_signal(signal.SIGINT)
-            except (OSError, ProcessLookupError):
-                pass
             return "unhealthy"
-        # A blocked health probe must not let the mount age overrun the
-        # ASan idle-worker window.
-        if time.monotonic() - mount_start >= hard_age_sec:
-            try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGINT)
-                else:  # pragma: no cover
-                    proc.send_signal(signal.SIGINT)
-            except (OSError, ProcessLookupError):
-                pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return "hard_timeout"
-        time.sleep(max(0.2, interval_sec))
+        time.sleep(max(0.0, min(interval, remaining)))
 
 
 def _known_asan_log(text: str) -> bool:
@@ -802,8 +921,12 @@ def _preserve_asan_logs(run_dir: str, segment: int,
     source_paths = _asan_logs_since(wall_start)
     out_dir = os.path.join(
         _campaign_dir(run_dir), "recovery", "asan-%06d" % segment)
-    os.makedirs(out_dir, exist_ok=True)
     entries = []
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        return {"segment": segment, "logs": entries,
+                "error": str(exc), "saved_at": time.time()}
     for source in source_paths:
         name = os.path.basename(source)
         target = os.path.join(out_dir, name)
@@ -977,9 +1100,11 @@ def _perform_recovery(args: argparse.Namespace, state: dict,
     _write_pending(args.run_dir, reason, segment=segment)
     log("recovery started: reason=%s segment=%d" % (reason, segment))
     start = time.monotonic()
+    used_reset = False
     try:
         if args.recover_reset_ucov == "always":
             _run_recovery_restore(args, fuzzer_config, reset_ucov=True)
+            used_reset = True
         else:
             try:
                 _run_recovery_restore(args, fuzzer_config, reset_ucov=False)
@@ -990,9 +1115,10 @@ def _perform_recovery(args: argparse.Namespace, state: dict,
                         % exc)
                     _run_recovery_restore(args, fuzzer_config,
                                           reset_ucov=True)
+                    used_reset = True
                 else:
                     raise
-        healthy, _pids = _mounts_healthy(args.mounts)
+        healthy, _pids = _mounts_healthy(args.mounts, args.setup_fifos)
         if not healthy:
             raise CampaignError("mounts are unhealthy after recovery")
         _clear_pending(args.run_dir)
@@ -1007,6 +1133,9 @@ def _perform_recovery(args: argparse.Namespace, state: dict,
         state["consecutive_streak"] = int(
             state.get("consecutive_streak", 0) or 0) + 1
         state["last_recovery_reason"] = reason
+        if used_reset:
+            state["coverage_epoch"] = int(
+                state.get("coverage_epoch", 1) or 1) + 1
         _write_campaign_state(args.run_dir, state)
         log("recovery failed after %s: %s" %
             (_format_seconds(elapsed), exc))
@@ -1020,9 +1149,15 @@ def _perform_recovery(args: argparse.Namespace, state: dict,
     # a successful rebootstrap followed by a failed startup must still
     # accumulate toward --max-recovery-failures.
     state["last_recovery_reason"] = reason
+    state["consecutive_mount_failures"] = 0
+    if used_reset:
+        state["coverage_epoch"] = int(
+            state.get("coverage_epoch", 1) or 1) + 1
     _write_campaign_state(args.run_dir, state)
-    log("recovery complete: reason=%s segment=%d elapsed=%s" %
-        (reason, segment, _format_seconds(elapsed)))
+    log("recovery complete: reason=%s segment=%d elapsed=%s%s" %
+        (reason, segment, _format_seconds(elapsed),
+         " coverage_epoch=%d" % state["coverage_epoch"]
+         if used_reset else ""))
     return True
 
 
@@ -1062,8 +1197,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fuzzer-config", required=True)
     parser.add_argument("--segment-sec", type=_duration, default=360)
     parser.add_argument("--total-sec", type=lambda value: _duration(value, allow_zero=True), default=0)
-    parser.add_argument("--total-fuzz-sec", type=lambda value: _duration(value, allow_zero=True), default=0,
-                        help="cumulative fuzzing budget persisted across restarts")
+    parser.add_argument("--total-fuzz-sec", type=lambda value: _duration(value, allow_zero=True), default=None,
+                        help="cumulative fuzzing budget persisted across restarts "
+                             "(0 clears the stored target; omitted keeps it)")
     parser.add_argument("--hard-mount-age-sec", type=float, default=510.0)
     parser.add_argument("--health-interval-sec", type=float, default=5.0)
     parser.add_argument("--setup-path", default="")
@@ -1098,6 +1234,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         default="on-ucov-failure")
     parser.add_argument("--max-recovery-failures", type=int, default=3)
     parser.add_argument("--max-recovery-streak", type=int, default=10)
+    parser.add_argument("--mount-failure-escalate-after", type=int, default=2,
+                        help="consecutive unhealthy/oracle_errors segments "
+                             "before escalating from normal remount to full "
+                             "recovery")
     parser.add_argument("--allow-missing-guidance", action="store_true")
     args = parser.parse_args(argv)
     if not args.top_marker or "/" in args.top_marker or \
@@ -1121,6 +1261,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--max-recovery-failures must be >= 0")
     if args.max_recovery_streak < 0:
         parser.error("--max-recovery-streak must be >= 0")
+    if args.mount_failure_escalate_after < 1:
+        parser.error("--mount-failure-escalate-after must be >= 1")
     if args.continue_on_bug and args.recover_on_bug:
         parser.error("--continue-on-bug requires --no-recover-on-bug")
     args.run_dir = os.path.abspath(os.path.expanduser(args.run_dir))
@@ -1129,11 +1271,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.recovery_seed_source:
         args.recovery_seed_source = os.path.abspath(
             os.path.expanduser(args.recovery_seed_source))
+        if not os.path.isdir(args.recovery_seed_source):
+            parser.error("--recovery-seed-source is not a directory: %s" %
+                         args.recovery_seed_source)
     if args.initial_seed_source:
         args.initial_seed_source = os.path.abspath(
             os.path.expanduser(args.initial_seed_source))
+        if not os.path.isdir(args.initial_seed_source):
+            parser.error("--initial-seed-source is not a directory: %s" %
+                         args.initial_seed_source)
     args.mounts = [os.path.abspath(os.path.expanduser(path))
                    for path in args.mounts]
+    args.setup_fifos = [posixpath.normpath(path)
+                        for path in args.setup_fifos]
     if not args.setup_path:
         here = os.path.dirname(os.path.abspath(__file__))
         args.setup_path = os.path.join(here, "restore", "setup_glusterfs.py")
@@ -1141,6 +1291,36 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if not os.path.isfile(args.setup_path):
         parser.error("setup script not found: %s" % args.setup_path)
     return args
+
+
+class CampaignInterrupted(KeyboardInterrupt):
+    pass
+
+
+def _raise_interrupted(signum, _frame):
+    raise CampaignInterrupted("received signal %d" % signum)
+
+
+def _install_signal_handlers() -> dict:
+    previous = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, _raise_interrupted)
+        except (OSError, ValueError):
+            continue
+    return previous
+
+
+def _restore_signal_handlers(previous: dict) -> None:
+    for sig, handler in previous.items():
+        try:
+            signal.signal(sig, handler)
+        except (OSError, ValueError):
+            continue
 
 
 def _acquire_lock(path: str):
@@ -1175,10 +1355,11 @@ def main(argv: list[str] | None = None) -> int:
         log("cannot acquire campaign lock: %s" % exc)
         return 2
     state = None
+    previous_signals = _install_signal_handlers()
     try:
         state = _load_campaign_state(args.run_dir)
         now = time.time()
-        if args.total_fuzz_sec > 0:
+        if args.total_fuzz_sec is not None:
             state["target_fuzz_sec"] = float(args.total_fuzz_sec)
         _print_campaign_state("campaign resume", state)
         if not float(state.get("first_started_at", 0) or 0):
@@ -1190,6 +1371,11 @@ def main(argv: list[str] | None = None) -> int:
         _write_campaign_state(args.run_dir, state)
 
         fuzzer_config = _load_fuzzer_config(args.fuzzer_config)
+        config_top = fuzzer_config.get("top_marker")
+        if config_top is not None and config_top != args.top_marker:
+            log("fuzzer config --top-marker %r does not match campaign "
+                "--top-marker %r" % (config_top, args.top_marker))
+            return 2
         if not _recovery_source_available(args, fuzzer_config):
             log("recovery requires --recovery-seed-source, "
                 "--initial-seed-source, or a fuzzer --restore-cmd")
@@ -1272,7 +1458,7 @@ def main(argv: list[str] | None = None) -> int:
                         return 6
                     continue
 
-            healthy, pids = _mounts_healthy(args.mounts)
+            healthy, pids = _mounts_healthy(args.mounts, args.setup_fifos)
             if not healthy:
                 log("mounts are unhealthy after setup; scheduling recovery")
                 _write_pending(args.run_dir, "unhealthy", segment=segment)
@@ -1293,6 +1479,7 @@ def main(argv: list[str] | None = None) -> int:
             _write_campaign_state(args.run_dir, state)
 
             _clear_summary(args.run_dir)
+            _clear_started_marker(args.run_dir)
             mount_start = time.monotonic()
             mount_wall_start = time.time()
             resume = _resume_ready(feedback_root)
@@ -1312,6 +1499,7 @@ def main(argv: list[str] | None = None) -> int:
             segment_log = os.path.join(
                 campaign_dir, "segment-%06d.fuzzer.log" % segment)
             proc = None
+            outcome = ""
             try:
                 with open(segment_log, "ab", buffering=0) as log_handle:
                     log_handle.write(("\n+ %s\n" % " ".join(
@@ -1320,12 +1508,18 @@ def main(argv: list[str] | None = None) -> int:
                         command, stdout=log_handle, stderr=subprocess.STDOUT,
                         stdin=subprocess.DEVNULL, start_new_session=True)
                 outcome = _monitor_fuzzer(
-                    proc, args.mounts, mount_start, args.hard_mount_age_sec,
-                    args.health_interval_sec)
+                    proc, args.mounts, args.setup_fifos, mount_start,
+                    args.hard_mount_age_sec, args.health_interval_sec)
             finally:
                 if proc is not None:
+                    mount_age = time.monotonic() - mount_start
+                    urgent = (
+                        outcome == "hard_timeout" or
+                        (outcome == "unhealthy" and
+                         mount_age >= args.hard_mount_age_sec -
+                         URGENT_AGE_MARGIN_SEC))
                     _stop_fuzzer(proc, args.stop_grace_sec,
-                                 args.term_grace_sec)
+                                 args.term_grace_sec, urgent=urgent)
 
             summary_raw = _read_summary(args.run_dir)
             summary = summary_raw or {}
@@ -1343,13 +1537,13 @@ def main(argv: list[str] | None = None) -> int:
             new_bug = bugs > prior_bugs
             startup_ok = summary.get("startup_ok", True)
             startup_allowed = _startup_allowed(summary)
-            # A recovery is successful once its fuzzer actually starts.  A
-            # later crash/hard timeout is handled by the streak counter, not
-            # by pretending the rebootstrap/restore failed.
-            started = startup_allowed and (
-                not summary_missing or
-                time.time() - mount_wall_start >= 30.0)
-            if started:
+            # A recovery is successful once its fuzzer actually starts.  The
+            # marker is written after the startup consistency check; if it
+            # was lost, a final summary with startup_allowed is also proof.
+            # A startup hang has neither, so the failure counter is not reset.
+            started = (_fuzzer_started(args.run_dir) or
+                       (not summary_missing and startup_allowed))
+            if started and not summary.get("guidance_save_error"):
                 state["consecutive_failures"] = 0
             elapsed_raw = _segment_elapsed(
                 summary, missing=summary_missing,
@@ -1398,6 +1592,9 @@ def main(argv: list[str] | None = None) -> int:
                 "fuse_pids": pids,
                 "summary": summary,
                 "summary_missing": summary_missing,
+                "stop_reason": summary.get("stop_reason"),
+                "fuzzer_started": started,
+                "coverage_epoch": state.get("coverage_epoch", 1),
                 "bug_from_marker": marker_bug,
                 "pending": pending_after or {},
                 "guidance": guidance,
@@ -1405,40 +1602,76 @@ def main(argv: list[str] | None = None) -> int:
             }
 
             if asan == "real":
-                record["asan_logs"] = _preserve_asan_logs(
-                    args.run_dir, segment, mount_wall_start)
+                try:
+                    record["asan_logs"] = _preserve_asan_logs(
+                        args.run_dir, segment, mount_wall_start)
+                except OSError as exc:
+                    record["asan_logs"] = {
+                        "segment": segment, "logs": [],
+                        "error": str(exc), "saved_at": time.time(),
+                    }
 
-            if guidance is None and not args.allow_missing_guidance:
-                _write_segment_record(args, record)
-                log("guidance_state.json is missing after segment %d; "
-                    "stopping" % segment)
-                return 6
+            guidance_missing = (guidance is None and
+                                not args.allow_missing_guidance)
+            guidance_regressed = False
+            regressed_weight = ""
             if guidance is not None and previous_guidance is not None:
                 regressed_weight = _weights_regressed(
                     previous_guidance["weights"], guidance["weights"])
-                if (guidance["max_period"] + 1e-9 <
-                        previous_guidance["max_period"] or
-                        guidance["update_count"] <
-                        previous_guidance["update_count"] or
-                        regressed_weight):
-                    _write_segment_record(args, record)
-                    log("guidance regressed across segments%s; stopping" %
-                        ((" (weight %s)" % regressed_weight)
-                         if regressed_weight else ""))
-                    return 6
+                guidance_regressed = bool(
+                    guidance["max_period"] + 1e-9 <
+                    previous_guidance["max_period"] or
+                    guidance["update_count"] <
+                    previous_guidance["update_count"] or
+                    regressed_weight)
+
+            recovery_reason = _recovery_reason_for(
+                asan, new_bug, outcome, args)
+            mount_failure_kind = _mount_failure_kind(outcome, summary)
 
             if asan == "real" and not args.recover_on_asan:
                 record["recovery_reason"] = "asan_real_disabled"
+                record["action"] = "stop"
                 _write_segment_record(args, record)
                 log("real AddressSanitizer report; recovery disabled; "
                     "stopping")
                 return 4
             if new_bug and not args.recover_on_bug and not args.continue_on_bug:
                 record["recovery_reason"] = "bug_recovery_disabled"
+                record["action"] = "stop"
                 _write_segment_record(args, record)
                 log("new bug count %d > %d; stopping" %
                     (bugs, prior_bugs))
                 return 3
+
+            if guidance_missing or guidance_regressed:
+                if recovery_reason:
+                    record["recovery_reason"] = recovery_reason
+                    record["action"] = "recovery_before_stop"
+                else:
+                    record["action"] = "stop"
+                _write_segment_record(args, record)
+                if guidance_missing:
+                    log("guidance_state.json is missing after segment %d; "
+                        "stopping" % segment)
+                else:
+                    log("guidance regressed across segments%s; stopping" %
+                        ((" (weight %s)" % regressed_weight)
+                         if regressed_weight else ""))
+                if recovery_reason:
+                    log("performing recovery before stopping: reason=%s" %
+                        recovery_reason)
+                    _perform_recovery(args, state, fuzzer_config,
+                                      recovery_reason, segment)
+                return 6
+
+            if not recovery_reason and outcome == "hard_timeout" and \
+                    not args.recover_on_timeout:
+                record["recovery_reason"] = "timeout_recovery_disabled"
+                record["action"] = "stop"
+                _write_segment_record(args, record)
+                log("hard mount-age timeout; recovery disabled; stopping")
+                return 6
 
             # The known fiber CHECK makes the fuzzer exit non-zero by design.
             # That alone is not a fuzzer failure: record it and remount.
@@ -1448,27 +1681,27 @@ def main(argv: list[str] | None = None) -> int:
             if known_asan_exit:
                 log("known ASan segment exited with status %s; continuing "
                     "with a normal remount" % proc.returncode)
+            unexpected_stop = _unexpected_stop_reason(
+                outcome, summary, new_bug)
             fuzzer_failed = (
                 not startup_allowed or
                 bool(summary.get("guidance_save_error")) or
+                bool(unexpected_stop) or
                 (outcome == "exited" and proc.returncode not in (0, None)
-                 and startup_allowed and not known_asan_exit)
+                 and startup_allowed and not known_asan_exit and
+                 not mount_failure_kind)
             )
-
-            recovery_reason = _recovery_reason_for(
-                asan, new_bug, outcome, args)
-            if not recovery_reason and outcome == "hard_timeout" and \
-                    not args.recover_on_timeout:
-                record["recovery_reason"] = "timeout_recovery_disabled"
-                _write_segment_record(args, record)
-                log("hard mount-age timeout; recovery disabled; stopping")
-                return 6
 
             if fuzzer_failed and not recovery_reason:
                 record["recovery_reason"] = "fuzzer_failure"
+                record["action"] = "recovery" if recovered else "stop"
+                if unexpected_stop:
+                    record["unexpected_stop"] = unexpected_stop
                 _write_segment_record(args, record)
-                log("fuzzer failed: outcome=%s returncode=%s startup_allowed=%s"
-                    % (outcome, proc.returncode, startup_allowed))
+                log("fuzzer failed: outcome=%s returncode=%s "
+                    "startup_allowed=%s unexpected_stop=%s"
+                    % (outcome, proc.returncode, startup_allowed,
+                       unexpected_stop or "-"))
                 if recovered:
                     state["consecutive_failures"] = int(
                         state.get("consecutive_failures", 0) or 0) + 1
@@ -1491,6 +1724,9 @@ def main(argv: list[str] | None = None) -> int:
 
             if recovery_reason:
                 record["recovery_reason"] = recovery_reason
+                record["action"] = "recovery"
+                if mount_failure_kind:
+                    record["mount_failure"] = mount_failure_kind
                 _write_segment_record(args, record)
                 _write_pending(args.run_dir, recovery_reason,
                                segment=segment, new_bug=new_bug,
@@ -1509,9 +1745,61 @@ def main(argv: list[str] | None = None) -> int:
                     return 6
                 continue
 
+            # Known ASan is infrastructure, not a finding: record and use a
+            # normal remount.  Never let it escalate or stop by itself, and
+            # do not let it reset an unrelated mount-failure counter.
+            if asan == "known":
+                record["action"] = "normal_remount"
+                _write_segment_record(args, record)
+                if progress:
+                    state["consecutive_streak"] = 0
+                prior_bugs = bugs
+                previous_guidance = guidance
+                _write_campaign_state(args.run_dir, state)
+                log("segment %d: known ASan recorded; normal remount next" %
+                    segment)
+                continue
+
+            if mount_failure_kind:
+                count, escalate, streak_limit = _register_mount_failure(
+                    state, progress, args)
+                record["mount_failure"] = mount_failure_kind
+                record["mount_failure_count"] = count
+                if escalate or streak_limit:
+                    record["recovery_reason"] = mount_failure_kind
+                    record["action"] = "recovery"
+                    _write_segment_record(args, record)
+                    _write_pending(args.run_dir, mount_failure_kind,
+                                   segment=segment, outcome=outcome,
+                                   stop_reason=summary.get("stop_reason"))
+                    _write_campaign_state(args.run_dir, state)
+                    prior_bugs = bugs
+                    previous_guidance = guidance
+                    log("segment %d: mount failure=%s count=%d/%d; "
+                        "scheduling recovery progress=%s" % (
+                            segment, mount_failure_kind, count,
+                            args.mount_failure_escalate_after, progress))
+                    if streak_limit:
+                        log("recovery streak reached (%s); stopping" %
+                            mount_failure_kind)
+                        return 6
+                    continue
+                record["action"] = "normal_remount"
+                _write_segment_record(args, record)
+                prior_bugs = bugs
+                previous_guidance = guidance
+                _write_campaign_state(args.run_dir, state)
+                log("segment %d: mount failure=%s count=%d/%d; "
+                    "normal remount next" % (
+                        segment, mount_failure_kind, count,
+                        args.mount_failure_escalate_after))
+                continue
+
+            record["action"] = "normal_remount"
             _write_segment_record(args, record)
             state["consecutive_streak"] = 0
             state["consecutive_failures"] = 0
+            state["consecutive_mount_failures"] = 0
             prior_bugs = bugs
             previous_guidance = guidance
             _write_campaign_state(args.run_dir, state)
@@ -1528,8 +1816,6 @@ def main(argv: list[str] | None = None) -> int:
             if startup_ok is False and startup_allowed:
                 log("fuzzer startup check found differences; continuing "
                     "with the dirty baseline")
-            if asan == "known":
-                log("known ASan fiber CHECK recorded; normal remount next")
             if target > 0 and \
                     float(state.get("total_fuzz_sec", 0) or 0) >= target:
                 log("target fuzz duration reached")
@@ -1541,6 +1827,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except OSError as exc:
         log("campaign I/O error: %s" % exc)
+        return 2
+    except (TypeError, ValueError) as exc:
+        log("campaign state/value error: %s" % exc)
         return 2
     except KeyboardInterrupt:
         log("interrupted")
@@ -1557,6 +1846,7 @@ def main(argv: list[str] | None = None) -> int:
             lock.close()
         except Exception:
             pass
+        _restore_signal_handlers(previous_signals)
 
 if __name__ == "__main__":
     raise SystemExit(main())

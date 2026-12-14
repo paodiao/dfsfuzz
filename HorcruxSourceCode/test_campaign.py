@@ -87,6 +87,8 @@ class CampaignConfigTest(unittest.TestCase):
         self.assertIn("360s", command)
         self.assertIn("--feedback-dir", command)
         self.assertIn("--resume-feedback", command)
+        top_index = command.index("--top-marker")
+        self.assertEqual(command[top_index + 1], "top")
 
     def test_command_appends_stop_on_bug_and_marker(self):
         config = {"fuzzer": "/tmp/fuzzer.py",
@@ -103,15 +105,63 @@ class CampaignConfigTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = os.path.join(temp, "fuzzer.json")
             fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            conf = os.path.join(temp, "restore.conf")
             open(fuzzer, "w", encoding="utf-8").close()
+            open(conf, "w", encoding="utf-8").close()
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--dfs-type", "glusterfs", "--collect-feedback",
+                    "--restore-cmd", "  bash restore.sh  ",
+                    "--restore-conf", conf]}, handle)
+            config = campaign._load_fuzzer_config(path)
+            self.assertEqual(config["restore_cmd"], "bash restore.sh")
+            self.assertEqual(config["restore_conf"], os.path.abspath(conf))
+
+    def test_config_resolves_relative_restore_conf(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "fuzzer.json")
+            fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            conf = os.path.join(temp, "restore.conf")
+            open(fuzzer, "w", encoding="utf-8").close()
+            open(conf, "w", encoding="utf-8").close()
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump({"fuzzer": fuzzer, "args": [
                     "--dfs-type", "glusterfs", "--collect-feedback",
                     "--restore-cmd", "bash restore.sh",
-                    "--restore-conf", "/etc/restore.conf"]}, handle)
+                    "--restore-conf", "restore.conf"]}, handle)
+            cwd = os.getcwd()
+            try:
+                os.chdir(temp)
+                config = campaign._load_fuzzer_config(path)
+            finally:
+                os.chdir(cwd)
+            self.assertTrue(os.path.isabs(config["restore_conf"]))
+            self.assertEqual(config["restore_conf"], os.path.abspath(conf))
+
+    def test_config_rejects_missing_restore_conf(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "fuzzer.json")
+            fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            open(fuzzer, "w", encoding="utf-8").close()
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--dfs-type", "glusterfs", "--collect-feedback",
+                    "--restore-conf", os.path.join(temp, "missing.conf")]},
+                    handle)
+            with self.assertRaises(campaign.CampaignError):
+                campaign._load_fuzzer_config(path)
+
+    def test_config_keeps_top_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "fuzzer.json")
+            fuzzer = os.path.join(temp, "dfsFuzzer.py")
+            open(fuzzer, "w", encoding="utf-8").close()
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--dfs-type", "glusterfs", "--collect-feedback",
+                    "--top-marker", "custom"]}, handle)
             config = campaign._load_fuzzer_config(path)
-            self.assertEqual(config["restore_cmd"], "bash restore.sh")
-            self.assertEqual(config["restore_conf"], "/etc/restore.conf")
+            self.assertEqual(config["top_marker"], "custom")
 
     def test_total_duration_allows_zero(self):
         args = campaign._parse_args([
@@ -123,6 +173,51 @@ class CampaignConfigTest(unittest.TestCase):
         ])
         self.assertEqual(args.total_sec, 0)
         self.assertEqual(args.segment_sec, 360)
+
+    def test_total_fuzz_zero_clears_and_omitted_is_none(self):
+        args = campaign._parse_args([
+            "--run-dir", os.getcwd(),
+            "--mounts", "/a", "/b", "/c",
+            "--setup-server", "192.168.0.59",
+            "--fuzzer-config", __file__,
+            "--total-fuzz-sec", "0",
+        ])
+        self.assertEqual(args.total_fuzz_sec, 0)
+        args = campaign._parse_args([
+            "--run-dir", os.getcwd(),
+            "--mounts", "/a", "/b", "/c",
+            "--setup-server", "192.168.0.59",
+            "--fuzzer-config", __file__,
+        ])
+        self.assertIsNone(args.total_fuzz_sec)
+
+    def test_seed_sources_are_validated_as_directories(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = campaign._parse_args([
+                "--run-dir", os.getcwd(),
+                "--mounts", "/a", "/b", "/c",
+                "--setup-server", "192.168.0.59",
+                "--fuzzer-config", __file__,
+                "--recovery-seed-source", temp,
+            ])
+            self.assertEqual(args.recovery_seed_source, os.path.abspath(temp))
+            with self.assertRaises(SystemExit):
+                campaign._parse_args([
+                    "--run-dir", os.getcwd(),
+                    "--mounts", "/a", "/b", "/c",
+                    "--setup-server", "192.168.0.59",
+                    "--fuzzer-config", __file__,
+                    "--recovery-seed-source", os.path.join(temp, "missing"),
+                ])
+            with self.assertRaises(SystemExit):
+                campaign._parse_args([
+                    "--run-dir", os.getcwd(),
+                    "--mounts", "/a", "/b", "/c",
+                    "--setup-server", "192.168.0.59",
+                    "--fuzzer-config", __file__,
+                    "--initial-rebootstrap",
+                    "--initial-seed-source", os.path.join(temp, "missing"),
+                ])
 
 
 class CampaignStateTest(unittest.TestCase):
@@ -294,31 +389,110 @@ class CampaignAsanWindowTest(unittest.TestCase):
 
 
 class CampaignMonitorTest(unittest.TestCase):
-    def test_hard_timeout_sends_signal(self):
+    def _proc(self):
         proc = mock.Mock()
         proc.poll.return_value = None
         proc.pid = 123
+        return proc
+
+    def test_hard_timeout_returns_without_signal(self):
+        proc = self._proc()
         with mock.patch.object(campaign, "_mounts_healthy",
                                return_value=(True, {})), \
                 mock.patch.object(campaign.os, "name", "posix"), \
                 mock.patch.object(campaign.os, "killpg", create=True) as killpg:
             result = campaign._monitor_fuzzer(
-                proc, ["/mnt/a"], time.monotonic() - 1, 0.1, 0.01)
+                proc, ["/mnt/a"], ["/a"], time.monotonic() - 1, 0.1, 0.01)
         self.assertEqual(result, "hard_timeout")
-        killpg.assert_called()
+        killpg.assert_not_called()
 
-    def test_unhealthy_sends_signal(self):
-        proc = mock.Mock()
-        proc.poll.return_value = None
-        proc.pid = 123
+    def test_unhealthy_returns_without_signal(self):
+        proc = self._proc()
         with mock.patch.object(campaign, "_mounts_healthy",
                                return_value=(False, {})), \
                 mock.patch.object(campaign.os, "name", "posix"), \
                 mock.patch.object(campaign.os, "killpg", create=True) as killpg:
             result = campaign._monitor_fuzzer(
-                proc, ["/mnt/a"], time.monotonic(), 100, 0.01)
+                proc, ["/mnt/a"], ["/a"], time.monotonic(), 100, 0.01)
         self.assertEqual(result, "unhealthy")
-        killpg.assert_called()
+        killpg.assert_not_called()
+
+    def test_deadline_wins_after_slow_probe_even_if_unhealthy(self):
+        proc = self._proc()
+        clock = [100.0]
+
+        def slow_probe(mounts, fifos):
+            clock[0] += 20.0
+            return False, {}
+
+        with mock.patch.object(campaign.time, "monotonic",
+                               side_effect=lambda: clock[0]), \
+                mock.patch.object(campaign, "_mounts_healthy",
+                                  side_effect=slow_probe):
+            result = campaign._monitor_fuzzer(
+                proc, ["/mnt/a"], ["/a"], 100.0, 10.0, 5.0)
+        self.assertEqual(result, "hard_timeout")
+
+    def test_probe_returning_exited_is_not_unhealthy(self):
+        proc = self._proc()
+        proc.poll.side_effect = [None, 0]
+        with mock.patch.object(campaign, "_mounts_healthy",
+                               return_value=(False, {})):
+            result = campaign._monitor_fuzzer(
+                proc, ["/mnt/a"], ["/a"], time.monotonic(), 100, 0.01)
+        self.assertEqual(result, "exited")
+
+    def test_fast_health_uses_fifo_and_mountinfo(self):
+        mounts = ["/mnt/gfsA"]
+        fifos = ["/root/a"]
+        with mock.patch.object(
+                campaign.setup, "fuse_processes_by_fifo",
+                return_value={"/root/a": [101]}), \
+                mock.patch.object(
+                    campaign.setup, "mountinfo_exact",
+                    return_value={"target": "/mnt/gfsA",
+                                  "fstype": "fuse.glusterfs"}):
+            healthy, pids = campaign._mounts_healthy(mounts, fifos)
+        self.assertTrue(healthy)
+        self.assertEqual(pids, {"/mnt/gfsA": [101]})
+
+        with mock.patch.object(
+                campaign.setup, "fuse_processes_by_fifo",
+                return_value={}), \
+                mock.patch.object(
+                    campaign.setup, "mountinfo_exact",
+                    return_value={"target": "/mnt/gfsA",
+                                  "fstype": "fuse.glusterfs"}):
+            healthy, _ = campaign._mounts_healthy(mounts, fifos)
+        self.assertFalse(healthy)
+
+        with mock.patch.object(
+                campaign.setup, "fuse_processes_by_fifo",
+                return_value={"/root/a": [101]}), \
+                mock.patch.object(
+                    campaign.setup, "mountinfo_exact",
+                    return_value={"target": "/mnt/gfsA",
+                                  "fstype": "ext4"}):
+            healthy, _ = campaign._mounts_healthy(mounts, fifos)
+        self.assertFalse(healthy)
+
+    def test_stop_fuzzer_sends_one_sigint_urgent_profile(self):
+        proc = self._proc()
+        proc.wait.return_value = 0
+        with mock.patch.object(campaign.os, "name", "posix"), \
+                mock.patch.object(campaign.os, "killpg", create=True) as killpg:
+            campaign._stop_fuzzer(proc, 30.0, 10.0, urgent=True)
+        killpg.assert_called_once_with(123, campaign.signal.SIGINT)
+        self.assertEqual(proc.wait.call_args.kwargs["timeout"], 10.0)
+
+    def test_stop_fuzzer_normal_profile(self):
+        proc = self._proc()
+        proc.wait.return_value = 0
+        with mock.patch.object(campaign.os, "name", "posix"), \
+                mock.patch.object(campaign.os, "killpg", create=True) as killpg:
+            campaign._stop_fuzzer(proc, 30.0, 10.0)
+        killpg.assert_called_once_with(123, campaign.signal.SIGINT)
+        self.assertEqual(proc.wait.call_args.kwargs["timeout"], 30.0)
 
 
 class CampaignRecoveryTest(unittest.TestCase):
@@ -326,10 +500,15 @@ class CampaignRecoveryTest(unittest.TestCase):
         values = dict(
             run_dir=temp,
             mounts=["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
+            setup_fifos=["/root/a", "/root/b", "/root/c"],
             top_marker="test_dfs_fuzzer",
             recovery_seed_source="",
             initial_seed_source="",
             recover_reset_ucov="on-ucov-failure",
+            recover_on_asan=True,
+            recover_on_bug=True,
+            recover_on_timeout=True,
+            mount_failure_escalate_after=2,
         )
         values.update(overrides)
         return SimpleNamespace(**values)
@@ -431,6 +610,64 @@ class CampaignRecoveryTest(unittest.TestCase):
         self.assertEqual(campaign._recovery_reason_for(
             "real", True, "hard_timeout", args), "")
 
+    def test_mount_failure_and_unexpected_stop_classification(self):
+        self.assertEqual(
+            campaign._mount_failure_kind("unhealthy", {}), "unhealthy")
+        self.assertEqual(
+            campaign._mount_failure_kind(
+                "exited", {"stop_reason": "oracle_errors"}),
+            "oracle_errors")
+        self.assertEqual(
+            campaign._mount_failure_kind(
+                "exited", {"stop_reason": "duration"}), "")
+        self.assertEqual(
+            campaign._unexpected_stop_reason(
+                "exited", {"stop_reason": "interrupted"}, False),
+            "interrupted")
+        self.assertEqual(
+            campaign._unexpected_stop_reason(
+                "exited", {"stop_reason": "stop_on_bug"}, True), "")
+        self.assertEqual(
+            campaign._unexpected_stop_reason(
+                "exited", {"stop_reason": "stop_on_bug"}, False),
+            "stop_on_bug")
+        self.assertEqual(
+            campaign._unexpected_stop_reason(
+                "unhealthy", {"stop_reason": "interrupted"}, False), "")
+
+    def test_mount_failure_layered_counters(self):
+        args = self._args("/tmp", mount_failure_escalate_after=2,
+                          max_recovery_streak=10)
+        state = self._state()
+        count, escalate, limit = campaign._register_mount_failure(
+            state, False, args)
+        self.assertEqual((count, escalate, limit), (1, False, False))
+        self.assertEqual(state["consecutive_mount_failures"], 1)
+        self.assertEqual(state["consecutive_streak"], 1)
+        count, escalate, limit = campaign._register_mount_failure(
+            state, False, args)
+        self.assertEqual((count, escalate, limit), (2, True, False))
+        state["consecutive_streak"] = 9
+        count, escalate, limit = campaign._register_mount_failure(
+            state, False, args)
+        self.assertTrue(limit)
+        state["consecutive_streak"] = 5
+        count, escalate, limit = campaign._register_mount_failure(
+            state, True, args)
+        self.assertEqual(state["consecutive_streak"], 0)
+        self.assertFalse(limit)
+
+    def test_started_marker_lifecycle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertFalse(campaign._fuzzer_started(temp))
+            path = campaign._started_marker_path(temp)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            self.assertTrue(campaign._fuzzer_started(temp))
+            campaign._clear_started_marker(temp)
+            self.assertFalse(campaign._fuzzer_started(temp))
+            campaign._clear_started_marker(temp)
+
     def test_setup_log_ucov_error_detection(self):
         with tempfile.TemporaryDirectory() as temp:
             campaign_dir = os.path.join(temp, "campaign")
@@ -482,6 +719,7 @@ class CampaignRecoveryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             args = self._args(temp, recover_reset_ucov="always")
             state = self._state()
+            state["consecutive_mount_failures"] = 2
             with mock.patch.object(
                     campaign, "_run_recovery_restore") as recover, \
                     mock.patch.object(
@@ -491,6 +729,8 @@ class CampaignRecoveryTest(unittest.TestCase):
                     args, state, {}, "bug", 4))
             recover.assert_called_once()
             self.assertTrue(recover.call_args.kwargs["reset_ucov"])
+            self.assertEqual(state["coverage_epoch"], 2)
+            self.assertEqual(state["consecutive_mount_failures"], 0)
 
     def test_recovery_success_keeps_failure_streak(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -572,10 +812,122 @@ class CampaignRecoveryTest(unittest.TestCase):
         self.assertTrue(args.recover_on_timeout)
         self.assertEqual(args.max_recovery_failures, 3)
         self.assertEqual(args.max_recovery_streak, 10)
-        self.assertEqual(args.total_fuzz_sec, 0)
+        self.assertEqual(args.mount_failure_escalate_after, 2)
+        self.assertIsNone(args.total_fuzz_sec)
 
 
 class CampaignMainTest(unittest.TestCase):
+    def test_main_layered_unhealthy_soft_then_recovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = SimpleNamespace(
+                run_dir=temp, feedback_dir="", mounts=[
+                    "/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
+                setup_fifos=["/root/a", "/root/b", "/root/c"],
+                top_marker="test_dfs_fuzzer",
+                fuzzer_config="/tmp/fuzzer.json",
+                setup_path=os.path.join(temp, "setup.py"),
+                setup_server="192.168.0.59",
+                setup_volume="horcrux-test-volume",
+                segment_sec=360, total_sec=0, total_fuzz_sec=1.0,
+                hard_mount_age_sec=510.0, health_interval_sec=5.0,
+                initial_rebootstrap=False, initial_reset_ucov=False,
+                initial_seed_source="", recovery_seed_source="",
+                recover_reset_ucov="on-ucov-failure",
+                recover_on_bug=True, recover_on_asan=True,
+                recover_on_timeout=True, continue_on_bug=False,
+                max_remount_failures=1, max_segment_failures=2,
+                stop_grace_sec=30.0, term_grace_sec=10.0,
+                remount_timeout_sec=180.0, rebootstrap_timeout_sec=900.0,
+                max_recovery_failures=3, max_recovery_streak=10,
+                mount_failure_escalate_after=2,
+                allow_missing_guidance=True,
+            )
+            summary = {
+                "startup_ok": True, "startup_allowed": True,
+                "stop_reason": "interrupted", "elapsed_sec": 0.6,
+                "bugs": 0,
+            }
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.pid = 123
+            proc.returncode = 0
+            lock = mock.Mock()
+            recovery_calls = []
+
+            def fake_recovery(parsed, state, cfg, reason, segment):
+                recovery_calls.append(reason)
+                campaign._clear_pending(parsed.run_dir)
+                state["consecutive_mount_failures"] = 0
+                state["total_recoveries"] = int(
+                    state.get("total_recoveries", 0) or 0) + 1
+                return True
+
+            with mock.patch.object(campaign, "_parse_args",
+                                   return_value=args), \
+                    mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(campaign.os, "geteuid", create=True,
+                                      return_value=0), \
+                    mock.patch.object(campaign, "_install_signal_handlers",
+                                      return_value={}), \
+                    mock.patch.object(campaign, "_restore_signal_handlers"), \
+                    mock.patch.object(campaign, "_acquire_lock",
+                                      return_value=lock), \
+                    mock.patch.object(
+                        campaign, "_load_fuzzer_config",
+                        return_value={
+                            "fuzzer": "/tmp/fuzzer.py", "args": [],
+                            "restore_cmd": "", "restore_conf": "",
+                            "restore_timeout": 600.0,
+                            "dfs_type": "glusterfs", "top_marker": None,
+                        }), \
+                    mock.patch.object(campaign, "_recovery_source_available",
+                                      return_value=True), \
+                    mock.patch.object(
+                        campaign, "_read_summary",
+                        side_effect=[{}, summary, summary]), \
+                    mock.patch.object(campaign, "_feedback_bug_count",
+                                      return_value=None), \
+                    mock.patch.object(campaign, "_read_guidance",
+                                      return_value=None), \
+                    mock.patch.object(campaign, "_remount_clients"), \
+                    mock.patch.object(
+                        campaign, "_mounts_healthy",
+                        return_value=(True, {})), \
+                    mock.patch.object(
+                        campaign, "_fuzzer_command",
+                        return_value=["fuzzer"]), \
+                    mock.patch.object(
+                        campaign.subprocess, "Popen",
+                        return_value=proc), \
+                    mock.patch.object(
+                        campaign, "_monitor_fuzzer",
+                        side_effect=["unhealthy", "unhealthy"]), \
+                    mock.patch.object(campaign, "_stop_fuzzer"), \
+                    mock.patch.object(campaign, "_classify_asan_since",
+                                      return_value="none"), \
+                    mock.patch.object(campaign, "_fuzzer_started",
+                                      return_value=True), \
+                    mock.patch.object(campaign, "_perform_recovery",
+                                      side_effect=fake_recovery):
+                self.assertEqual(campaign.main([]), 0)
+
+            self.assertEqual(recovery_calls, ["unhealthy"])
+            records = []
+            with open(os.path.join(temp, "campaign", "campaign.jsonl"),
+                      "r", encoding="utf-8") as handle:
+                for line in handle:
+                    records.append(json.loads(line))
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[0]["action"], "normal_remount")
+            self.assertEqual(records[0]["mount_failure"], "unhealthy")
+            self.assertEqual(records[0]["mount_failure_count"], 1)
+            self.assertEqual(records[1]["action"], "recovery")
+            self.assertEqual(records[1]["recovery_reason"], "unhealthy")
+            self.assertEqual(records[1]["mount_failure_count"], 2)
+            state = campaign._load_campaign_state(temp)
+            self.assertEqual(state["total_recoveries"], 1)
+            self.assertEqual(state["consecutive_mount_failures"], 0)
+
     def test_main_reports_campaign_errors_without_traceback(self):
         with tempfile.TemporaryDirectory() as temp:
             args = SimpleNamespace(
