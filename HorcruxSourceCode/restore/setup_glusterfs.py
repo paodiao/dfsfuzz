@@ -386,21 +386,44 @@ def proc_cmdline(pid: int) -> bytes:
         return handle.read()
 
 
+def _is_broker_pid(pid: int) -> bool:
+    try:
+        cmdline = proc_cmdline(pid)
+        if b"broker.py" not in cmdline or b"--pid-file" not in cmdline:
+            return False
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def broker_pids() -> list[int]:
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    pids: list[int] = []
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if _is_broker_pid(pid):
+            pids.append(pid)
+    return sorted(set(pids))
+
+
 def broker_pid(pid_file: str = BROKER_PID_FILE) -> int | None:
     try:
         with open(pid_file, "r", encoding="ascii") as handle:
             pid = int(handle.read().strip())
     except (OSError, ValueError):
-        return None
-    if pid <= 0:
-        return None
-    try:
-        if b"broker.py" not in proc_cmdline(pid):
-            return None
-        os.kill(pid, 0)
-    except OSError:
-        return None
-    return pid
+        pid = 0
+    if pid > 0 and _is_broker_pid(pid):
+        return pid
+    pids = broker_pids()
+    if len(pids) == 1:
+        return pids[0]
+    return None
 
 
 def tail_file(path: str, lines: int = 20) -> str:
@@ -413,28 +436,35 @@ def tail_file(path: str, lines: int = 20) -> str:
 
 
 def stop_broker(pid_file: str = BROKER_PID_FILE) -> None:
+    pids = set(broker_pids())
     pid = broker_pid(pid_file)
-    if not pid:
+    if pid:
+        pids.add(pid)
+    if not pids:
         try:
             os.unlink(pid_file)
         except FileNotFoundError:
             pass
         return
-    log("stopping ucov broker %d" % pid)
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+    for pid in sorted(pids):
+        log("stopping ucov broker %d" % pid)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
-        if broker_pid(pid_file) != pid:
-            return
+        if not any(_is_broker_pid(pid) for pid in pids):
+            break
         time.sleep(0.1)
-    log("warning: ucov broker %d did not stop; sending KILL" % pid)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    for pid in sorted(pids):
+        if not _is_broker_pid(pid):
+            continue
+        log("warning: ucov broker %d did not stop; sending KILL" % pid)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     time.sleep(0.2)
     try:
         os.unlink(pid_file)
@@ -443,6 +473,14 @@ def stop_broker(pid_file: str = BROKER_PID_FILE) -> None:
 
 
 def start_broker(pid_file: str = BROKER_PID_FILE) -> int:
+    pids = broker_pids()
+    if len(pids) > 1:
+        die("multiple ucov brokers are running: %s" %
+            ", ".join(str(pid) for pid in pids))
+    if pids:
+        pid = pids[0]
+        log("ucov broker already running: pid %d" % pid)
+        return pid
     pid = broker_pid(pid_file)
     if pid:
         log("ucov broker already running: pid %d" % pid)
@@ -693,6 +731,7 @@ def check_server_areas(volume: str, timeout: float = 10.0) -> None:
     deadline = time.monotonic() + timeout
     last: dict[int, int] = {}
     while True:
+        counts: dict[int, int] = {}
         bricks = sorted(set(brick_pids(volume)))
         if len(bricks) == 3:
             for pid in bricks:
@@ -700,12 +739,17 @@ def check_server_areas(volume: str, timeout: float = 10.0) -> None:
                     maps = proc_maps(pid)
                 except OSError:
                     continue
-                last[pid] = sum(1 for line in maps.splitlines()
-                                if "SYSV" in line)
-            if any(count > 0 for count in last.values()):
-                log("server ucov ok: " + ", ".join(
-                    "%d=%d areas" % (pid, count)
-                    for pid, count in sorted(last.items())))
+                counts[pid] = sum(1 for line in maps.splitlines()
+                                  if "SYSV" in line)
+            last = counts
+            positive = [pid for pid, count in counts.items() if count > 0]
+            if len(counts) == 3 and positive:
+                detail = ", ".join("%d=%d areas" % (pid, counts[pid])
+                                   for pid in sorted(counts))
+                if len(positive) == len(counts):
+                    log("server ucov ok: " + detail)
+                else:
+                    log("warning: server ucov is partial: " + detail)
                 return
         if time.monotonic() >= deadline:
             detail = ", ".join("%d=%d" % (pid, count)
@@ -813,24 +857,27 @@ def trigger_fuse_request(mount: str) -> None:
     reaches the daemon.  A fresh mount therefore has zero SYSV mappings
     until someone stats or lists the mountpoint.
     """
-    last_error = None
+    errors = []
+    successes = 0
     for action in (getattr(os, "statvfs", None), os.stat):
         if action is None:
             continue
         try:
             action(mount)
-            return
+            successes += 1
         except OSError as exc:
-            last_error = exc
-    log("warning: cannot trigger a FUSE request for %s: %s" %
-        (mount, last_error))
+            errors.append(str(exc))
+    if not successes:
+        log("warning: cannot trigger a FUSE request for %s: %s" %
+            (mount, "; ".join(errors) if errors else "no stat action"))
 
 
 def check_fuse_fifos(mounts: list[str], fifos: list[str],
-                     timeout: float = 5.0) -> None:
+                     timeout: float = 5.0,
+                     expected_shms: str | None = None) -> None:
     for mount, fifo in zip(mounts, fifos):
         deadline = time.monotonic() + timeout
-        last: dict[int, tuple[int, bool]] = {}
+        last: dict[int, tuple[int, bool, bool]] = {}
         while True:
             trigger_fuse_request(mount)
             by_fifo = fuse_processes_by_fifo()
@@ -848,26 +895,39 @@ def check_fuse_fifos(mounts: list[str], fifos: list[str],
                         "UCOV_ROLE=server" % (pid, mount))
                 count = sum(1 for line in maps.splitlines() if "SYSV" in line)
                 has_lib = "libucov" in maps
-                last[pid] = (count, has_lib)
-                if count == 16:
+                shms_ok = True
+                if expected_shms is not None:
+                    shms_ok = any(
+                        entry.startswith(b"UCOV_SPEC_SHMS=") and
+                        entry.split(b"=", 1)[1].decode(
+                            "utf-8", errors="replace") == expected_shms
+                        for entry in environ)
+                last[pid] = (count, has_lib, shms_ok)
+                if count == 16 and shms_ok:
                     ok = True
             if ok:
                 log("FUSE fifo ok: %s -> %s (pid %s)" %
                     (mount, fifo,
-                     ",".join(str(pid) for pid, (count, _) in last.items()
-                              if count == 16)))
+                     ",".join(str(pid)
+                              for pid, (count, _, shms_ok) in last.items()
+                              if count == 16 and shms_ok)))
                 break
             if time.monotonic() >= deadline:
                 if not pids:
                     die("no FUSE client process found with "
                         "UCOV_SPEC_FIFO=%s for %s" % (fifo, mount))
-                detail = ", ".join(
-                    "%d SYSV=%d libucov=%s" %
-                    (pid, count, "yes" if has_lib else "no")
-                    for pid, (count, has_lib) in sorted(last.items()))
+                detail = []
+                for pid, (count, has_lib, shms_ok) in sorted(last.items()):
+                    fields = ["SYSV=%d" % count,
+                              "libucov=%s" % ("yes" if has_lib else "no")]
+                    if expected_shms is not None:
+                        fields.append("shms=%s" %
+                                      ("yes" if shms_ok else "no"))
+                    detail.append("%d %s" % (pid, " ".join(fields)))
                 die("FUSE client for %s (FIFO=%s) has no process with 16 "
                     "ucov client areas after %.1fs: %s" %
-                    (mount, fifo, timeout, detail or "no inspectable pid"))
+                    (mount, fifo, timeout,
+                     "; ".join(detail) or "no inspectable pid"))
             time.sleep(0.1)
 
 
@@ -1095,8 +1155,10 @@ def main(argv: list[str] | None = None) -> int:
                 die("TOP is not mounted: %s; run with --rebootstrap" % mount)
         pool = check_pool(args.fifos)
         ensure_broker()
+        shms = client_shms(pool)
         verify_mounts(args.mounts, args.volume)
-        check_fuse_fifos(args.mounts, args.fifos)
+        check_fuse_fifos(args.mounts, args.fifos,
+                         expected_shms=shms)
         check_server_ucov(args.volume)
         check_server_areas(args.volume)
     else:
@@ -1104,7 +1166,8 @@ def main(argv: list[str] | None = None) -> int:
         for mount, fifo in zip(args.mounts, args.fifos):
             mount_one(args.server, args.volume, mount, fifo, shms)
         verify_mounts(args.mounts, args.volume)
-        check_fuse_fifos(args.mounts, args.fifos)
+        check_fuse_fifos(args.mounts, args.fifos,
+                         expected_shms=shms)
         check_server_areas(args.volume)
 
     if args.seed_source:

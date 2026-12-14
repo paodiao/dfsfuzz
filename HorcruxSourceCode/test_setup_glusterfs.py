@@ -154,8 +154,21 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                                return_value=[200, 201, 202]), \
                 mock.patch.object(setup, "proc_maps",
                                   side_effect=lambda pid: maps[pid]), \
-                mock.patch.object(setup, "log"):
+                mock.patch.object(setup, "log") as log:
             setup.check_server_areas("horcrux-test-volume", timeout=0.0)
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(any("partial" in message for message in messages))
+
+    def test_check_server_areas_accepts_all_bricks_with_sysv(self):
+        maps = {200: "SYSV\n", 201: "SYSV\n", 202: "SYSV\n"}
+        with mock.patch.object(setup, "brick_pids",
+                               return_value=[200, 201, 202]), \
+                mock.patch.object(setup, "proc_maps",
+                                  side_effect=lambda pid: maps[pid]), \
+                mock.patch.object(setup, "log") as log:
+            setup.check_server_areas("horcrux-test-volume", timeout=0.0)
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(any("server ucov ok" in message for message in messages))
 
     def test_check_server_areas_rejects_all_zero(self):
         with mock.patch.object(setup, "brick_pids",
@@ -178,6 +191,8 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 handle.write("123\n")
             with mock.patch.object(setup, "proc_cmdline",
                                    return_value=b"python3\0other.py"), \
+                    mock.patch.object(setup, "broker_pids",
+                                       return_value=[]), \
                     mock.patch.object(setup.os, "kill"):
                 self.assertIsNone(setup.broker_pid(pidfile))
 
@@ -186,10 +201,31 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
             pidfile = os.path.join(tmp, "broker.pid")
             with open(pidfile, "w", encoding="ascii") as handle:
                 handle.write("123\n")
-            with mock.patch.object(setup, "proc_cmdline",
-                                   return_value=b"python3\0broker.py"), \
+            with mock.patch.object(
+                    setup, "proc_cmdline",
+                    return_value=(b"python3\0broker.py\0--pid-file\0"
+                                  b"/run/horcrux-ucov-broker.pid")), \
                     mock.patch.object(setup.os, "kill"):
                 self.assertEqual(setup.broker_pid(pidfile), 123)
+
+    def test_broker_pids_scans_proc_for_helper(self):
+        cmdlines = {
+            100: b"python3\0/home/x/native/ucov/broker.py\0--pid-file\0/x",
+            101: b"python3\0other.py",
+        }
+        with mock.patch.object(setup.os, "listdir",
+                               return_value=["100", "101", "self"]), \
+                mock.patch.object(setup, "proc_cmdline",
+                                  side_effect=lambda pid: cmdlines[pid]), \
+                mock.patch.object(setup.os, "kill"):
+            self.assertEqual(setup.broker_pids(), [100])
+
+    def test_start_broker_rejects_multiple_brokers(self):
+        with mock.patch.object(setup, "broker_pids",
+                               return_value=[100, 101]), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.start_broker()
 
     def test_load_pool_rejects_short_server_list(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -333,6 +369,14 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
         self.assertEqual([mock.call(mount) for mount in mounts],
                          trigger.call_args_list)
 
+    def test_trigger_fuse_request_calls_statvfs_and_stat(self):
+        with mock.patch.object(setup.os, "statvfs", create=True) as statvfs, \
+                mock.patch.object(setup.os, "stat") as stat, \
+                mock.patch.object(setup, "log"):
+            setup.trigger_fuse_request("/mnt/gfsA")
+        statvfs.assert_called_once_with("/mnt/gfsA")
+        stat.assert_called_once_with("/mnt/gfsA")
+
     def test_check_fuse_fifos_retries_until_sixteen_areas(self):
         fifos = [
             "/root/shmID-tid-A", "/root/shmID-tid-B",
@@ -373,6 +417,34 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 mock.patch.object(setup, "trigger_fuse_request"), \
                 mock.patch.object(setup, "log"):
             setup.check_fuse_fifos(mounts, fifos, timeout=0.0)
+
+    def test_check_fuse_fifos_checks_expected_shms(self):
+        fifos = [
+            "/root/shmID-tid-A", "/root/shmID-tid-B",
+            "/root/shmID-tid-C",
+        ]
+        mounts = ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"]
+        mapping = {fifo: [idx + 100] for idx, fifo in enumerate(fifos)}
+        maps = "\n".join("SYSV%02d" % i for i in range(16)) + "\n"
+        env = [b"UCOV_ROLE=client", b"UCOV_SPEC_SHMS=10,11"]
+        with mock.patch.object(
+                setup, "fuse_processes_by_fifo", return_value=mapping), \
+                mock.patch.object(setup, "proc_environ", return_value=env), \
+                mock.patch.object(setup, "proc_maps", return_value=maps), \
+                mock.patch.object(setup, "trigger_fuse_request"), \
+                mock.patch.object(setup, "log"):
+            setup.check_fuse_fifos(mounts, fifos, timeout=0.0,
+                                   expected_shms="10,11")
+
+        with mock.patch.object(
+                setup, "fuse_processes_by_fifo", return_value=mapping), \
+                mock.patch.object(setup, "proc_environ", return_value=env), \
+                mock.patch.object(setup, "proc_maps", return_value=maps), \
+                mock.patch.object(setup, "trigger_fuse_request"), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.check_fuse_fifos(mounts, fifos, timeout=0.0,
+                                       expected_shms="10,12")
 
     def test_validate_volume_requires_replica_3(self):
         good = "\n".join([

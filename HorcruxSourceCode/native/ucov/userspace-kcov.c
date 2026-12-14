@@ -225,7 +225,7 @@ static const char *ucov_spec_fifo(void)
  * timing: a FIFO is a pipe, and its buffered data is discarded when all
  * open descriptors are closed.  Keep the FIFO path as a compatibility
  * fallback for older launchers. */
-static int ucov_attach_spec_shms(void)
+static notrace int ucov_attach_spec_shms(void)
 {
 	const char *env = getenv("UCOV_SPEC_SHMS");
 	char *copy = NULL, *token = NULL, *saveptr = NULL;
