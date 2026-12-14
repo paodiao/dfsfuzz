@@ -1223,12 +1223,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="deprecated; recovery counters are used")
     parser.add_argument("--continue-on-bug", action="store_true",
                         help="deprecated; recovery is enabled by default")
-    parser.add_argument("--recover-on-bug", action=argparse.BooleanOptionalAction,
-                        default=True)
-    parser.add_argument("--recover-on-asan", action=argparse.BooleanOptionalAction,
-                        default=True)
-    parser.add_argument("--recover-on-timeout", action=argparse.BooleanOptionalAction,
-                        default=True)
+    # argparse.BooleanOptionalAction exists only in Python 3.9+, while the
+    # GlusterFS VM may still provide Python 3.8.  Spell out each
+    # --flag/--no-flag pair explicitly so both generations behave alike.
+    parser.add_argument("--recover-on-bug", dest="recover_on_bug",
+                        action="store_true", default=True)
+    parser.add_argument("--no-recover-on-bug", dest="recover_on_bug",
+                        action="store_false", help=argparse.SUPPRESS)
+    parser.add_argument("--recover-on-asan", dest="recover_on_asan",
+                        action="store_true", default=True)
+    parser.add_argument("--no-recover-on-asan", dest="recover_on_asan",
+                        action="store_false", help=argparse.SUPPRESS)
+    parser.add_argument("--recover-on-timeout", dest="recover_on_timeout",
+                        action="store_true", default=True)
+    parser.add_argument("--no-recover-on-timeout", dest="recover_on_timeout",
+                        action="store_false", help=argparse.SUPPRESS)
     parser.add_argument("--recover-reset-ucov",
                         choices=("never", "on-ucov-failure", "always"),
                         default="on-ucov-failure")
