@@ -2468,8 +2468,7 @@ def _startup_continue_dirty(baseline_dirty, startup_error):
     return bool(baseline_dirty and startup_error is None)
 
 
-def _write_stop_marker(path: str, payload: dict) -> None:
-    """Atomically write the campaign recovery marker before exiting."""
+def _atomic_write_json(path: str, payload: dict) -> None:
     if not path:
         return
     parent = os.path.dirname(path)
@@ -2489,6 +2488,19 @@ def _write_stop_marker(path: str, payload: dict) -> None:
         except OSError:
             pass
         raise
+
+
+def _write_stop_marker(path: str, payload: dict) -> None:
+    """Atomically write the campaign recovery marker before exiting."""
+    _atomic_write_json(path, payload)
+
+
+def _write_started_marker(run_dir: str) -> None:
+    """Record that the startup consistency check allowed fuzzing to start."""
+    _atomic_write_json(
+        os.path.join(run_dir, "fuzzer_started.json"),
+        {"pid": os.getpid(), "started_at": time.time()},
+    )
 
 
 class MetaDataVariant:
@@ -2962,6 +2974,12 @@ def run_fuzzing(config):
         config.resume_feedback)
     diag_file = _open_run_csv(
         diag_path, "iteration,message\n", config.resume_feedback)
+
+    if not guidance_save_error:
+        try:
+            _write_started_marker(config.run_dir)
+        except Exception as exc:
+            driver_log.warning("could not write started marker: %s" % exc)
 
     try:
         while True:

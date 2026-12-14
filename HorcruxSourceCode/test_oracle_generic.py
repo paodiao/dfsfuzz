@@ -22,7 +22,7 @@ from commands import (Ano, Command, Relation, configure_commands, get_commands)
 from commands_map import CommandMap
 from config import Config, parse_args, resolve_executable
 from dfsFuzzer import (Eris, _startup_continue_dirty, _write_aborted_row,
-                       _write_stop_marker,
+                       _write_started_marker, _write_stop_marker,
                        hmdfs_same_dir_rename_target, remap_path, select_para,
                        select_para_under_guidance, should_update_guidance,
                        startup_oracle_settings,
@@ -123,6 +123,16 @@ class CampaignMarkerConfigTest(unittest.TestCase):
                 payload = json.load(handle)
             self.assertEqual(payload["reason"], "bug")
             self.assertEqual(payload["bug_id"], "bug_1")
+
+    def test_started_marker(self):
+        with tempfile.TemporaryDirectory() as out:
+            _write_started_marker(out)
+            marker = os.path.join(out, "fuzzer_started.json")
+            self.assertTrue(os.path.isfile(marker))
+            with open(marker, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            self.assertIn("pid", payload)
+            self.assertIn("started_at", payload)
 
 
 class StartupDirtyBaselineTest(unittest.TestCase):
