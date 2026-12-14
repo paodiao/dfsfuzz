@@ -14,6 +14,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <limits.h>
 
 #include "userspace-kcov.h"
 
@@ -219,6 +220,69 @@ static const char *ucov_spec_fifo(void)
 	return (path && *path) ? path : FIFONAME3;
 }
 
+/* Preferred client hand-off: the setup passes the 16 spec shmids
+ * directly in the environment.  This avoids depending on FIFO reader
+ * timing: a FIFO is a pipe, and its buffered data is discarded when all
+ * open descriptors are closed.  Keep the FIFO path as a compatibility
+ * fallback for older launchers. */
+static int ucov_attach_spec_shms(void)
+{
+	const char *env = getenv("UCOV_SPEC_SHMS");
+	char *copy = NULL, *token = NULL, *saveptr = NULL;
+	unsigned long *areas[kMaxThreads] = {0};
+	int count = 0, ok = 0;
+
+	if (!env || !*env)
+		return 0;
+
+	copy = strdup(env);
+	if (!copy)
+		return 0;
+
+	for (token = strtok_r(copy, ",", &saveptr); token != NULL;
+	     token = strtok_r(NULL, ",", &saveptr)) {
+		char *end = NULL;
+		long shmid;
+		void *area;
+
+		if (count >= kMaxThreads)
+			goto out;
+		errno = 0;
+		shmid = strtol(token, &end, 10);
+		if (errno != 0 || end == token || *end != '\0' ||
+		    shmid < 0 || shmid > INT_MAX)
+			goto out;
+		area = shmat((int)shmid, NULL, 0);
+		if (area == (void *)-1) {
+			fprintf(stderr,
+				"ucov: shmat %ld from UCOV_SPEC_SHMS failed: %s\n",
+				shmid, strerror(errno));
+			goto out;
+		}
+		areas[count++] = area;
+	}
+
+	if (count != kMaxThreads) {
+		fprintf(stderr, "ucov: UCOV_SPEC_SHMS has %d shmids, expected %d\n",
+			count, kMaxThreads);
+		goto out;
+	}
+
+	for (int i = 0; i < kMaxThreads; i++)
+		spec_areas[i] = areas[i];
+	ok = 1;
+
+out:
+	if (!ok) {
+		for (int i = 0; i < count; i++) {
+			if (areas[i])
+				shmdt(areas[i]);
+		}
+	}
+	free(copy);
+	return ok;
+}
+
 void notrace __ucov_start(unsigned int req_pid) {
 
 	if (!req_pid) return;
@@ -232,33 +296,36 @@ void notrace __ucov_start(unsigned int req_pid) {
 	//retrieve shared memory
 	uint8_t init = 1, non_init = 0, cnt = 0;
 	if (!spec_areas_init && atomic_compare_exchange_strong(&spec_areas_init, &non_init, init)) {
-		int tmp_shmid, ret, read_any = 0;
-		const char *fifo = ucov_spec_fifo();
-		int fd = open(fifo, O_RDONLY | O_NONBLOCK);
-		if (fd == -1) {
-			fprintf(stderr, "ucov: open spec fifo %s failed: %s\n",
-				fifo, strerror(errno));
-			return;
-		}
-		while (cnt < kMaxThreads) {
-			ret = read(fd, &tmp_shmid, sizeof(tmp_shmid));
-			if (ret != sizeof(tmp_shmid))
-				break;
-			read_any = 1;
-			unsigned long *tmp_area = shmat(tmp_shmid, NULL, 0);
-			if (tmp_area == (unsigned long *)-1) {
-				fprintf(stderr, "ucov: shmat %d failed: %s\n",
-					tmp_shmid, strerror(errno));
-				continue;
+		if (!ucov_attach_spec_shms()) {
+			int tmp_shmid, ret, read_any = 0;
+			const char *fifo = ucov_spec_fifo();
+			int fd = open(fifo, O_RDONLY | O_NONBLOCK);
+			if (fd == -1) {
+				fprintf(stderr, "ucov: open spec fifo %s failed: %s\n",
+					fifo, strerror(errno));
+				spec_areas_init = 0;
+				return;
 			}
-			spec_areas[cnt++] = tmp_area;
+			while (cnt < kMaxThreads) {
+				ret = read(fd, &tmp_shmid, sizeof(tmp_shmid));
+				if (ret != sizeof(tmp_shmid))
+					break;
+				read_any = 1;
+				unsigned long *tmp_area = shmat(tmp_shmid, NULL, 0);
+				if (tmp_area == (unsigned long *)-1) {
+					fprintf(stderr, "ucov: shmat %d failed: %s\n",
+						tmp_shmid, strerror(errno));
+					continue;
+				}
+				spec_areas[cnt++] = tmp_area;
+			}
+			close(fd);
+			/* A transiently empty FIFO should be retried on the next
+			 * request; a non-empty FIFO with invalid entries stays
+			 * latched to avoid logging on every request. */
+			if (!read_any)
+				spec_areas_init = 0;
 		}
-		close(fd);
-		/* A transiently empty FIFO should be retried on the next
-		 * request; a non-empty FIFO with invalid entries stays
-		 * latched to avoid logging on every request. */
-		if (!read_any)
-			spec_areas_init = 0;
 	}
     dst_spec_area = search_area(req_pid);
 	if (!dst_spec_area) return;

@@ -1,3 +1,4 @@
+import json
 import os
 import posixpath
 import sys
@@ -147,6 +148,63 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
             any("glustershd 101" in message and "libucov" in message
                 for message in messages))
 
+    def test_check_server_areas_accepts_one_brick_with_sysv(self):
+        maps = {200: "SYSV\n", 201: "libucov\n", 202: "libucov\n"}
+        with mock.patch.object(setup, "brick_pids",
+                               return_value=[200, 201, 202]), \
+                mock.patch.object(setup, "proc_maps",
+                                  side_effect=lambda pid: maps[pid]), \
+                mock.patch.object(setup, "log"):
+            setup.check_server_areas("horcrux-test-volume", timeout=0.0)
+
+    def test_check_server_areas_rejects_all_zero(self):
+        with mock.patch.object(setup, "brick_pids",
+                               return_value=[200, 201, 202]), \
+                mock.patch.object(setup, "proc_maps",
+                                  return_value="libucov\n"), \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup.check_server_areas("horcrux-test-volume", timeout=0.0)
+
+    def test_client_shms_joins_pool_client_ids(self):
+        pool = {"client": list(range(10, 26))}
+        self.assertEqual(setup.client_shms(pool),
+                         ",".join(str(value) for value in range(10, 26)))
+
+    def test_broker_pid_rejects_stale_pidfile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = os.path.join(tmp, "broker.pid")
+            with open(pidfile, "w", encoding="ascii") as handle:
+                handle.write("123\n")
+            with mock.patch.object(setup, "proc_cmdline",
+                                   return_value=b"python3\0other.py"), \
+                    mock.patch.object(setup.os, "kill"):
+                self.assertIsNone(setup.broker_pid(pidfile))
+
+    def test_broker_pid_accepts_live_helper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = os.path.join(tmp, "broker.pid")
+            with open(pidfile, "w", encoding="ascii") as handle:
+                handle.write("123\n")
+            with mock.patch.object(setup, "proc_cmdline",
+                                   return_value=b"python3\0broker.py"), \
+                    mock.patch.object(setup.os, "kill"):
+                self.assertEqual(setup.broker_pid(pidfile), 123)
+
+    def test_load_pool_rejects_short_server_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "pool.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "server": [1, 2, 3],
+                    "client": list(range(16)),
+                    "spec_fifos": list(setup.DEFAULT_FIFOS),
+                }, handle)
+            with mock.patch.object(setup, "POOL_FILE", path), \
+                    mock.patch.object(setup, "log"):
+                with self.assertRaises(SystemExit):
+                    setup.load_pool()
+
     def test_parse_args_normalizes_mount_paths(self):
         args = setup.parse_args([
             "--dry-run",
@@ -162,6 +220,16 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
         self.assertEqual(
             setup.fuzzer_mounts(mounts, "test_dfs_fuzzer"),
             [posixpath.join(mount, "test_dfs_fuzzer") for mount in mounts])
+
+    def test_mount_one_passes_spec_shms(self):
+        with mock.patch.object(setup, "prepare_mountpoint"), \
+                mock.patch.object(setup, "run") as run:
+            setup.mount_one("192.168.0.59", "vol", "/mnt/gfsA",
+                            "/root/shmID-tid-A", "10,11,12")
+        command = run.call_args.args[0]
+        self.assertIn("UCOV_SPEC_SHMS=10,11,12", command)
+        self.assertIn("UCOV_SPEC_FIFO=/root/shmID-tid-A", command)
+        self.assertNotIn("UCOV_ROLE=server", command)
 
     def test_dry_run_prints_fuzzer_top_mounts(self):
         args = mock.Mock()
@@ -223,8 +291,9 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 mock.patch.object(setup, "proc_environ",
                                   return_value=[b"UCOV_ROLE=client"]), \
                 mock.patch.object(setup, "proc_maps", return_value=maps), \
+                mock.patch.object(setup, "trigger_fuse_request"), \
                 mock.patch.object(setup, "log"):
-            setup.check_fuse_fifos(mounts, fifos)
+            setup.check_fuse_fifos(mounts, fifos, timeout=0.0)
 
         with mock.patch.object(
                 setup, "fuse_processes_by_fifo", return_value=mapping), \
@@ -232,16 +301,78 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                                   return_value=[b"UCOV_ROLE=client"]), \
                 mock.patch.object(setup, "proc_maps",
                                   return_value="SYSV\n"), \
+                mock.patch.object(setup, "trigger_fuse_request"), \
                 mock.patch.object(setup, "log"):
             with self.assertRaises(SystemExit):
-                setup.check_fuse_fifos(mounts, fifos)
+                setup.check_fuse_fifos(mounts, fifos, timeout=0.0)
 
         with mock.patch.object(
                 setup, "fuse_processes_by_fifo",
                 return_value={fifos[0]: [100]}), \
+                mock.patch.object(setup, "trigger_fuse_request"), \
                 mock.patch.object(setup, "log"):
             with self.assertRaises(SystemExit):
-                setup.check_fuse_fifos(mounts, fifos)
+                setup.check_fuse_fifos(mounts, fifos, timeout=0.0)
+
+    def test_check_fuse_fifos_warms_up_each_mount(self):
+        fifos = [
+            "/root/shmID-tid-A", "/root/shmID-tid-B",
+            "/root/shmID-tid-C",
+        ]
+        mounts = ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"]
+        mapping = {fifo: [idx + 100] for idx, fifo in enumerate(fifos)}
+        maps = "\n".join("SYSV%02d" % i for i in range(16)) + "\n"
+        with mock.patch.object(
+                setup, "fuse_processes_by_fifo", return_value=mapping), \
+                mock.patch.object(setup, "proc_environ",
+                                  return_value=[b"UCOV_ROLE=client"]), \
+                mock.patch.object(setup, "proc_maps", return_value=maps), \
+                mock.patch.object(setup, "trigger_fuse_request") as trigger, \
+                mock.patch.object(setup, "log"):
+            setup.check_fuse_fifos(mounts, fifos, timeout=0.0)
+        self.assertEqual([mock.call(mount) for mount in mounts],
+                         trigger.call_args_list)
+
+    def test_check_fuse_fifos_retries_until_sixteen_areas(self):
+        fifos = [
+            "/root/shmID-tid-A", "/root/shmID-tid-B",
+            "/root/shmID-tid-C",
+        ]
+        mounts = ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"]
+        mapping = {fifo: [idx + 100] for idx, fifo in enumerate(fifos)}
+        maps = "\n".join("SYSV%02d" % i for i in range(16)) + "\n"
+        with mock.patch.object(
+                setup, "fuse_processes_by_fifo", return_value=mapping), \
+                mock.patch.object(setup, "proc_environ",
+                                  return_value=[b"UCOV_ROLE=client"]), \
+                mock.patch.object(setup, "proc_maps",
+                                  side_effect=["", maps, maps, maps]), \
+                mock.patch.object(setup, "trigger_fuse_request"), \
+                mock.patch.object(setup.time, "sleep"), \
+                mock.patch.object(setup, "log"):
+            setup.check_fuse_fifos(mounts, fifos, timeout=1.0)
+
+    def test_check_fuse_fifos_accepts_daemon_with_helper_zero(self):
+        fifos = [
+            "/root/shmID-tid-A", "/root/shmID-tid-B",
+            "/root/shmID-tid-C",
+        ]
+        mounts = ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"]
+        mapping = {fifo: [100, 101] for fifo in fifos}
+        maps = "\n".join("SYSV%02d" % i for i in range(16)) + "\n"
+
+        def maps_for(pid):
+            return maps if pid == 101 else "SYSV\n"
+
+        with mock.patch.object(
+                setup, "fuse_processes_by_fifo", return_value=mapping), \
+                mock.patch.object(setup, "proc_environ",
+                                  return_value=[b"UCOV_ROLE=client"]), \
+                mock.patch.object(setup, "proc_maps",
+                                  side_effect=maps_for), \
+                mock.patch.object(setup, "trigger_fuse_request"), \
+                mock.patch.object(setup, "log"):
+            setup.check_fuse_fifos(mounts, fifos, timeout=0.0)
 
     def test_validate_volume_requires_replica_3(self):
         good = "\n".join([
@@ -386,15 +517,19 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
         self.assertIsNone(
             setup.ldd_libucov_path("libc.so.6 => /lib/libc.so.6\n"))
 
-    def test_libucov_missing_markers_requires_both(self):
+    def test_libucov_missing_markers_requires_all(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "libucov.so")
             with open(path, "wb") as handle:
                 handle.write(b"UCOV_ROLE")
             self.assertEqual(setup.libucov_missing_markers(path),
-                             ["UCOV_SPEC_FIFO"])
+                             ["UCOV_SPEC_FIFO", "UCOV_SPEC_SHMS"])
             with open(path, "ab") as handle:
                 handle.write(b"\0UCOV_SPEC_FIFO")
+            self.assertEqual(setup.libucov_missing_markers(path),
+                             ["UCOV_SPEC_SHMS"])
+            with open(path, "ab") as handle:
+                handle.write(b"\0UCOV_SPEC_SHMS")
             self.assertEqual(setup.libucov_missing_markers(path), [])
 
     def test_check_ucov_binaries_accepts_horcrux_runtime(self):
@@ -535,10 +670,23 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 mock.patch.object(setup, "validate_volume"))
             stack.enter_context(
                 mock.patch.object(setup, "ensure_volume_started"))
-            stack.enter_context(mock.patch.object(setup, "check_pool"))
+            pool = {
+                "client": list(range(16)),
+                "server": list(range(210)),
+                "spec_fifos": list(args.fifos),
+            }
+            stack.enter_context(
+                mock.patch.object(setup, "check_pool", return_value=pool))
             stack.enter_context(
                 mock.patch.object(setup, "check_server_ucov"))
-            stack.enter_context(mock.patch.object(setup, "mount_one"))
+            stack.enter_context(
+                mock.patch.object(setup, "stop_broker"))
+            stack.enter_context(
+                mock.patch.object(setup, "start_broker", return_value=123))
+            stack.enter_context(
+                mock.patch.object(setup, "check_server_areas"))
+            stack.enter_context(
+                mock.patch.object(setup, "mount_one"))
             stack.enter_context(mock.patch.object(setup, "verify_mounts"))
             stack.enter_context(
                 mock.patch.object(setup, "check_fuse_fifos"))

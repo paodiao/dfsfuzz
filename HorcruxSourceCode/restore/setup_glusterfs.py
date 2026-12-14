@@ -3,8 +3,7 @@
 
 This script prepares the three FUSE mounts used by the fuzzer.  It is not
 part of the per-round restore path: normal restore only clears and rsyncs
-the first TOP, and must never remount the clients (a remount consumes the
-ucov spec FIFOs and requires a fresh bootstrap).
+the first TOP, and must never remount the clients.
 
 Run it as root on the GlusterFS VM.  The volume and its bricks are expected
 to exist already; this script does not create or delete a volume.
@@ -18,6 +17,7 @@ import os
 import posixpath
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -33,11 +33,15 @@ DEFAULT_FIFOS = [
 ]
 DEFAULT_BASELINE = "/home/baseline/glusterfs"
 DEFAULT_TOP_NAME = "test_dfs_fuzzer"
+SERVER_AREAS = 210
+CLIENT_AREAS = 16
 POOL_FILE = "/root/horcrux-ucov-pool.json"
 AREAS_FIFO = "/root/areas"
 COLLECT_FIFO = "/root/areas-collect"
+BROKER_PID_FILE = "/run/horcrux-ucov-broker.pid"
+BROKER_LOG_FILE = "/var/log/horcrux-ucov-broker.log"
 GLUSTER_FSTYPES = ("fuse.glusterfs", "glusterfs")
-LIBUCOV_MARKERS = ("UCOV_ROLE", "UCOV_SPEC_FIFO")
+LIBUCOV_MARKERS = ("UCOV_ROLE", "UCOV_SPEC_FIFO", "UCOV_SPEC_SHMS")
 
 
 def log(message: str) -> None:
@@ -139,7 +143,26 @@ def fuzzer_mounts(mounts: list[str], top_name: str) -> list[str]:
     return [posixpath.join(mount, top_name) for mount in mounts]
 
 
-def check_pool(fifos: list[str]) -> None:
+def _pool_ids(pool: dict, key: str, expected: int) -> list[int]:
+    raw = pool.get(key)
+    if not isinstance(raw, list) or len(raw) != expected:
+        die("ucov pool %s list must contain %d ids: %s" %
+            (key, expected, POOL_FILE))
+    ids: list[int] = []
+    for item in raw:
+        try:
+            value = int(item)
+        except (TypeError, ValueError):
+            die("ucov pool %s list contains a non-integer: %r" % (key, item))
+        if value < 0:
+            die("ucov pool %s list contains a negative id: %d" % (key, value))
+        ids.append(value)
+    if len(set(ids)) != expected:
+        die("ucov pool %s list contains duplicate ids: %s" % (key, POOL_FILE))
+    return ids
+
+
+def load_pool(fifos: list[str] | None = None) -> dict:
     if not os.path.isfile(POOL_FILE):
         die("ucov pool not found: %s; run native/ucov/bootstrap.py first" %
             POOL_FILE)
@@ -148,14 +171,29 @@ def check_pool(fifos: list[str]) -> None:
             pool = json.load(handle)
     except (OSError, ValueError) as exc:
         die("cannot read ucov pool %s: %s" % (POOL_FILE, exc))
+    if not isinstance(pool, dict):
+        die("ucov pool is not a JSON object: %s" % POOL_FILE)
     stored = pool.get("spec_fifos")
     if not isinstance(stored, list):
         die("ucov pool has no spec_fifos list: %s" % POOL_FILE)
-    stored_norm = [posixpath.normpath(str(path)) for path in stored]
-    fifo_norm = [posixpath.normpath(path) for path in fifos]
-    if stored_norm != fifo_norm:
-        die("--fifos do not match the bootstrap pool: pool=%s requested=%s" %
-            (stored_norm, fifo_norm))
+    if fifos is not None:
+        stored_norm = [posixpath.normpath(str(path)) for path in stored]
+        fifo_norm = [posixpath.normpath(path) for path in fifos]
+        if stored_norm != fifo_norm:
+            die("--fifos do not match the bootstrap pool: pool=%s requested=%s"
+                % (stored_norm, fifo_norm))
+    _pool_ids(pool, "server", SERVER_AREAS)
+    _pool_ids(pool, "client", CLIENT_AREAS)
+    return pool
+
+
+def client_shms(pool: dict) -> str:
+    return ",".join(str(shmid)
+                    for shmid in _pool_ids(pool, "client", CLIENT_AREAS))
+
+
+def check_pool(fifos: list[str]) -> dict:
+    pool = load_pool(fifos)
     for path in [AREAS_FIFO, COLLECT_FIFO] + list(fifos):
         try:
             mode = os.stat(path).st_mode
@@ -163,6 +201,7 @@ def check_pool(fifos: list[str]) -> None:
             die("ucov FIFO missing: %s (%s)" % (path, exc))
         if not stat.S_ISFIFO(mode):
             die("ucov path is not a FIFO: %s" % path)
+    return pool
 
 
 def ldd_libucov_path(output: str) -> str | None:
@@ -196,7 +235,8 @@ def check_ucov_binaries() -> None:
     bricks mapped some file named libucov.  The EIFuzz-original library also
     passes that check but ignores ``UCOV_ROLE``/``UCOV_SPEC_FIFO``.  Resolve
     the library used by the FUSE and brick binaries first, and require the
-    Horcrux markers before unmounting or stopping glusterd.
+    Horcrux markers (including ``UCOV_SPEC_SHMS``) before unmounting or
+    stopping glusterd.
     """
     require_command("ldd")
     resolved: dict[str, str] = {}
@@ -333,6 +373,127 @@ def stop_leftover_glusterfsd(wait_timeout: float = 30.0,
 
 def fuzzer_running() -> bool:
     return bool(capture(["pgrep", "-f", "dfsFuzzer.py"]))
+
+
+def broker_path() -> str:
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "native", "ucov", "broker.py")
+
+
+def proc_cmdline(pid: int) -> bytes:
+    with open("/proc/%d/cmdline" % pid, "rb") as handle:
+        return handle.read()
+
+
+def broker_pid(pid_file: str = BROKER_PID_FILE) -> int | None:
+    try:
+        with open(pid_file, "r", encoding="ascii") as handle:
+            pid = int(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        if b"broker.py" not in proc_cmdline(pid):
+            return None
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    return pid
+
+
+def tail_file(path: str, lines: int = 20) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            content = handle.readlines()
+    except OSError:
+        return ""
+    return "".join(content[-lines:]).strip()
+
+
+def stop_broker(pid_file: str = BROKER_PID_FILE) -> None:
+    pid = broker_pid(pid_file)
+    if not pid:
+        try:
+            os.unlink(pid_file)
+        except FileNotFoundError:
+            pass
+        return
+    log("stopping ucov broker %d" % pid)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if broker_pid(pid_file) != pid:
+            return
+        time.sleep(0.1)
+    log("warning: ucov broker %d did not stop; sending KILL" % pid)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    time.sleep(0.2)
+    try:
+        os.unlink(pid_file)
+    except FileNotFoundError:
+        pass
+
+
+def start_broker(pid_file: str = BROKER_PID_FILE) -> int:
+    pid = broker_pid(pid_file)
+    if pid:
+        log("ucov broker already running: pid %d" % pid)
+        return pid
+    broker = broker_path()
+    if not os.path.isfile(broker):
+        die("ucov broker helper not found: %s" % broker)
+    try:
+        os.unlink(pid_file)
+    except FileNotFoundError:
+        pass
+    log("+ start ucov broker %s" % broker)
+    try:
+        log_handle = open(BROKER_LOG_FILE, "ab", buffering=0)
+    except OSError as exc:
+        die("cannot open ucov broker log %s: %s" % (BROKER_LOG_FILE, exc))
+    try:
+        process = subprocess.Popen(
+            [sys.executable, broker,
+             "--pool-file", POOL_FILE,
+             "--areas-fifo", AREAS_FIFO,
+             "--collect-fifo", COLLECT_FIFO,
+             "--pid-file", pid_file],
+            stdout=log_handle, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, close_fds=True,
+            start_new_session=True)
+    except OSError as exc:
+        die("cannot start ucov broker: %s" % exc)
+    finally:
+        log_handle.close()
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        pid = broker_pid(pid_file)
+        if pid:
+            log("ucov broker started: pid %d" % pid)
+            return pid
+        if process.poll() is not None:
+            detail = tail_file(BROKER_LOG_FILE)
+            die("ucov broker exited with status %s%s" %
+                (process.returncode, (": " + detail) if detail else ""))
+        time.sleep(0.05)
+    die("ucov broker did not become ready; see %s" % BROKER_LOG_FILE)
+
+
+def ensure_broker(pid_file: str = BROKER_PID_FILE) -> int:
+    pid = broker_pid(pid_file)
+    if pid:
+        return pid
+    log("warning: ucov broker is not running; starting it now")
+    return start_broker(pid_file)
 
 
 def prepare_mountpoint(mount: str) -> None:
@@ -521,10 +682,47 @@ def check_server_ucov(volume: str) -> None:
                 "shd server coverage will be empty" % pid)
 
 
-def mount_one(server: str, volume: str, mount: str, fifo: str) -> None:
+def check_server_areas(volume: str, timeout: float = 10.0) -> None:
+    """Wait until at least one brick thread has attached a server area.
+
+    The broker seeds ``/root/areas`` before glusterd starts, so a brick
+    that has served an instrumented request should have a ``SYSV`` mapping.
+    A zero count means the broker did not seed the FIFO, the brick is the
+    wrong binary, or the brick never read an area.
+    """
+    deadline = time.monotonic() + timeout
+    last: dict[int, int] = {}
+    while True:
+        bricks = sorted(set(brick_pids(volume)))
+        if len(bricks) == 3:
+            for pid in bricks:
+                try:
+                    maps = proc_maps(pid)
+                except OSError:
+                    continue
+                last[pid] = sum(1 for line in maps.splitlines()
+                                if "SYSV" in line)
+            if any(count > 0 for count in last.values()):
+                log("server ucov ok: " + ", ".join(
+                    "%d=%d areas" % (pid, count)
+                    for pid, count in sorted(last.items())))
+                return
+        if time.monotonic() >= deadline:
+            detail = ", ".join("%d=%d" % (pid, count)
+                               for pid, count in sorted(last.items()))
+            die("server ucov areas are empty (%s); ensure the ucov broker "
+                "is running and rerun --rebootstrap" %
+                (detail or "no brick maps"))
+        time.sleep(0.2)
+
+
+def mount_one(server: str, volume: str, mount: str, fifo: str,
+              shms: str = "") -> None:
     prepare_mountpoint(mount)
-    run([
-        "env", "-u", "UCOV_ROLE", "UCOV_SPEC_FIFO=%s" % fifo,
+    env_args = ["env", "-u", "UCOV_ROLE", "UCOV_SPEC_FIFO=%s" % fifo]
+    if shms:
+        env_args.append("UCOV_SPEC_SHMS=%s" % shms)
+    run(env_args + [
         "mount", "-t", "glusterfs",
         "-o", "attribute-timeout=0,entry-timeout=0",
         "%s:%s" % (server, volume), mount,
@@ -558,7 +756,8 @@ def verify_mounts(mounts: list[str], volume: str) -> None:
         log("mount ok: %s source=%s options=%s" %
             (mount, info["source"], info["options"]))
         log("verify FUSE FIFO for %s: "
-            "tr '\\0' '\\n' < /proc/<fuse-pid>/environ | grep UCOV_SPEC_FIFO"
+            "tr '\\0' '\\n' < /proc/<fuse-pid>/environ | "
+            "grep -E 'UCOV_SPEC_FIFO|UCOV_SPEC_SHMS'"
             % mount)
 
 
@@ -607,32 +806,69 @@ def fuse_processes_by_fifo() -> dict[str, list[int]]:
     return result
 
 
-def check_fuse_fifos(mounts: list[str], fifos: list[str]) -> None:
-    by_fifo = fuse_processes_by_fifo()
+def trigger_fuse_request(mount: str) -> None:
+    """Touch the mount so fuse_dispatch runs at least once.
+
+    libucov attaches the client areas lazily, when the first FUSE request
+    reaches the daemon.  A fresh mount therefore has zero SYSV mappings
+    until someone stats or lists the mountpoint.
+    """
+    last_error = None
+    for action in (getattr(os, "statvfs", None), os.stat):
+        if action is None:
+            continue
+        try:
+            action(mount)
+            return
+        except OSError as exc:
+            last_error = exc
+    log("warning: cannot trigger a FUSE request for %s: %s" %
+        (mount, last_error))
+
+
+def check_fuse_fifos(mounts: list[str], fifos: list[str],
+                     timeout: float = 5.0) -> None:
     for mount, fifo in zip(mounts, fifos):
-        pids = by_fifo.get(fifo)
-        if not pids:
-            die("no FUSE client process found with UCOV_SPEC_FIFO=%s "
-                "for %s" % (fifo, mount))
-        checked = 0
-        for pid in pids:
-            try:
-                environ = proc_environ(pid)
-                maps = proc_maps(pid)
-            except OSError:
-                continue
-            if b"UCOV_ROLE=server" in environ:
-                die("FUSE process %d for %s must not have "
-                    "UCOV_ROLE=server" % (pid, mount))
-            count = sum(1 for line in maps.splitlines() if "SYSV" in line)
-            if count != 16:
-                die("FUSE process %d for %s has %d ucov SYSV client "
-                    "areas, expected 16" % (pid, mount, count))
-            checked += 1
-        if not checked:
-            die("cannot inspect any FUSE client process for %s" % mount)
-        log("FUSE fifo ok: %s -> %s (pid %s)" %
-            (mount, fifo, ",".join(str(pid) for pid in pids)))
+        deadline = time.monotonic() + timeout
+        last: dict[int, tuple[int, bool]] = {}
+        while True:
+            trigger_fuse_request(mount)
+            by_fifo = fuse_processes_by_fifo()
+            pids = by_fifo.get(fifo, [])
+            last = {}
+            ok = False
+            for pid in pids:
+                try:
+                    environ = proc_environ(pid)
+                    maps = proc_maps(pid)
+                except OSError:
+                    continue
+                if b"UCOV_ROLE=server" in environ:
+                    die("FUSE process %d for %s must not have "
+                        "UCOV_ROLE=server" % (pid, mount))
+                count = sum(1 for line in maps.splitlines() if "SYSV" in line)
+                has_lib = "libucov" in maps
+                last[pid] = (count, has_lib)
+                if count == 16:
+                    ok = True
+            if ok:
+                log("FUSE fifo ok: %s -> %s (pid %s)" %
+                    (mount, fifo,
+                     ",".join(str(pid) for pid, (count, _) in last.items()
+                              if count == 16)))
+                break
+            if time.monotonic() >= deadline:
+                if not pids:
+                    die("no FUSE client process found with "
+                        "UCOV_SPEC_FIFO=%s for %s" % (fifo, mount))
+                detail = ", ".join(
+                    "%d SYSV=%d libucov=%s" %
+                    (pid, count, "yes" if has_lib else "no")
+                    for pid, (count, has_lib) in sorted(last.items()))
+                die("FUSE client for %s (FIFO=%s) has no process with 16 "
+                    "ucov client areas after %.1fs: %s" %
+                    (mount, fifo, timeout, detail or "no inspectable pid"))
+            time.sleep(0.1)
 
 
 def count_tree(path: str) -> tuple[int, int]:
@@ -764,13 +1000,16 @@ def dry_run_plan(args: argparse.Namespace) -> None:
         " ".join(fuzzer_mounts(args.mounts, args.top_name)))
     if args.rebootstrap:
         log("dry-run: would require glusterfs/glusterfsd to resolve a "
-            "Horcrux libucov (UCOV_ROLE/UCOV_SPEC_FIFO) before teardown")
-        log("dry-run: would unmount A/B/C, stop glusterd, run bootstrap.py%s, "
-            "start glusterd, start volume, then mount" %
+            "Horcrux libucov (UCOV_ROLE/UCOV_SPEC_FIFO/UCOV_SPEC_SHMS) "
+            "before teardown")
+        log("dry-run: would unmount A/B/C, stop glusterd, stop the ucov "
+            "broker, run bootstrap.py%s, start the broker, start "
+            "glusterd, start volume, then mount with UCOV_SPEC_SHMS" %
             (" --reset" if args.reset_ucov else ""))
     else:
-        log("dry-run: would verify existing GlusterFS mounts; use "
-            "--rebootstrap to create/replace them")
+        log("dry-run: would verify existing GlusterFS mounts and ensure "
+            "the ucov broker is running; use --rebootstrap to create/"
+            "replace them")
     if args.seed_source:
         log("dry-run: would rsync %s/ -> %s/%s/ and %s/" %
             (args.seed_source, args.mounts[0], args.top_name,
@@ -815,6 +1054,7 @@ def main(argv: list[str] | None = None) -> int:
     bootstrap = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "native", "ucov", "bootstrap.py")
+    pool = None
     if args.rebootstrap:
         if not os.path.isfile(bootstrap):
             die("ucov bootstrap helper not found: %s" % bootstrap)
@@ -834,16 +1074,18 @@ def main(argv: list[str] | None = None) -> int:
         run(["systemctl", "stop", "glusterd"])
         wait_service("glusterd", active=False)
         stop_leftover_glusterfsd()
+        stop_broker()
         bootstrap_cmd = ["python3", bootstrap, "--spec-fifos"]
         bootstrap_cmd.extend(args.fifos)
         if args.reset_ucov:
             bootstrap_cmd.append("--reset")
         run(bootstrap_cmd)
+        pool = check_pool(args.fifos)
+        start_broker()
         run(["systemctl", "start", "glusterd"])
         wait_service("glusterd", active=True)
         validate_volume(args.volume)
         ensure_volume_started(args.volume)
-        check_pool(args.fifos)
         check_server_ucov(args.volume)
 
     if not args.rebootstrap:
@@ -851,15 +1093,19 @@ def main(argv: list[str] | None = None) -> int:
             info = findmnt_info(mount)
             if not info:
                 die("TOP is not mounted: %s; run with --rebootstrap" % mount)
+        pool = check_pool(args.fifos)
+        ensure_broker()
         verify_mounts(args.mounts, args.volume)
         check_fuse_fifos(args.mounts, args.fifos)
-        check_pool(args.fifos)
         check_server_ucov(args.volume)
+        check_server_areas(args.volume)
     else:
+        shms = client_shms(pool)
         for mount, fifo in zip(args.mounts, args.fifos):
-            mount_one(args.server, args.volume, mount, fifo)
+            mount_one(args.server, args.volume, mount, fifo, shms)
         verify_mounts(args.mounts, args.volume)
         check_fuse_fifos(args.mounts, args.fifos)
+        check_server_areas(args.volume)
 
     if args.seed_source:
         seed_tree(args.mounts, args.baseline, args.top_name,
