@@ -40,6 +40,7 @@ class KcovSampler:
         self._ctypes_len = 0
         self._libc = None
         self.diag: List[str] = []
+        self.notes: List[str] = []
 
     @property
     def available(self) -> bool:
@@ -85,7 +86,7 @@ class KcovSampler:
                     self.fd, KCOV_ENTRIES * 8,
                     mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
             except Exception as exc:
-                self.diag.append(
+                self.notes.append(
                     "KCOV python mmap failed; using ctypes mmap: %s" % exc)
                 self._ctypes_map(KCOV_ENTRIES * 8)
             fcntl.ioctl(self.fd, KCOV_ENABLE, KCOV_TRACE_PC)

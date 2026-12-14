@@ -385,7 +385,8 @@ class KcovReadTest(unittest.TestCase):
             with sampler:
                 self.assertTrue(sampler.enabled)
                 self.assertTrue(sampler.available)
-        self.assertTrue(any("ctypes mmap" in d for d in sampler.diag))
+        self.assertEqual(sampler.diag, [])
+        self.assertTrue(any("ctypes mmap" in n for n in sampler.notes))
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "KCOV is Linux-only")
@@ -408,6 +409,7 @@ class KcovReadTest(unittest.TestCase):
         self.assertFalse(sampler.enabled)
         self.assertFalse(sampler.available)
         self.assertTrue(any("KCOV enable failed" in d for d in sampler.diag))
+        self.assertTrue(any("python mmap failed" in n for n in sampler.notes))
 
 
 class UcovBoundsTest(unittest.TestCase):

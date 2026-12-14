@@ -2037,6 +2037,7 @@ class Execute_Program(multiprocessing.Process):
                         pcs, truncated = kcov.read()
                         kcov_available = kcov.available
                         kcov_error = "; ".join(kcov.diag)
+                        kcov_notes = list(kcov.notes)
                         kcov_path = os.path.join(
                             round_dir, "client%d.kcov.jsonl" % client)
                         with open(kcov_path, "w", encoding="utf-8") as handle:
@@ -2048,6 +2049,7 @@ class Execute_Program(multiprocessing.Process):
                                 "truncated": truncated,
                                 "available": kcov_available,
                                 "error": kcov_error,
+                                "notes": kcov_notes,
                             }, sort_keys=True) + "\n")
                     except Exception as exc:
                         if operation_error is None:
