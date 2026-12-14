@@ -13,6 +13,43 @@ from restore import setup_glusterfs as setup
 
 
 class SetupGlusterfsHelpersTest(unittest.TestCase):
+    def test_mountinfo_exact_prefers_topmost(self):
+        lines = [
+            "10 1 0:40 / /mnt/gfsA rw,relatime shared:1 - "
+            "fuse.glusterfs 192.168.0.59:/vol1 rw\n",
+            "11 1 0:41 / /mnt/gfsA rw,relatime shared:2 - "
+            "fuse.glusterfs 192.168.0.59:/vol2 rw\n",
+        ]
+        handle = mock.mock_open()
+        handle.return_value.readlines.return_value = lines
+        with mock.patch("builtins.open", handle):
+            info = setup.mountinfo_exact("/mnt/gfsA")
+        self.assertEqual(info["target"], "/mnt/gfsA")
+        self.assertEqual(info["fstype"], "fuse.glusterfs")
+        self.assertEqual(info["source"], "192.168.0.59:/vol2")
+        with mock.patch("builtins.open", side_effect=OSError("no proc")):
+            self.assertIsNone(setup.mountinfo_exact("/mnt/gfsA"))
+
+    def test_remount_stops_fuse_clients_before_validation(self):
+        args = SimpleNamespace(
+            server="192.168.0.59",
+            volume="horcrux-test-volume",
+            mounts=["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
+            fifos=["/root/a", "/root/b", "/root/c"],
+        )
+        with mock.patch.object(setup, "fuzzer_running", return_value=False), \
+                mock.patch.object(setup, "require_command"), \
+                mock.patch.object(setup, "check_ucov_binaries"), \
+                mock.patch.object(
+                    setup, "force_stop_fuse_clients",
+                    return_value=True) as force_stop, \
+                mock.patch.object(
+                    setup, "is_service_active",
+                    side_effect=RuntimeError("stop-after-force-stop")):
+            with self.assertRaises(RuntimeError):
+                setup.remount_clients(args)
+        force_stop.assert_called_once_with(args.fifos)
+
     def test_source_volume_strips_leading_slash(self):
         self.assertEqual(
             setup.source_volume("192.168.0.59:/horcrux-test-volume"),
@@ -901,6 +938,10 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 mock.patch.object(setup, "fuzzer_running", return_value=False))
             stack.enter_context(
                 mock.patch.object(
+                    setup, "force_stop_fuse_clients",
+                    side_effect=lambda fifos: order.append("force_stop") or True))
+            stack.enter_context(
+                mock.patch.object(
                     setup, "check_ucov_binaries",
                     side_effect=lambda: order.append("preflight")))
             stack.enter_context(
@@ -948,9 +989,11 @@ class SetupGlusterfsHelpersTest(unittest.TestCase):
                 mock.patch.object(setup, "check_fuse_fifos"))
             stack.enter_context(mock.patch.object(setup, "log"))
             self.assertEqual(setup.main([]), 0)
+        self.assertIn("force_stop", order)
         self.assertIn("preflight", order)
         self.assertIn("unmount", order)
-        self.assertLess(order.index("preflight"), order.index("unmount"))
+        self.assertLess(order.index("preflight"), order.index("force_stop"))
+        self.assertLess(order.index("force_stop"), order.index("unmount"))
 
 
 if __name__ == "__main__":

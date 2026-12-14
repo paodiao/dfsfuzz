@@ -121,7 +121,14 @@ def _unescape_mountinfo(value: str) -> str:
             .replace("\\012", "\n").replace("\\134", "\\"))
 
 
-def _mountinfo_entry(path: str) -> dict | None:
+def mountinfo_exact(path: str) -> dict | None:
+    """Return the topmost exact entry from /proc/self/mountinfo.
+
+    Unlike ``findmnt -M/-T`` this does not resolve or stat the path, so it is
+    safe for a periodic liveness check even when a FUSE mount is dead or
+    hung.  If a mountpoint is overmounted, the last entry is the visible one.
+    """
+    result = None
     try:
         with open("/proc/self/mountinfo", "r", encoding="utf-8",
                   errors="replace") as handle:
@@ -138,16 +145,20 @@ def _mountinfo_entry(path: str) -> dict | None:
         try:
             separator = fields.index("-")
         except ValueError:
-            return None
+            continue
         if separator + 2 >= len(fields):
-            return None
-        return {
+            continue
+        result = {
             "target": mountpoint,
             "fstype": fields[separator + 1],
             "source": _unescape_mountinfo(fields[separator + 2]),
             "options": fields[5],
         }
-    return None
+    return result
+
+
+def _mountinfo_entry(path: str) -> dict | None:
+    return mountinfo_exact(path)
 
 
 def findmnt_exact(path: str) -> dict | None:
@@ -171,7 +182,7 @@ def findmnt_exact(path: str) -> dict | None:
     info = findmnt_info(path)
     if info and info["target"] == path:
         return info
-    return _mountinfo_entry(path)
+    return mountinfo_exact(path)
 
 
 def is_mounted(path: str) -> bool:
@@ -976,7 +987,11 @@ def fuse_processes_by_fifo() -> dict[str, list[int]]:
     the identity used by libucov itself.
     """
     result: dict[str, list[int]] = {}
-    for name in os.listdir("/proc"):
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return result
+    for name in names:
         if not name.isdigit():
             continue
         pid = int(name)
@@ -1155,6 +1170,12 @@ def remount_clients(args: argparse.Namespace) -> None:
     require_command("umount")
     require_command("mkdir")
     require_command("pgrep")
+    check_ucov_binaries()
+    # Kill the old FUSE generation before potentially slow server/ucov
+    # validation.  Otherwise a dead/hung client can keep its 600s ASan idle
+    # worker alive while validation waits for bricks or helper timeouts.
+    if not force_stop_fuse_clients(args.fifos):
+        die("failed to stop existing FUSE clients")
     if not is_service_active("glusterd"):
         die("glusterd is inactive; use --rebootstrap")
     validate_volume(args.volume)
@@ -1165,15 +1186,12 @@ def remount_clients(args: argparse.Namespace) -> None:
     pool = check_pool(args.fifos)
     if broker_pid() is None:
         die("ucov broker is not running; use --rebootstrap")
-    check_ucov_binaries()
     check_server_ucov(args.volume)
     check_server_areas(args.volume)
     shms = client_shms(pool)
     validate_mountpoints(args.mounts)
     for mount in args.mounts:
         unmount_glusterfs(mount, volume=args.volume, allow_dead=True)
-    if not force_stop_fuse_clients(args.fifos):
-        die("failed to stop existing FUSE clients")
     wait_no_fuse_clients(args.fifos)
     for mount, fifo in zip(args.mounts, args.fifos):
         mount_one(args.server, args.volume, mount, fifo, shms)
@@ -1331,6 +1349,10 @@ def main(argv: list[str] | None = None) -> int:
         if fuzzer_running():
             die("dfsFuzzer.py is running; stop it before --rebootstrap")
         check_ucov_binaries()
+        # Stop our old FUSE clients before validation waits on glusterd,
+        # bricks, ucov helpers, or unmount path resolution.
+        if not force_stop_fuse_clients(args.fifos):
+            die("failed to stop existing FUSE clients")
         if is_service_active("glusterd"):
             validate_volume(args.volume)
         if "UCOV_ROLE=server" not in service_environment("glusterd"):
