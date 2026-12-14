@@ -101,7 +101,7 @@ def capture_merged(command: list[str], *, timeout: float = 30.0) -> str:
 
 def findmnt_info(path: str) -> dict | None:
     output = capture(["findmnt", "-T", path, "-no",
-                      "TARGET,FSTYPE,SOURCE,OPTIONS"])
+                      "TARGET,FSTYPE,SOURCE,OPTIONS"], timeout=10)
     if not output:
         return None
     parts = output.split(None, 3)
@@ -158,7 +158,7 @@ def findmnt_exact(path: str) -> dict | None:
     ``-M`` form and finally /proc/self/mountinfo.
     """
     output = capture(["findmnt", "-M", path, "-no",
-                      "TARGET,FSTYPE,SOURCE,OPTIONS"])
+                      "TARGET,FSTYPE,SOURCE,OPTIONS"], timeout=10)
     if output:
         parts = output.split(None, 3)
         if len(parts) >= 3 and parts[0] == path:
