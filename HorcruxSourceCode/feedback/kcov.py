@@ -7,6 +7,7 @@ must never abort the fuzzer.
 
 from __future__ import annotations
 
+import ctypes
 import mmap
 import os
 import struct
@@ -20,6 +21,13 @@ KCOV_TRACE_PC = 0
 KCOV_PATH = "/sys/kernel/debug/kcov"
 KCOV_ENTRIES = 64 * 1024
 
+# Linux mmap(2) constants.  Python's mmap module refuses to map debugfs
+# files whose fstat().st_size is zero, so the fallback below calls libc
+# mmap directly (the same thing the C executor does).
+PROT_READ = 0x1
+PROT_WRITE = 0x2
+MAP_SHARED = 0x1
+
 
 class KcovSampler:
     def __init__(self, path: str = KCOV_PATH) -> None:
@@ -27,7 +35,41 @@ class KcovSampler:
         self.enabled = False
         self.fd: Optional[int] = None
         self.mapping = None
+        self._ctypes_area = None
+        self._ctypes_ptr = None
+        self._ctypes_len = 0
+        self._libc = None
         self.diag: List[str] = []
+
+    @property
+    def available(self) -> bool:
+        return self.mapping is not None or self._ctypes_area is not None
+
+    def _ctypes_map(self, length: int) -> None:
+        """Map the kcov buffer with libc mmap.
+
+        Python's mmap module rejects debugfs files whose st_size is zero or
+        smaller than the requested length.  The C executor maps the same
+        buffer with mmap(2), so mirror that path here.
+        """
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_long,
+        ]
+        ptr = libc.mmap(None, length, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, self.fd, 0)
+        if ptr in (None, ctypes.c_void_p(-1).value):
+            err = ctypes.get_errno()
+            raise OSError(err, "ctypes mmap failed: %s" % os.strerror(err))
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libc.munmap.restype = ctypes.c_int
+        self._libc = libc
+        self._ctypes_ptr = int(ptr)
+        self._ctypes_len = length
+        self._ctypes_area = (ctypes.c_uint64 * KCOV_ENTRIES).from_address(
+            self._ctypes_ptr)
 
     def __enter__(self) -> "KcovSampler":
         try:
@@ -38,12 +80,17 @@ class KcovSampler:
         try:
             self.fd = os.open(self.path, os.O_RDWR | os.O_CLOEXEC)
             fcntl.ioctl(self.fd, KCOV_INIT_TRACE, KCOV_ENTRIES)
-            self.mapping = mmap.mmap(
-                self.fd, KCOV_ENTRIES * 8,
-                mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            try:
+                self.mapping = mmap.mmap(
+                    self.fd, KCOV_ENTRIES * 8,
+                    mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            except Exception as exc:
+                self.diag.append(
+                    "KCOV python mmap failed; using ctypes mmap: %s" % exc)
+                self._ctypes_map(KCOV_ENTRIES * 8)
             fcntl.ioctl(self.fd, KCOV_ENABLE, KCOV_TRACE_PC)
             self.enabled = True
-        except OSError as exc:
+        except Exception as exc:
             self.diag.append("KCOV enable failed: %s" % exc)
             self._close()
         return self
@@ -65,6 +112,18 @@ class KcovSampler:
         try:
             self.stop()
         finally:
+            if self._ctypes_ptr is not None:
+                try:
+                    if self._libc is not None:
+                        self._libc.munmap(
+                            ctypes.c_void_p(self._ctypes_ptr),
+                            self._ctypes_len)
+                except Exception:
+                    pass
+            self._ctypes_area = None
+            self._ctypes_ptr = None
+            self._ctypes_len = 0
+            self._libc = None
             if self.mapping is not None:
                 try:
                     self.mapping.close()
@@ -79,6 +138,18 @@ class KcovSampler:
                 self.fd = None
 
     def read(self) -> Tuple[List[int], bool]:
+        if self._ctypes_area is not None:
+            try:
+                count = int(self._ctypes_area[0])
+                max_pcs = KCOV_ENTRIES - 1
+                truncated = count >= max_pcs
+                count = min(count, max_pcs)
+                pcs = [int(self._ctypes_area[i + 1])
+                       for i in range(count)]
+                return pcs, truncated
+            except (ValueError, IndexError) as exc:
+                self.diag.append("KCOV read failed: %s" % exc)
+                return [], True
         if self.mapping is None:
             return [], False
         try:

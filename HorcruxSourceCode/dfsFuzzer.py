@@ -2000,14 +2000,12 @@ class Execute_Program(multiprocessing.Process):
             kcov = KcovSampler()
             try:
                 kcov.__enter__()
-            except Exception:
+            except Exception as exc:
+                kcov.diag.append("KCOV init failed: %s" % exc)
                 try:
                     kcov.__exit__(None, None, None)
                 except Exception:
                     pass
-                if ucov is not None:
-                    ucov.stop()
-                raise
             try:
                 try:
                     with CallRecorder(
@@ -2037,7 +2035,7 @@ class Execute_Program(multiprocessing.Process):
                     try:
                         kcov.stop()
                         pcs, truncated = kcov.read()
-                        kcov_available = kcov.mapping is not None
+                        kcov_available = kcov.available
                         kcov_error = "; ".join(kcov.diag)
                         kcov_path = os.path.join(
                             round_dir, "client%d.kcov.jsonl" % client)
@@ -2069,7 +2067,7 @@ class Execute_Program(multiprocessing.Process):
                         if operation_error is None:
                             operation_error = exc
             finally:
-                if kcov.mapping is not None or kcov.fd is not None:
+                if kcov.available or kcov.fd is not None:
                     try:
                         kcov.__exit__(None, None, None)
                     except Exception:

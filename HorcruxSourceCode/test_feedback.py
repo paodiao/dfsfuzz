@@ -1,11 +1,13 @@
 import csv
 import contextlib
+import ctypes
 import io
 import json
 import os
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -347,6 +349,65 @@ class KcovReadTest(unittest.TestCase):
                 pass
         self.assertFalse(sampler.enabled)
         self.assertTrue(any("KCOV" in d for d in sampler.diag))
+
+    def test_reads_ctypes_mapping(self):
+        sampler = KcovSampler()
+        words = (ctypes.c_uint64 * 3)()
+        words[0] = 2
+        words[1] = 0x1111
+        words[2] = 0x2222
+        sampler._ctypes_area = words
+        self.assertTrue(sampler.available)
+        pcs, truncated = sampler.read()
+        self.assertFalse(truncated)
+        self.assertEqual(pcs, [0x1111, 0x2222])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "KCOV is Linux-only")
+    def test_python_mmap_falls_back_to_ctypes(self):
+        fake_fcntl = mock.Mock()
+        fake_fcntl.ioctl.return_value = 0
+        area = (ctypes.c_uint64 * 2)()
+        sampler = KcovSampler()
+
+        def fake_ctypes_map(self, length):
+            self._ctypes_area = area
+
+        with mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
+                mock.patch("feedback.kcov.os.open", return_value=3), \
+                mock.patch("feedback.kcov.mmap.mmap",
+                           side_effect=ValueError(
+                               "mmap length is greater than file size")), \
+                mock.patch.object(KcovSampler, "_ctypes_map",
+                                  autospec=True,
+                                  side_effect=fake_ctypes_map), \
+                mock.patch("feedback.kcov.os.close"):
+            with sampler:
+                self.assertTrue(sampler.enabled)
+                self.assertTrue(sampler.available)
+        self.assertTrue(any("ctypes mmap" in d for d in sampler.diag))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "KCOV is Linux-only")
+    def test_ctypes_failure_is_noop(self):
+        fake_fcntl = mock.Mock()
+        fake_fcntl.ioctl.return_value = 0
+        sampler = KcovSampler()
+        with mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
+                mock.patch("feedback.kcov.os.open", return_value=3), \
+                mock.patch("feedback.kcov.mmap.mmap",
+                           side_effect=ValueError(
+                               "mmap length is greater than file size")), \
+                mock.patch.object(KcovSampler, "_ctypes_map",
+                                  autospec=True,
+                                  side_effect=OSError("ctypes mmap failed")), \
+                mock.patch("feedback.kcov.os.close"):
+            with sampler:
+                self.assertFalse(sampler.enabled)
+                self.assertFalse(sampler.available)
+        self.assertFalse(sampler.enabled)
+        self.assertFalse(sampler.available)
+        self.assertTrue(any("KCOV enable failed" in d for d in sampler.diag))
 
 
 class UcovBoundsTest(unittest.TestCase):
