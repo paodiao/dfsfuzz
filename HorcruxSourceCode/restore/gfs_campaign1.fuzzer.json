@@ -7,7 +7,7 @@
     "--restore-cmd", "bash /home/HorcruxSourceCode/restore/restore_glusterfs.sh",
     "--restore-conf", "/home/HorcruxSourceCode/restore/restore.conf",
     "--collect-feedback",
-    "--feedback-keep", "raw",
+    "--feedback-keep", "summary",
     "--dag-bin", "/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag",
     "--trace-bin", "/home/HorcruxSourceCode/native/trace/horcrux-trace-gfs",
     "--trace-bpf", "/home/HorcruxSourceCode/native/bpf/glusterfs_nfs/glusterfs_trace.bpf.o",
