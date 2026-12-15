@@ -18,7 +18,7 @@ class SetupNfsTest(unittest.TestCase):
         self.assertEqual(args.server_ips,
                          ["127.0.0.2", "127.0.0.3", "127.0.0.4"])
         self.assertEqual(args.hostnames, ["nfsA", "nfsB", "nfsC"])
-        self.assertEqual(args.mount_opts, "vers=4.2,actimeo=0,noac")
+        self.assertEqual(args.mount_opts, "vers=4.2,timeo=1,retrans=1,soft")
         self.assertEqual(args.mount_timeout_sec, 30.0)
         self.assertEqual(args.umount_timeout_sec, 30.0)
         self.assertEqual(args.verify_timeout_sec, 15.0)
@@ -97,7 +97,7 @@ class SetupNfsTest(unittest.TestCase):
                 mock.patch.object(setup.os, "listdir", return_value=[]), \
                 mock.patch.object(setup, "run") as run:
             setup._mount_client("/mnt/nfsA", "127.0.0.2", "nfsA",
-                                "vers=4.2,actimeo=0,noac", 120.0)
+                                "vers=4.2,timeo=1,retrans=1,soft", 120.0)
         command = run.call_args.args[0]
         self.assertEqual(command[:3], ["unshare", "--uts", "sh"])
         script = command[4]

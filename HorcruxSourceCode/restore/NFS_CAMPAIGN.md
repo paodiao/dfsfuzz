@@ -115,7 +115,7 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_nfs.py \
   --mounts /mnt/nfsA /mnt/nfsB /mnt/nfsC \
   --server-ips 127.0.0.2 127.0.0.3 127.0.0.4 \
   --hostnames nfsA nfsB nfsC \
-  --mount-opts vers=4.2,actimeo=0,noac \
+  --mount-opts vers=4.2,timeo=1,retrans=1,soft \
   --export-top /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer \
   --baseline /mnt/tbdisk/horcrux-nfs-baseline \
   --check
@@ -150,6 +150,38 @@ of scope.
 Health checks are non-blocking with respect to the NFS mount: they read
 `/proc/self/mountinfo` and `/proc/fs/nfsd/threads`; they do not `stat` a
 possibly hung NFS path.
+
+## EIFuzz alignment parameters
+
+The campaign follows the EIFuzz NFS normal-mode baseline from
+`src/dfs-config/nfs/nfs-remount.sh` and
+`fuzz-config/eval-config/non-fault-mode/nfs/nfs-1-3-normal.cfg`:
+
+- export: `/mnt/tbdisk/horcrux-nfs *(async,rw,fsid=0,no_root_squash)`;
+- client mount: `vers=4.2,timeo=1,retrans=1,soft` (the `nfs-remount.sh`
+  base options plus the empty extra mount options of
+  `dfs_setup_params: "3 ''"`);
+- nfsd threads: 8 (`rpc.nfsd 8` when `/proc/fs/nfsd/threads` is 0);
+- normal mode: no `net_failure`/`node_crash`; three-client consistency
+  checking and server/client feedback are enabled by the campaign
+  (`--collect-feedback`, `--server-cov-bin`, `--trace-bin`).
+
+`nfs-1-3-normal.cfg` enables the 22-call NFS set, `enable_csan=true`,
+`enable_c2san=false`, `enable_server_feedback=true`, and
+`enable_client_feedback=true`.  Horcrux's Python fuzzer uses its own
+operation pool rather than reading that config file, but follows the same
+three-client consistency and feedback model.
+
+`--setup-mount-opts` overrides the client mount options.  If smoke testing
+shows non-`.nfs` stale-attribute differences with the default attribute
+cache, use the EIFuzz `3 'noac'` fallback equivalent:
+
+```text
+--setup-mount-opts vers=4.2,timeo=1,retrans=1,soft,noac
+```
+
+`noac` disables attribute caching and reduces exposure of attribute-cache
+consistency bugs; record the mount options with run statistics.
 
 ## Fuzzer config
 

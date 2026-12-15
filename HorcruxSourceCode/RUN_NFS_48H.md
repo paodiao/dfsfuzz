@@ -15,6 +15,10 @@
 > 2026-11-29 的旧 48h 记录使用 `127.0.0.1` 的三个共享 client mount；
 > 新旧结果不要混在一起。
 >
+> 2026-12-15 更新：当前 EIFuzz 对齐挂载参数为
+> `vers=4.2,timeo=1,retrans=1,soft`（不再默认使用 `actimeo=0,noac`）；
+> 下方 2026-11-30 的 48h 结果按旧参数统计，不要与对齐后的新运行混用。
+>
 > 完整对比见
 > [`../docs/single-host-multi-client.md`](../docs/single-host-multi-client.md)。
 
@@ -77,7 +81,7 @@ ips=(127.0.0.2 127.0.0.3 127.0.0.4)
 for i in 0 1 2; do
   mkdir -p "${mnts[$i]}"
   unshare --uts sh -c \
-    "hostname ${hosts[$i]}; mount -t nfs -o vers=4.2,actimeo=0,noac ${ips[$i]}:/ ${mnts[$i]}"
+    "hostname ${hosts[$i]}; mount -t nfs -o vers=4.2,timeo=1,retrans=1,soft ${ips[$i]}:/ ${mnts[$i]}"
 done
 ```
 

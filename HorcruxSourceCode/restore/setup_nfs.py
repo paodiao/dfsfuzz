@@ -29,7 +29,7 @@ import time
 DEFAULT_MOUNTS = ["/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC"]
 DEFAULT_SERVER_IPS = ["127.0.0.2", "127.0.0.3", "127.0.0.4"]
 DEFAULT_HOSTNAMES = ["nfsA", "nfsB", "nfsC"]
-DEFAULT_MOUNT_OPTS = "vers=4.2,actimeo=0,noac"
+DEFAULT_MOUNT_OPTS = "vers=4.2,timeo=1,retrans=1,soft"
 DEFAULT_TOP_NAME = "test_dfs_fuzzer"
 NFS_FSTYPES = ("nfs", "nfs4")
 

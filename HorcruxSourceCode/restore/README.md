@@ -359,8 +359,12 @@ sync
 - No client `umount`; no NFS connection teardown.
 - No `systemctl restart nfs-kernel-server` (the project's 5.15 notes warn
   that a restart can hit `svc_destroy` BUG_ON).
-- Clients should be mounted with `actimeo=0,noac` so the fuzzer's 15 s
-  first restore settle is enough.
+- Clients are mounted with `vers=4.2,timeo=1,retrans=1,soft` (the EIFuzz
+  `nfs-remount.sh` base options; `nfs-1-3-normal.cfg`
+  `dfs_setup_params: "3 ''"` adds nothing).  The default attribute cache is
+  retained; if stale-attribute differences appear, use
+  `--setup-mount-opts vers=4.2,timeo=1,retrans=1,soft,noac` as the EIFuzz
+  `3 'noac'` fallback.
 
 ### Single-host three independent NFS clients
 
@@ -373,11 +377,11 @@ address and create it in its own UTS namespace:
 mkdir -p /mnt/nfsA /mnt/nfsB /mnt/nfsC
 
 unshare --uts sh -c \
-  'hostname nfsA; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.2:/ /mnt/nfsA'
+  'hostname nfsA; mount -t nfs -o vers=4.2,timeo=1,retrans=1,soft 127.0.0.2:/ /mnt/nfsA'
 unshare --uts sh -c \
-  'hostname nfsB; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.3:/ /mnt/nfsB'
+  'hostname nfsB; mount -t nfs -o vers=4.2,timeo=1,retrans=1,soft 127.0.0.3:/ /mnt/nfsB'
 unshare --uts sh -c \
-  'hostname nfsC; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.4:/ /mnt/nfsC'
+  'hostname nfsC; mount -t nfs -o vers=4.2,timeo=1,retrans=1,soft 127.0.0.4:/ /mnt/nfsC'
 ```
 
 Different server addresses create different `nfs_client`s; the unique UTS
@@ -551,6 +555,8 @@ path still applies.
   agent; test that on the VM before a long run, and stop any process
   matching `HMDFS_SHARED_AGENT_PATTERN` before a real restore.
 - GlusterFS/NFS baselines contain TOP contents, not an extra parent.
-- NFS clients use `actimeo=0,noac`; server is running; exports are active.
+- NFS clients use `vers=4.2,timeo=1,retrans=1,soft` (or an explicit
+  `--setup-mount-opts` fallback such as `...,noac`); server is running;
+  exports are active.
 - `bash -n restore_*.sh` passes.
 - Run as root.

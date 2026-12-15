@@ -26,7 +26,7 @@ def _args(temp, **overrides):
         mount_timeout_sec=10.0,
         umount_timeout_sec=10.0,
         verify_timeout_sec=0.0,
-        setup_mount_opts="vers=4.2,actimeo=0,noac",
+        setup_mount_opts="vers=4.2,timeo=1,retrans=1,soft",
         hard_mount_age_sec=3720.0,
         stall_timeout_sec=420.0,
         health_interval_sec=5.0,
@@ -69,6 +69,8 @@ class NfsConfigTest(unittest.TestCase):
         self.assertEqual(args.umount_timeout_sec, 30.0)
         self.assertEqual(args.verify_timeout_sec, 15.0)
         self.assertEqual(args.setup_timeout_sec, 540.0)
+        self.assertEqual(args.setup_mount_opts,
+                         "vers=4.2,timeo=1,retrans=1,soft")
 
 
 class NfsRecoveryTest(unittest.TestCase):

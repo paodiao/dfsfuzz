@@ -410,13 +410,13 @@ hostname，使 NFSv4 的 `co_ownerid` 不同。
 mkdir -p /mnt/nfsA /mnt/nfsB /mnt/nfsC
 
 unshare --uts sh -c \
-  'hostname nfsA; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.2:/ /mnt/nfsA'
+  'hostname nfsA; mount -t nfs -o vers=4.2,timeo=1,retrans=1,soft 127.0.0.2:/ /mnt/nfsA'
 
 unshare --uts sh -c \
-  'hostname nfsB; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.3:/ /mnt/nfsB'
+  'hostname nfsB; mount -t nfs -o vers=4.2,timeo=1,retrans=1,soft 127.0.0.3:/ /mnt/nfsB'
 
 unshare --uts sh -c \
-  'hostname nfsC; mount -t nfs -o vers=4.2,actimeo=0,noac 127.0.0.4:/ /mnt/nfsC'
+  'hostname nfsC; mount -t nfs -o vers=4.2,timeo=1,retrans=1,soft 127.0.0.4:/ /mnt/nfsC'
 ```
 
 如果已有旧的 `127.0.0.1` 三个 mount，先停 fuzzer 并卸载旧 mount，再执行
@@ -518,9 +518,12 @@ sync
 restore 后继续使用原来的 superblock/clientid，通过 server export 看到
 恢复后的树。
 
-当前示例使用 `actimeo=0,noac`，方便 15 s restore settle；它会屏蔽
-attribute cache 类问题。如果要专门打 cache 一致性，需要放宽挂载参数并
-相应增大 settle。
+当前 EIFuzz 对齐示例使用 `vers=4.2,timeo=1,retrans=1,soft`
+（来自 `src/dfs-config/nfs/nfs-remount.sh` 与 `nfs-1-3-normal.cfg` 的
+`dfs_setup_params: "3 ''"`），保留默认 attribute cache 和 cto。若恢复后
+出现非 `.nfs` 的 stale-attr 差异，再通过
+`--setup-mount-opts "vers=4.2,timeo=1,retrans=1,soft,noac"` 回退到
+`noac`（对应原始配置的 `3 'noac'` fallback），并相应增大 settle。
 
 ## 6. fuzzer 和 restore 对照
 
@@ -579,7 +582,8 @@ grep nfs /proc/self/mountinfo
   `hmdfs_agent` 的 CID hello 不兼容。原 agent 留给跨 VM。
 - NFS 三个 client 的源 IP 都是 `127.0.0.1`，靠 NFSv4 clientid 区分；
   不要用 NFSv3 的 NLM 行为来推断这个设置。
-- `actimeo=0,noac` 会降低 attribute cache 相关 bug 的暴露；统计时要注明
-  挂载参数。
+- 当前默认挂载保留 attribute cache（`vers=4.2,timeo=1,retrans=1,soft`）；
+  如果为了恢复稳定性回退到 `noac`，会降低 attribute cache 相关 bug 的
+  暴露，统计时要注明挂载参数。
 - 旧 NFS 48h 记录使用的是三个共享 client 的 `127.0.0.1` mount；新三 client
   设置的结果不能和旧结果直接混在一起。
