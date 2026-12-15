@@ -106,7 +106,7 @@ class SetupNfsTest(unittest.TestCase):
         self.assertIn("/mnt/nfsA", script)
 
     def test_umount_falls_back_to_lazy(self):
-        state = [True, True, False]
+        state = [True, False]
 
         def mounted(_path):
             value = state[0]
@@ -119,10 +119,14 @@ class SetupNfsTest(unittest.TestCase):
         with mock.patch.object(setup, "mountinfo_exact", return_value=info), \
                 mock.patch.object(setup, "is_mounted", side_effect=mounted), \
                 mock.patch.object(setup, "run") as run, \
-                mock.patch.object(setup, "log"):
+                mock.patch.object(setup, "log") as log:
             setup._umount("/mnt/nfsA", 30.0, allow_lazy=True)
         self.assertEqual([c.args[0][:2] for c in run.call_args_list],
                          [["umount", "-f"], ["umount", "-l"]])
+        self.assertTrue(any(
+            "lazy-unmounted" in call.args[0] and
+            "old NFS state may linger" in call.args[0]
+            for call in log.call_args_list))
 
     def test_lazy_umount_requires_opt_in(self):
         info = {"target": "/mnt/nfsA", "fstype": "nfs4",
