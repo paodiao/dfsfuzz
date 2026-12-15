@@ -87,7 +87,7 @@ JSON fuzzer config:
     "--restore-cmd", "bash /home/HorcruxSourceCode/restore/restore_glusterfs.sh",
     "--restore-conf", "/home/HorcruxSourceCode/restore/restore.conf",
     "--collect-feedback",
-    "--feedback-keep", "raw",
+    "--feedback-keep", "summary",
     "--dag-bin", "/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag",
     "--trace-bin", "/home/HorcruxSourceCode/native/trace/horcrux-trace-gfs",
     "--trace-bpf", "/home/HorcruxSourceCode/native/bpf/glusterfs_nfs/glusterfs_trace.bpf.o",
@@ -96,12 +96,23 @@ JSON fuzzer config:
 }
 ```
 
+The checked-in example config is
+[`gfs_campaign1.fuzzer.json`](gfs_campaign1.fuzzer.json); copy it to the VM
+path used by `--fuzzer-config` (for example
+`/root/gfs_campaign1.fuzzer.json`).
+
 `--dag-bin` must point to an already-built `horcrux-dag` helper; the campaign
 does not compile it. Build it with the Go 1.22+ command in
 [`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md) section 12.3, and
 make sure the path matches the `go build -o` output (the example uses
 `/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag`).
 `--server-cov-bin` is NFS-only and is not needed for GlusterFS.
+
+`--feedback-keep summary` requires `--dag-bin` and deletes successful rounds'
+raw files to save disk for the 72h run (`coverage.csv`, `dag.csv`,
+`manager.log`, and `feedback_state.jsonl` still accumulate). Use
+`--feedback-keep raw` instead if raw per-round files are needed and disk
+space allows.
 
 The runner appends `--top-marker`, `--mounts`, `--run-dir`, `--duration`,
 optional `--feedback-dir`, and `--resume-feedback` when a feedback state

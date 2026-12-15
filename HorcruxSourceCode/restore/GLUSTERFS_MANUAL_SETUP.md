@@ -779,9 +779,12 @@ done
 
 - 第 3～7 节的手动准备已完成：volume/options、Horcrux `libucov`、glusterd
   `UCOV_ROLE=server` drop-in、baseline、seed source、`restore.conf`、mountpoints；
-- 准备 fuzzer config JSON（模板见 `GLUSTERFS_CAMPAIGN.md`），其中 restore 脚本和
-  `restore.conf` 必须存在，并包含 `--dfs-type glusterfs --initial-tree generated
-  --collect-feedback` 等实际采集参数；
+- 准备 fuzzer config JSON（模板见 `GLUSTERFS_CAMPAIGN.md`；仓库内示例是
+  `restore/gfs_campaign1.fuzzer.json`，复制到 `/root/gfs_campaign1.fuzzer.json`），
+  其中 restore 脚本和 `restore.conf` 必须存在，并包含 `--dfs-type glusterfs
+  --initial-tree generated --collect-feedback` 等实际采集参数。示例使用
+  `--feedback-keep summary`（需要 `--dag-bin`，长跑节省磁盘）；需要保留 raw round 时
+  再改成 `raw`；
 - 使用一个全新的 run-dir；下面的 `--initial-*` 只用于首次启动；
 - 首次/ucov pool 状态不确定时在首次命令中加 `--initial-reset-ucov`；
 - 在 `tmux`/`screen`/systemd 中运行，避免 SSH 断开时 SIGHUP 触发 campaign 正常停止。
