@@ -94,6 +94,7 @@ def mountinfo_exact(path: str) -> dict | None:
 
     This does not stat the path, so it is safe for a dead/hung NFS mount.
     """
+    path = posixpath.normpath(path)
     result = None
     try:
         with open("/proc/self/mountinfo", "r", encoding="utf-8",
@@ -124,6 +125,7 @@ def mountinfo_exact(path: str) -> dict | None:
 
 
 def is_mounted(path: str) -> bool:
+    path = posixpath.normpath(path)
     info = mountinfo_exact(path)
     return bool(info and info.get("target") == path)
 
@@ -183,6 +185,7 @@ def export_visible(export_top: str) -> bool:
 
 
 def _mount_error(mount: str, ip: str) -> str:
+    mount = posixpath.normpath(mount)
     info = mountinfo_exact(mount)
     if not info or info.get("target") != mount:
         return "%s is not an exact mount entry" % mount
@@ -230,8 +233,13 @@ def health(mounts: list[str], server_ips: list[str], *,
 
 
 def _umount(mount: str, timeout: float, *, allow_lazy: bool = False) -> None:
-    if not is_mounted(mount):
+    mount = posixpath.normpath(mount)
+    info = mountinfo_exact(mount)
+    if not info or info.get("target") != mount:
         return
+    if info.get("fstype") not in NFS_FSTYPES:
+        die("refusing to unmount non-NFS mount %s (fstype=%s)" %
+            (mount, info.get("fstype")))
     attempts = [["umount", "-f", mount]]
     if allow_lazy:
         attempts.append(["umount", "-l", mount])
@@ -240,6 +248,8 @@ def _umount(mount: str, timeout: float, *, allow_lazy: bool = False) -> None:
             result = run(command, timeout=timeout, check=False)
         except RuntimeError as exc:
             log("warning: %s: %s" % (command[0], exc))
+            if not is_mounted(mount):
+                return
             continue
         if not is_mounted(mount):
             if index:
@@ -249,7 +259,9 @@ def _umount(mount: str, timeout: float, *, allow_lazy: bool = False) -> None:
         if result.returncode != 0:
             log("warning: %s returned %d (still mounted)" %
                 (command[0], result.returncode))
-    if not allow_lazy and is_mounted(mount):
+    if not is_mounted(mount):
+        return
+    if not allow_lazy:
         die("failed to unmount NFS mount %s; lazy umount is disabled "
             "(pass --allow-lazy-umount to override)" % mount)
     die("failed to unmount NFS mount: %s" % mount)
@@ -257,6 +269,7 @@ def _umount(mount: str, timeout: float, *, allow_lazy: bool = False) -> None:
 
 def _mount_client(mount: str, ip: str, hostname: str, opts: str,
                   timeout: float) -> None:
+    mount = posixpath.normpath(mount)
     if not os.path.isdir(mount):
         os.makedirs(mount, exist_ok=True)
     if is_mounted(mount):

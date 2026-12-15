@@ -114,7 +114,10 @@ class SetupNfsTest(unittest.TestCase):
                 state.pop(0)
             return value
 
-        with mock.patch.object(setup, "is_mounted", side_effect=mounted), \
+        info = {"target": "/mnt/nfsA", "fstype": "nfs4",
+                "source": "127.0.0.2:/", "options": ""}
+        with mock.patch.object(setup, "mountinfo_exact", return_value=info), \
+                mock.patch.object(setup, "is_mounted", side_effect=mounted), \
                 mock.patch.object(setup, "run") as run, \
                 mock.patch.object(setup, "log"):
             setup._umount("/mnt/nfsA", 30.0, allow_lazy=True)
@@ -122,13 +125,49 @@ class SetupNfsTest(unittest.TestCase):
                          [["umount", "-f"], ["umount", "-l"]])
 
     def test_lazy_umount_requires_opt_in(self):
-        with mock.patch.object(setup, "is_mounted", return_value=True), \
+        info = {"target": "/mnt/nfsA", "fstype": "nfs4",
+                "source": "127.0.0.2:/", "options": ""}
+        with mock.patch.object(setup, "mountinfo_exact", return_value=info), \
+                mock.patch.object(setup, "is_mounted", return_value=True), \
                 mock.patch.object(setup, "run") as run, \
                 mock.patch.object(setup, "log"):
             with self.assertRaises(SystemExit):
                 setup._umount("/mnt/nfsA", 30.0)
         self.assertEqual([c.args[0][:2] for c in run.call_args_list],
                          [["umount", "-f"]])
+
+    def test_umount_refuses_non_nfs_mount(self):
+        info = {"target": "/mnt/nfsA", "fstype": "ext4",
+                "source": "/dev/sda", "options": ""}
+        with mock.patch.object(setup, "mountinfo_exact", return_value=info), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup._umount("/mnt/nfsA", 30.0)
+        run.assert_not_called()
+
+    def test_umount_timeout_after_mount_disappeared(self):
+        info = {"target": "/mnt/nfsA", "fstype": "nfs4",
+                "source": "127.0.0.2:/", "options": ""}
+        with mock.patch.object(setup, "mountinfo_exact", return_value=info), \
+                mock.patch.object(setup, "is_mounted", return_value=False), \
+                mock.patch.object(
+                    setup, "run",
+                    side_effect=RuntimeError("timed out")), \
+                mock.patch.object(setup, "log"):
+            setup._umount("/mnt/nfsA", 30.0)
+
+    def test_is_mounted_is_exact_and_normalizes_trailing_slash(self):
+        lines = [
+            "10 1 0:40 / /mnt rw,relatime shared:1 - ext4 /dev/sda rw\n",
+            "11 1 0:41 / /mnt/nfsA rw,relatime shared:2 - nfs4 127.0.0.2:/ rw\n",
+        ]
+        handle = mock.mock_open()
+        handle.return_value.readlines.return_value = lines
+        with mock.patch("builtins.open", handle):
+            self.assertTrue(setup.is_mounted("/mnt/nfsA"))
+            self.assertTrue(setup.is_mounted("/mnt/nfsA/"))
+            self.assertFalse(setup.is_mounted("/mnt/nfsB"))
 
     def test_seed_rejects_source_inside_mount(self):
         with tempfile.TemporaryDirectory() as temp:

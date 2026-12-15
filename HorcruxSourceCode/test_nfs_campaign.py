@@ -223,6 +223,84 @@ class NfsMainTest(unittest.TestCase):
             self.assertEqual(state["next_segment"], 2)
             self.assertEqual(state["total_recoveries"], 0)
 
+    def test_main_soft_remounts_after_previous_mount_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            state["consecutive_mount_failures"] = 1
+            campaign.common._write_campaign_state(temp, state)
+            args = campaign._parse_args([
+                "--run-dir", temp,
+                "--mounts", "/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC",
+                "--fuzzer-config", __file__,
+                "--setup-path", __file__,
+                "--total-fuzz-sec", "1",
+                "--allow-missing-guidance",
+            ])
+            args.initial_setup = False
+            proc = mock.Mock()
+            proc.poll.return_value = 0
+            proc.pid = 123
+            proc.returncode = 0
+            summary = {
+                "startup_ok": True, "startup_allowed": True,
+                "stop_reason": "duration", "elapsed_sec": 1.0,
+                "bugs": 0, "trace_ready_failures": 0,
+                "server_cov_ready_failures": 0,
+            }
+            with mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(os, "geteuid", create=True,
+                                      return_value=0), \
+                    mock.patch.object(campaign, "_parse_args",
+                                      return_value=args), \
+                    mock.patch.object(
+                        campaign.common, "_install_signal_handlers",
+                        return_value={}), \
+                    mock.patch.object(
+                        campaign.common, "_restore_signal_handlers"), \
+                    mock.patch.object(
+                        campaign, "_load_fuzzer_config",
+                        return_value={
+                            "fuzzer": "/tmp/dfsFuzzer.py", "args": [],
+                            "restore_cmd": "bash restore_nfs.sh",
+                            "restore_conf": "", "restore_timeout": 600.0,
+                            "dfs_type": "nfs", "top_marker": None,
+                            "server_cov_bin": "/tmp/cov",
+                            "trace_bin": "/tmp/trace",
+                        }), \
+                    mock.patch.object(
+                        campaign, "_check_nfs", return_value=(True, [])), \
+                    mock.patch.object(
+                        campaign, "_fast_health", return_value=(True, [])), \
+                    mock.patch.object(campaign, "_remount_nfs") as remount, \
+                    mock.patch.object(
+                        campaign, "_monitor_nfs_fuzzer",
+                        return_value="exited"), \
+                    mock.patch.object(
+                        campaign.common, "_fuzzer_command",
+                        return_value=["fuzzer"]), \
+                    mock.patch.object(
+                        campaign.subprocess, "Popen",
+                        return_value=proc), \
+                    mock.patch.object(
+                        campaign.common, "_stop_fuzzer"), \
+                    mock.patch.object(
+                        campaign.common, "_fuzzer_started",
+                        return_value=True), \
+                    mock.patch.object(
+                        campaign.common, "_read_summary",
+                        side_effect=[{}, summary]), \
+                    mock.patch.object(
+                        campaign.common, "_feedback_bug_count",
+                        return_value=None), \
+                    mock.patch.object(
+                        campaign.common, "_read_guidance",
+                        return_value=None):
+                self.assertEqual(campaign.main([]), 0)
+            remount.assert_called_once_with(args)
+            state = campaign.common._load_campaign_state(temp)
+            self.assertEqual(state["consecutive_mount_failures"], 0)
+            self.assertEqual(state["total_fuzz_sec"], 1.0)
+
 
 class NfsMonitorTest(unittest.TestCase):
     def _proc(self):

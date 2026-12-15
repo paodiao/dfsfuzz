@@ -91,6 +91,8 @@ Modes:
   for all three clients, followed by the full health check.  If `umount -f`
   leaves a mount busy it fails by default; `umount -l` is only used when
   `--allow-lazy-umount` is passed explicitly (it can leave old NFS state).
+  Only exact `nfs`/`nfs4` mounts are unmounted; a non-NFS mount at a client
+  path is refused.
 - `--seed-source PATH`: rsync the seed into the export TOP and baseline
   (each rsync timeout 90s), `sync`, and verify all three client views have
   the same counts.  This is for a fresh campaign only.
