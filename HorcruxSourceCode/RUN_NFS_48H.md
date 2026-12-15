@@ -1,6 +1,8 @@
 # NFS 48h 运行记录
 
-> 状态：NFS 单机 3-mount 运行记录/runbook；记录日期：2026-11-30。
+> 状态：NFS 单机 3-mount **standalone 48h / legacy 基线**；记录日期：2026-11-30。
+> 72h 自动分段、反馈续跑和恢复 campaign 见
+> [`restore/NFS_CAMPAIGN.md`](restore/NFS_CAMPAIGN.md)。
 > Restore 脚本参考：[`restore/README.md`](restore/README.md)。
 > 文档索引：[`../docs/README.md`](../docs/README.md)。
 

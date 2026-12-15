@@ -1,0 +1,239 @@
+# NFS segmented campaign runbook
+
+This runbook is for the single-host NFSv4.2 setup with one export and three
+independent clients (1 nfsd + 1 export + 3 NFSv4 clients):
+
+```text
+/mnt/nfsA -> 127.0.0.2:/ (UTS nfsA)
+/mnt/nfsB -> 127.0.0.3:/ (UTS nfsB)
+/mnt/nfsC -> 127.0.0.4:/ (UTS nfsC)
+server export TOP: /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer
+baseline:          /mnt/tbdisk/horcrux-nfs-baseline
+```
+
+Manual mount preparation and the historical 48h standalone run are in
+[`../RUN_NFS_48H.md`](../RUN_NFS_48H.md).  The GlusterFS segmented campaign is
+in [`GLUSTERFS_CAMPAIGN.md`](GLUSTERFS_CAMPAIGN.md).
+
+## Why 1-hour segments
+
+GlusterFS is segmented at 6 minutes because its FUSE clients have a 600s
+ASan/synctask idle-worker CHECK.  NFS clients are kernel mounts and do not
+have that failure mode.  NFS segments exist for checkpointing, cumulative
+feedback/guidance state, and bounded recovery.
+
+Timeouts follow the EIFuzz/syzkaller defaults plus a small margin for
+Horcrux's metadata waits:
+
+- EIFuzz `VMRunningTime = 1h`;
+- EIFuzz `NoOutput = 5min`, `NoOutputRunningTime = 6min`;
+- Horcrux NFS segment: `1h`;
+- segment hard watchdog: `3720s` (62min = 1h + 2min);
+- fuzzer single-round execution timeout: `--operation-timeout-sec 360`
+  (6min = 5min + 1min);
+- no-new-round stall watchdog: `--stall-timeout-sec 420` (7min =
+  6min + 1min).
+
+The 5/6/7 minute values are per-round protection; the 1-hour value is the
+normal segment length.  The segment hard watchdog only fires if the whole
+segment is stuck.
+
+## Normal segment vs recovery
+
+Normal segments do **not** remount the three NFS clients.  They only verify
+nfsd, the export, and the three mounts, then run the fuzzer.  This preserves
+the NFSv4 clientids/leases and matches the existing 48h run.  Segment records
+use `action="normal_segment"`; a mount failure below the escalation threshold
+uses `action="soft_remount_next"`.
+
+A recovery (and only a recovery or a mount-failure soft repair) remounts the
+clients:
+
+```text
+stop fuzzer
+-> restore_nfs.sh (server-side export restore)
+-> setup_nfs.py --remount
+-> verify nfsd/export/mount/clientid
+-> same run-dir --resume-feedback
+```
+
+`setup_nfs.py` never restarts nfsd automatically.  If nfsd has no threads or
+the export is missing, the recovery fails and the campaign counts failures;
+fix nfsd manually (5.15 can panic on an unconditional restart).
+
+## NFS setup and health
+
+`restore/setup_nfs.py` provides the client-side operations:
+
+```bash
+sudo python3 /home/HorcruxSourceCode/restore/setup_nfs.py \
+  --mounts /mnt/nfsA /mnt/nfsB /mnt/nfsC \
+  --server-ips 127.0.0.2 127.0.0.3 127.0.0.4 \
+  --hostnames nfsA nfsB nfsC \
+  --mount-opts vers=4.2,actimeo=0,noac \
+  --export-top /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer \
+  --baseline /mnt/tbdisk/horcrux-nfs-baseline \
+  --check
+```
+
+Modes:
+
+- `--check`: nfsd threads, export, exact `mountinfo` entries with
+  `nfs/nfs4` and the expected `addr=127.0.0.2/3/4`, `/proc/fs/nfsfs/servers`
+  and `/proc/fs/nfsd/clients` clientid/name checks.
+- `--remount`: `umount -f` (fallback `-l`), then
+  `unshare --uts sh -c 'hostname nfsA; mount -t nfs ... 127.0.0.2:/ /mnt/nfsA'`
+  for all three clients, followed by the full health check.
+- `--seed-source PATH`: rsync the seed into the export TOP and baseline,
+  `sync`, and verify all three client views have the same counts.  This is
+  for a fresh campaign only.
+- `--dry-run`: print the plan without changes.
+
+v1 of `setup_nfs.py` is for the single-host `NFS_SERVER=local` setup.  A
+remote NFS server can still use `restore_nfs.sh` over SSH for per-round and
+recovery tree restore, but remote initial seeding/remount automation is out
+of scope.
+
+Health checks are non-blocking with respect to the NFS mount: they read
+`/proc/self/mountinfo` and `/proc/fs/nfsd/threads`; they do not `stat` a
+possibly hung NFS path.
+
+## Fuzzer config
+
+Copy [`nfs_campaign1.fuzzer.json`](nfs_campaign1.fuzzer.json) to the VM path
+used by `--fuzzer-config` (for example
+`/root/nfs_campaign1.fuzzer.json`) and adjust paths if needed.
+
+Key requirements:
+
+```text
+--dfs-type nfs
+--restore-cmd bash /home/HorcruxSourceCode/restore/restore_nfs.sh
+--restore-conf /home/HorcruxSourceCode/restore/restore.conf
+--collect-feedback
+--feedback-keep summary     (requires --dag-bin; use raw if disk allows)
+--dag-bin /home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag
+--trace-bin /home/HorcruxSourceCode/native/trace/horcrux-trace
+--server-cov-bin /home/HorcruxSourceCode/native/cov/horcrux-cov-server
+--operation-timeout-sec 360
+```
+
+Do not pass `--trace-bpf` or `--glusterfs-fuse-so` for NFS;
+`horcrux-trace --dfs nfs` finds `nfs_trace.bpf.o` relative to its binary.
+NFS feedback requires both the NFS tracer and the server remote-KCOV
+collector.  If `trace_ready_failures` or `server_cov_ready_failures` is
+nonzero, rounds are discarded; the campaign records `collector_failure` and
+stops with status 6 instead of silently running without feedback.  Use
+`--ignore-collector-failures` only for diagnosis.
+
+## Running the campaign
+
+Prepare the NFS server, export, baseline, restore.conf, and client mount
+identity per `RUN_NFS_48H.md` / `single-host-multi-client.md`.  Run in
+`tmux`/`screen`/systemd.  Fresh campaign:
+
+```bash
+sudo python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
+  --run-dir /mnt/tbdisk/horcrux-runs/nfs_campaign1 \
+  --feedback-dir /mnt/tbdisk/horcrux-runs/nfs_campaign1 \
+  --mounts /mnt/nfsA /mnt/nfsB /mnt/nfsC \
+  --top-marker test_dfs_fuzzer \
+  --fuzzer-config /root/nfs_campaign1.fuzzer.json \
+  --setup-server-ips 127.0.0.2 127.0.0.3 127.0.0.4 \
+  --setup-hostnames nfsA nfsB nfsC \
+  --setup-export-top /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer \
+  --setup-baseline /mnt/tbdisk/horcrux-nfs-baseline \
+  --segment-sec 1h \
+  --total-fuzz-sec 72h \
+  --hard-mount-age-sec 3720 \
+  --stall-timeout-sec 420 \
+  --initial-setup \
+  --initial-seed-source /home/HorcruxSourceCode/shared
+```
+
+`--initial-setup` remounts the three clients and verifies them; if
+`--initial-seed-source` is present it also seeds export TOP + baseline and
+checks the three views.  It requires a fresh run-dir/feedback-dir.  Do not
+use it on an existing campaign.
+
+If the mounts and tree are already prepared, omit `--initial-setup` and
+`--initial-seed-source`; the runner performs a full health check first and
+refuses to start if they are not ready.
+
+Resume with the same command **without** `--initial-*`:
+
+```bash
+sudo python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
+  --run-dir /mnt/tbdisk/horcrux-runs/nfs_campaign1 \
+  --feedback-dir /mnt/tbdisk/horcrux-runs/nfs_campaign1 \
+  --mounts /mnt/nfsA /mnt/nfsB /mnt/nfsC \
+  --top-marker test_dfs_fuzzer \
+  --fuzzer-config /root/nfs_campaign1.fuzzer.json \
+  --setup-server-ips 127.0.0.2 127.0.0.3 127.0.0.4 \
+  --setup-hostnames nfsA nfsB nfsC \
+  --setup-export-top /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer \
+  --setup-baseline /mnt/tbdisk/horcrux-nfs-baseline \
+  --segment-sec 1h \
+  --total-fuzz-sec 72h \
+  --hard-mount-age-sec 3720 \
+  --stall-timeout-sec 420
+```
+
+If `campaign/recovery_pending.json` exists, recovery runs before the target
+check and before any normal segment.  If the fuzzer config lacks
+`--restore-cmd`/`--restore-conf`, add
+`--recovery-seed-source /home/HorcruxSourceCode/shared` on the recovery
+command.  Do not manually restore/remount and then run `dfsFuzzer.py`
+directly; that bypasses campaign state and pending recovery.
+
+## Segment loop and decisions
+
+```text
+startup: load state -> load config -> initial setup/check -> load pending
+loop:
+  pending recovery (if any) -> restore_nfs + setup_nfs remount -> resume
+  target/wall check
+  normal prepare: health check; unhealthy -> soft remount -> if still bad, recovery
+  launch fuzzer (operation-timeout 360s)
+  monitor: mountinfo/nfsd health + consistency.csv stall (420s) + hard age (3720s)
+  stop fuzzer
+  read summary/guidance/pending/collector counters
+  decide normal / soft mount failure / recovery / stop
+```
+
+Recovery triggers:
+
+- suspected oracle bug (`--recover-on-bug`, default on);
+- stalled round (`--recover-on-stall`, default on);
+- hard segment timeout (`--recover-on-timeout`, default on);
+- normal remount failure / post-recovery unhealthy;
+- repeated `unhealthy` or `stop_reason == "oracle_errors"` mount failures
+  (`--mount-failure-escalate-after`, default 2).
+
+Normal `unhealthy`/`oracle_errors` uses a soft client remount first; repeated
+failures or remount failure escalate to full recovery.  There is no ASan
+classifier for NFS; `--recover-on-asan` is not an NFS campaign option.
+
+Exit codes:
+
+- `0`: target or per-invocation wall limit reached;
+- `2`: config/state/I/O/setup/health/precondition failure;
+- `3`: new bug with `--no-recover-on-bug` (and no `--continue-on-bug`);
+- `5`: fuzzer startup refused;
+- `6`: recovery limits, collector failure, fatal guidance error, fuzzer
+  failure, or disabled stall/timeout recovery;
+- `130`: SIGINT/SIGTERM/SIGHUP.
+
+## Operational limits
+
+- six-minute/510s FUSE logic does **not** apply to NFS;
+- NFS segment: 1h, hard watchdog 62min, stall watchdog 7min;
+- per-round fuzzer execution timeout: 6min;
+- normal segments do not remount clients;
+- recovery restores server export and remounts clients;
+- nfsd is never restarted automatically;
+- one active fuzzer per run-dir/feedback-dir;
+- keep `NFS_BASELINE`, `restore.conf`, export TOP, and run-dir on reliable
+  local storage; do not put run-dir under an NFS mount;
+- check `df -h` for the VM root disk; `--feedback-keep summary` deletes
+  successful raw rounds but keeps CSV/log/state files.

@@ -1,0 +1,16 @@
+{
+  "fuzzer": "/home/HorcruxSourceCode/dfsFuzzer.py",
+  "args": [
+    "--dfs-type", "nfs",
+    "--initial-tree", "generated",
+    "--seed", "1",
+    "--restore-cmd", "bash /home/HorcruxSourceCode/restore/restore_nfs.sh",
+    "--restore-conf", "/home/HorcruxSourceCode/restore/restore.conf",
+    "--collect-feedback",
+    "--feedback-keep", "summary",
+    "--dag-bin", "/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag",
+    "--trace-bin", "/home/HorcruxSourceCode/native/trace/horcrux-trace",
+    "--server-cov-bin", "/home/HorcruxSourceCode/native/cov/horcrux-cov-server",
+    "--operation-timeout-sec", "360"
+  ]
+}

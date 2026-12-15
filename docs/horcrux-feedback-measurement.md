@@ -12,8 +12,10 @@
 > 只采集两类指标，用于和 EIFuzz/Monarch 基线对比。
 > 当前操作入口：
 > [`HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md)
-> 11.3（standalone resume）；72h campaign 见
-> [`HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md)；
+> 11.3（standalone resume）；72h GlusterFS campaign 见
+> [`HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md)，
+> NFS campaign 见
+> [`HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md)；
 > 文档索引：[`README.md`](README.md)。
 > 相关：`docs/single-host-multi-client.md`、
 > `HorcruxSourceCode/README.md`、

@@ -5,6 +5,8 @@
 > [`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md).
 > GlusterFS 72h segmented campaign, recovery, and state runbook:
 > [`GLUSTERFS_CAMPAIGN.md`](GLUSTERFS_CAMPAIGN.md).
+> NFS 72h segmented campaign, recovery, and state runbook:
+> [`NFS_CAMPAIGN.md`](NFS_CAMPAIGN.md).
 > Documentation map: [`../../docs/README.md`](../../docs/README.md).
 
 This directory contains the per-DFS restore hooks used by
@@ -26,6 +28,8 @@ restore_hmdfs.sh       # offline agent/unmount/rsync/remount
 restore_hmdfs_shared.sh # 3 mounts of one source, no agents
 restore_glusterfs.sh   # one client-side logical restore, no unmount
 restore_nfs.sh         # server-side export-directory restore, no unmount
+setup_glusterfs.py     # GlusterFS initial/remount/rebootstrap helper
+setup_nfs.py           # NFS three-client mount/remount/health helper
 ```
 
 ## Requirements
@@ -335,6 +339,11 @@ used by `glusterfs` and `glusterfsd` and requires the Horcrux markers
 EIFuzz-original library is rejected without changing the running setup.
 
 ## NFS
+
+For the 72h segmented campaign (1h segments, 6min round execution timeout,
+7min stall watchdog, recovery remount, state/pending) see
+[`NFS_CAMPAIGN.md`](NFS_CAMPAIGN.md).  The standalone 48h run is documented
+in [`../RUN_NFS_48H.md`](../RUN_NFS_48H.md).
 
 `restore_nfs.sh` restores the **server-side export directory**:
 

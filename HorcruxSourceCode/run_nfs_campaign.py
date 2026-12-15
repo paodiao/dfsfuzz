@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+"""Segmented NFS campaign for the single-host three-client Horcrux setup.
+
+Unlike GlusterFS, NFSv4 clients are kernel mounts and do not have the 600s
+FUSE/ASan idle-worker problem.  A segment is therefore a checkpoint/recovery
+unit, not a mount-generation workaround.  Normal 1-hour segments reuse the
+existing clients; only mount failures or recovery remount them.
+
+The runner deliberately uses ``restore_nfs.sh`` for server-side tree restore
+and ``restore/setup_nfs.py`` for client health/remount.  It never restarts
+nfsd automatically.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+import campaign_common as common
+from restore import setup_nfs as nfs_setup
+
+CampaignError = common.CampaignError
+DEFAULT_CAMPAIGN_STATE = common.DEFAULT_CAMPAIGN_STATE
+log = common.log
+
+RESERVED_FUZZER_OPTIONS = {
+    "--mounts": 3,
+    "--run-dir": 1,
+    "--duration": 1,
+    "--resume-feedback": 0,
+    "--feedback-dir": 1,
+    "--max-iterations": 1,
+    "--dry-run": 0,
+    "--skip-initial-check": 0,
+    "--stop-on-bug": 0,
+    "--stop-marker": 1,
+}
+
+DEFAULT_SEGMENT_SEC = 3600
+DEFAULT_HARD_AGE_SEC = 3720.0
+DEFAULT_STALL_SEC = 420.0
+
+
+def _load_fuzzer_config(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise CampaignError("cannot read fuzzer config %s: %s" %
+                            (path, exc)) from exc
+    if not isinstance(payload, dict):
+        raise CampaignError("fuzzer config must be a JSON object")
+    fuzzer = payload.get("fuzzer")
+    args = payload.get("args")
+    if not isinstance(fuzzer, str) or not fuzzer:
+        raise CampaignError("fuzzer config needs a non-empty 'fuzzer' path")
+    if not isinstance(args, list) or not all(isinstance(item, str)
+                                             for item in args):
+        raise CampaignError("fuzzer config 'args' must be a list of strings")
+    fuzzer = os.path.abspath(os.path.expanduser(fuzzer))
+    if not os.path.isfile(fuzzer):
+        raise CampaignError("fuzzer executable not found: %s" % fuzzer)
+    if common._option_value(args, "--dfs-type") != "nfs":
+        raise CampaignError("NFS campaign requires --dfs-type nfs")
+    if "--collect-feedback" not in args:
+        raise CampaignError("campaign requires --collect-feedback in fuzzer args")
+    restore_cmd = (common._option_value(args, "--restore-cmd") or "").strip()
+    restore_conf_raw = (common._option_value(args, "--restore-conf")
+                        or "").strip()
+    restore_conf = ""
+    if restore_conf_raw:
+        restore_conf = os.path.abspath(
+            os.path.expanduser(restore_conf_raw))
+        if not os.path.isfile(restore_conf):
+            raise CampaignError("--restore-conf not found: %s" %
+                                restore_conf)
+    restore_timeout = common._option_float(
+        args, "--restore-timeout-sec", 600.0)
+    server_cov = (common._option_value(args, "--server-cov-bin") or "").strip()
+    trace_bin = (common._option_value(args, "--trace-bin") or "").strip()
+    if not server_cov:
+        raise CampaignError(
+            "NFS campaign requires --server-cov-bin in fuzzer config")
+    if not trace_bin:
+        raise CampaignError(
+            "NFS campaign requires --trace-bin in fuzzer config")
+    index = 0
+    while index < len(args):
+        token = args[index]
+        for reserved in RESERVED_FUZZER_OPTIONS:
+            if token == reserved or token.startswith(reserved + "="):
+                raise CampaignError("fuzzer config must not set %s" % reserved)
+        if token == "--initial-tree":
+            if index + 1 >= len(args) or args[index + 1] != "generated":
+                raise CampaignError(
+                    "campaign only supports --initial-tree generated")
+            index += 2
+            continue
+        if token.startswith("--initial-tree=") and \
+                token.split("=", 1)[1] != "generated":
+            raise CampaignError(
+                "campaign only supports --initial-tree generated")
+        index += 1
+    return {
+        "fuzzer": fuzzer,
+        "args": list(args),
+        "restore_cmd": restore_cmd,
+        "restore_conf": restore_conf,
+        "restore_timeout": restore_timeout,
+        "dfs_type": "nfs",
+        "top_marker": common._option_value(args, "--top-marker"),
+        "server_cov_bin": server_cov,
+        "trace_bin": trace_bin,
+    }
+
+
+def _run_setup(args: argparse.Namespace, *, remount: bool = False,
+               check: bool = False, seed_source: str = "") -> None:
+    command = [
+        sys.executable, args.setup_path,
+        "--mounts", *args.mounts,
+        "--server-ips", *args.setup_server_ips,
+        "--hostnames", *args.setup_hostnames,
+        "--mount-opts", args.setup_mount_opts,
+        "--export-top", args.setup_export_top,
+        "--baseline", args.setup_baseline,
+        "--top-name", args.top_marker,
+        "--mount-timeout-sec", str(args.mount_timeout_sec),
+        "--umount-timeout-sec", str(args.umount_timeout_sec),
+        "--verify-timeout-sec", str(args.verify_timeout_sec),
+    ]
+    if remount:
+        command.append("--remount")
+    if check:
+        command.append("--check")
+    if seed_source:
+        command.extend(["--seed-source", seed_source])
+    timeout = float(args.setup_timeout_sec)
+    campaign_dir = common._campaign_dir(args.run_dir)
+    os.makedirs(campaign_dir, exist_ok=True)
+    log_path = os.path.join(campaign_dir, "setup-nfs.log")
+    log("+ " + " ".join(shlex.quote(part) for part in command))
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write("\n+ %s\n" % " ".join(
+            shlex.quote(part) for part in command))
+        handle.flush()
+        try:
+            result = subprocess.run(
+                command, stdout=handle, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise CampaignError(
+                "setup_nfs timed out after %.0fs" % timeout) from exc
+        except OSError as exc:
+            raise CampaignError("cannot run setup_nfs: %s" % exc) from exc
+    if result.returncode != 0:
+        raise CampaignError(
+            "setup_nfs failed with status %d; see %s" %
+            (result.returncode, log_path))
+
+
+def _check_nfs(args: argparse.Namespace) -> tuple[bool, list[str]]:
+    try:
+        return nfs_setup.health(
+            args.mounts, args.setup_server_ips,
+            export_top=args.setup_export_top,
+            check_export=True, check_clients=True,
+            hostnames=args.setup_hostnames)
+    except OSError as exc:
+        return False, [str(exc)]
+
+
+def _fast_health(args: argparse.Namespace) -> tuple[bool, list[str]]:
+    try:
+        return nfs_setup.health(
+            args.mounts, args.setup_server_ips,
+            export_top=args.setup_export_top,
+            check_export=False, check_clients=False)
+    except OSError as exc:
+        return False, [str(exc)]
+
+
+def _remount_nfs(args: argparse.Namespace) -> None:
+    last_error = None
+    for attempt in range(args.max_remount_failures + 1):
+        try:
+            _run_setup(args, remount=True)
+            healthy, errors = _check_nfs(args)
+            if not healthy:
+                raise CampaignError(
+                    "NFS clients unhealthy after remount: %s" %
+                    "; ".join(errors))
+            return
+        except CampaignError as exc:
+            last_error = exc
+            log("NFS remount attempt %d failed: %s" %
+                (attempt + 1, exc))
+    raise CampaignError("NFS remount failed: %s" % last_error)
+
+
+def _recovery_source_available(args: argparse.Namespace,
+                               fuzzer_config: dict) -> bool:
+    return bool(args.recovery_seed_source or args.initial_seed_source or
+                fuzzer_config.get("restore_cmd"))
+
+
+def _perform_recovery(args: argparse.Namespace, state: dict,
+                      fuzzer_config: dict, reason: str,
+                      segment: int) -> bool:
+    common._write_pending(args.run_dir, reason, segment=segment)
+    log("NFS recovery started: reason=%s segment=%d" % (reason, segment))
+    start = time.monotonic()
+    try:
+        seed_source = args.recovery_seed_source or args.initial_seed_source
+        if seed_source:
+            _run_setup(args, remount=True, seed_source=seed_source)
+        elif fuzzer_config.get("restore_cmd"):
+            # Restore the server export first, then replace the client
+            # generation so a stale NFS cache cannot leak into the next
+            # segment.
+            common._run_fuzzer_restore(args, fuzzer_config)
+            _run_setup(args, remount=True)
+        else:
+            raise CampaignError(
+                "NFS recovery needs --recovery-seed-source or a fuzzer "
+                "--restore-cmd")
+        healthy, errors = _check_nfs(args)
+        if not healthy:
+            raise CampaignError(
+                "NFS clients unhealthy after recovery: %s" %
+                "; ".join(errors))
+        common._clear_pending(args.run_dir)
+    except CampaignError as exc:
+        elapsed = time.monotonic() - start
+        state["total_recovery_sec"] = float(
+            state.get("total_recovery_sec", 0) or 0) + elapsed
+        state["total_recoveries"] = int(
+            state.get("total_recoveries", 0) or 0) + 1
+        state["consecutive_failures"] = int(
+            state.get("consecutive_failures", 0) or 0) + 1
+        state["consecutive_streak"] = int(
+            state.get("consecutive_streak", 0) or 0) + 1
+        state["last_recovery_reason"] = reason
+        common._write_campaign_state(args.run_dir, state)
+        log("NFS recovery failed after %s: %s" %
+            (common._format_seconds(elapsed), exc))
+        return False
+    elapsed = time.monotonic() - start
+    state["total_recovery_sec"] = float(
+        state.get("total_recovery_sec", 0) or 0) + elapsed
+    state["total_recoveries"] = int(
+        state.get("total_recoveries", 0) or 0) + 1
+    state["consecutive_mount_failures"] = 0
+    state["last_recovery_reason"] = reason
+    common._write_campaign_state(args.run_dir, state)
+    log("NFS recovery complete: reason=%s segment=%d elapsed=%s" %
+        (reason, segment, common._format_seconds(elapsed)))
+    return True
+
+
+def _recovery_reason_for(asan: str, new_bug: bool, outcome: str,
+                         args: argparse.Namespace) -> str:
+    del asan
+    if new_bug and args.recover_on_bug:
+        return "bug"
+    if outcome == "stalled" and args.recover_on_stall:
+        return "stalled"
+    if outcome == "hard_timeout" and args.recover_on_timeout:
+        return "hard_timeout"
+    return ""
+
+
+def _collector_failures(summary: dict) -> int:
+    total = 0
+    for key in ("trace_ready_failures", "server_cov_ready_failures"):
+        try:
+            total += max(0, int(summary.get(key, 0) or 0))
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def _file_signature(path: str):
+    try:
+        stat = os.stat(path)
+        return (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+
+
+def _monitor_nfs_fuzzer(proc: subprocess.Popen,
+                        args: argparse.Namespace,
+                        mount_start: float) -> str:
+    """Watch a 1h NFS segment without blocking on the NFS mount.
+
+    Three timeouts are layered:
+      - operation timeout inside the fuzzer (single round client execution);
+      - stall watchdog on consistency.csv (oracle/restore/startup hang);
+      - segment hard age (last-resort segment watchdog).
+    """
+    deadline = (mount_start + args.hard_mount_age_sec
+                if args.hard_mount_age_sec > 0 else None)
+    interval = max(0.2, float(args.health_interval_sec))
+    progress_path = os.path.join(args.run_dir, "consistency.csv")
+    started = False
+    last_progress = None
+    last_signature = None
+    while True:
+        if proc.poll() is not None:
+            return "exited"
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return "hard_timeout"
+        if not started:
+            if common._fuzzer_started(args.run_dir):
+                started = True
+                last_progress = now
+                last_signature = _file_signature(progress_path)
+            elif args.stall_timeout_sec > 0 and \
+                    now - mount_start >= args.stall_timeout_sec:
+                return "stalled"
+        else:
+            signature = _file_signature(progress_path)
+            if signature != last_signature:
+                last_signature = signature
+                last_progress = now
+            elif args.stall_timeout_sec > 0 and \
+                    now - last_progress >= args.stall_timeout_sec:
+                return "stalled"
+        healthy, _errors = _fast_health(args)
+        if proc.poll() is not None:
+            return "exited"
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return "hard_timeout"
+        if not healthy:
+            return "unhealthy"
+        remaining = (deadline - now) if deadline is not None else interval
+        if remaining <= common.HEALTH_PROBE_RESERVE_SEC:
+            time.sleep(max(0.0, min(interval, remaining)))
+        else:
+            time.sleep(max(0.0, min(interval, remaining)))
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--feedback-dir", default="")
+    parser.add_argument("--mounts", nargs=3, required=True,
+                        metavar=("A", "B", "C"))
+    parser.add_argument("--top-marker", default="test_dfs_fuzzer")
+    parser.add_argument("--fuzzer-config", required=True)
+    parser.add_argument("--segment-sec", type=common._duration,
+                        default=DEFAULT_SEGMENT_SEC)
+    parser.add_argument("--total-sec", type=lambda value:
+                        common._duration(value, allow_zero=True), default=0)
+    parser.add_argument("--total-fuzz-sec", type=lambda value:
+                        common._duration(value, allow_zero=True), default=None,
+                        help="cumulative fuzzing budget; omitted keeps state; "
+                             "0 clears it")
+    parser.add_argument("--hard-mount-age-sec", type=float,
+                        default=DEFAULT_HARD_AGE_SEC,
+                        help="segment watchdog; 0 disables")
+    parser.add_argument("--stall-timeout-sec", type=float,
+                        default=DEFAULT_STALL_SEC,
+                        help="no new consistency.csv round; 0 disables")
+    parser.add_argument("--health-interval-sec", type=float, default=5.0)
+    parser.add_argument("--setup-path", default="")
+    parser.add_argument("--setup-server-ips", nargs=3,
+                        default=list(nfs_setup.DEFAULT_SERVER_IPS),
+                        metavar=("A", "B", "C"))
+    parser.add_argument("--setup-hostnames", nargs=3,
+                        default=list(nfs_setup.DEFAULT_HOSTNAMES),
+                        metavar=("A", "B", "C"))
+    parser.add_argument("--setup-mount-opts",
+                        default=nfs_setup.DEFAULT_MOUNT_OPTS)
+    parser.add_argument("--setup-export-top",
+                        default="/mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer")
+    parser.add_argument("--setup-baseline",
+                        default="/mnt/tbdisk/horcrux-nfs-baseline")
+    parser.add_argument("--setup-timeout-sec", type=float, default=180.0)
+    parser.add_argument("--mount-timeout-sec", type=float, default=120.0)
+    parser.add_argument("--umount-timeout-sec", type=float, default=30.0)
+    parser.add_argument("--verify-timeout-sec", type=float, default=15.0)
+    parser.add_argument("--initial-setup", action="store_true")
+    parser.add_argument("--initial-seed-source", default="")
+    parser.add_argument("--recovery-seed-source", default="")
+    parser.add_argument("--stop-grace-sec", type=float, default=30.0)
+    parser.add_argument("--term-grace-sec", type=float, default=10.0)
+    parser.add_argument("--max-remount-failures", type=int, default=1)
+    parser.add_argument("--max-recovery-failures", type=int, default=3)
+    parser.add_argument("--max-recovery-streak", type=int, default=10)
+    parser.add_argument("--mount-failure-escalate-after", type=int, default=2)
+    parser.add_argument("--continue-on-bug", action="store_true",
+                        help="deprecated; recovery is enabled by default")
+    parser.add_argument("--recover-on-bug", dest="recover_on_bug",
+                        action="store_true", default=True)
+    parser.add_argument("--no-recover-on-bug", dest="recover_on_bug",
+                        action="store_false", help=argparse.SUPPRESS)
+    parser.add_argument("--recover-on-timeout", dest="recover_on_timeout",
+                        action="store_true", default=True)
+    parser.add_argument("--no-recover-on-timeout", dest="recover_on_timeout",
+                        action="store_false", help=argparse.SUPPRESS)
+    parser.add_argument("--recover-on-stall", dest="recover_on_stall",
+                        action="store_true", default=True)
+    parser.add_argument("--no-recover-on-stall", dest="recover_on_stall",
+                        action="store_false", help=argparse.SUPPRESS)
+    parser.add_argument("--ignore-collector-failures", action="store_true")
+    parser.add_argument("--allow-missing-guidance", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.top_marker or "/" in args.top_marker or \
+            args.top_marker in (".", ".."):
+        parser.error("--top-marker must be a single path component")
+    if args.segment_sec <= 0:
+        parser.error("--segment-sec must be positive")
+    if args.hard_mount_age_sec < 0:
+        parser.error("--hard-mount-age-sec must be >= 0")
+    if args.hard_mount_age_sec > 0 and \
+            args.segment_sec >= args.hard_mount_age_sec:
+        parser.error("--segment-sec must be below --hard-mount-age-sec")
+    if args.stall_timeout_sec < 0:
+        parser.error("--stall-timeout-sec must be >= 0")
+    if args.health_interval_sec <= 0:
+        parser.error("--health-interval-sec must be positive")
+    if args.max_remount_failures < 0:
+        parser.error("--max-remount-failures must be >= 0")
+    if args.max_recovery_failures < 0:
+        parser.error("--max-recovery-failures must be >= 0")
+    if args.max_recovery_streak < 0:
+        parser.error("--max-recovery-streak must be >= 0")
+    if args.mount_failure_escalate_after < 1:
+        parser.error("--mount-failure-escalate-after must be >= 1")
+    if args.continue_on_bug and args.recover_on_bug:
+        parser.error("--continue-on-bug requires --no-recover-on-bug")
+    if args.initial_seed_source and not args.initial_setup:
+        parser.error("--initial-seed-source requires --initial-setup")
+    args.run_dir = os.path.abspath(os.path.expanduser(args.run_dir))
+    if args.feedback_dir:
+        args.feedback_dir = os.path.abspath(
+            os.path.expanduser(args.feedback_dir))
+    args.mounts = [os.path.abspath(os.path.expanduser(path))
+                   for path in args.mounts]
+    args.setup_export_top = os.path.abspath(
+        os.path.expanduser(args.setup_export_top))
+    args.setup_baseline = os.path.abspath(
+        os.path.expanduser(args.setup_baseline))
+    for label, value in (("--setup-export-top", args.setup_export_top),
+                         ("--setup-baseline", args.setup_baseline)):
+        if os.path.normpath(value) == os.path.sep:
+            parser.error("%s must not be /" % label)
+    if args.top_marker not in args.setup_export_top:
+        parser.error("--setup-export-top must contain --top-marker %r" %
+                     args.top_marker)
+    if args.initial_seed_source:
+        args.initial_seed_source = os.path.abspath(
+            os.path.expanduser(args.initial_seed_source))
+        if not os.path.isdir(args.initial_seed_source):
+            parser.error("--initial-seed-source is not a directory: %s" %
+                         args.initial_seed_source)
+    if args.recovery_seed_source:
+        args.recovery_seed_source = os.path.abspath(
+            os.path.expanduser(args.recovery_seed_source))
+        if not os.path.isdir(args.recovery_seed_source):
+            parser.error("--recovery-seed-source is not a directory: %s" %
+                         args.recovery_seed_source)
+    if not args.setup_path:
+        here = os.path.dirname(os.path.abspath(__file__))
+        args.setup_path = os.path.join(here, "restore", "setup_nfs.py")
+    args.setup_path = os.path.abspath(os.path.expanduser(args.setup_path))
+    if not os.path.isfile(args.setup_path):
+        parser.error("setup_nfs.py not found: %s" % args.setup_path)
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    if os.name != "posix":
+        log("campaign requires a POSIX host")
+        return 2
+    if os.geteuid() != 0:
+        log("campaign must run as root")
+        return 2
+    try:
+        os.makedirs(args.run_dir, exist_ok=True)
+    except OSError as exc:
+        log("cannot create run-dir %s: %s" % (args.run_dir, exc))
+        return 2
+    feedback_root = common._feedback_root(args.run_dir, args.feedback_dir)
+    try:
+        lock = common._acquire_lock(
+            os.path.join(args.run_dir, "campaign.lock"))
+    except (CampaignError, OSError) as exc:
+        log("cannot acquire campaign lock: %s" % exc)
+        return 2
+    state = None
+    previous_signals = common._install_signal_handlers()
+    try:
+        state = common._load_campaign_state(args.run_dir)
+        now = time.time()
+        if args.total_fuzz_sec is not None:
+            state["target_fuzz_sec"] = float(args.total_fuzz_sec)
+        common._print_campaign_state("campaign resume", state)
+        if not float(state.get("first_started_at", 0) or 0):
+            state["first_started_at"] = now
+        state["last_started_at"] = now
+        state["last_invocation_fuzz_sec"] = 0.0
+        state["next_segment"] = max(
+            1, int(state.get("next_segment", 1) or 1))
+        common._write_campaign_state(args.run_dir, state)
+
+        fuzzer_config = _load_fuzzer_config(args.fuzzer_config)
+        config_top = fuzzer_config.get("top_marker")
+        if config_top is not None and config_top != args.top_marker:
+            log("fuzzer config --top-marker %r does not match campaign "
+                "--top-marker %r" % (config_top, args.top_marker))
+            return 2
+        if not _recovery_source_available(args, fuzzer_config):
+            log("recovery requires --recovery-seed-source, "
+                "--initial-seed-source, or a fuzzer --restore-cmd")
+            return 2
+
+        pending = common._read_pending(args.run_dir)
+        if args.initial_setup:
+            if common._initial_run_state_exists(args.run_dir, feedback_root):
+                log("--initial-setup requires a fresh run-dir/feedback-dir")
+                return 2
+            _run_setup(args, remount=True,
+                       seed_source=args.initial_seed_source)
+        elif not pending:
+            # A pending recovery owns the next mount/restore action.  Do not
+            # reject an unhealthy mount before giving recovery a chance.
+            healthy, errors = _check_nfs(args)
+            if not healthy:
+                log("NFS mounts are not ready: %s" % "; ".join(errors))
+                log("run setup_nfs.py --remount or pass --initial-setup")
+                return 2
+
+        if pending:
+            log("found pending recovery from a previous campaign: %s" %
+                (pending.get("reason") or "unknown"))
+        prior_summary = common._read_summary(args.run_dir) or {}
+        prior_bugs = int(prior_summary.get("bugs", 0) or 0)
+        feedback_bugs = common._feedback_bug_count(feedback_root)
+        if feedback_bugs is not None and feedback_bugs > prior_bugs:
+            prior_bugs = feedback_bugs
+        previous_guidance = common._read_guidance(args.run_dir)
+        segment = int(state.get("next_segment", 1) or 1)
+        invocation_start = time.monotonic()
+
+        while True:
+            pending = common._read_pending(args.run_dir)
+            recovered = False
+            if pending:
+                reason = str(pending.get("reason") or "pending")
+                log("pending recovery: reason=%s segment=%d" %
+                    (reason, segment))
+                if not _perform_recovery(args, state, fuzzer_config,
+                                         reason, segment):
+                    failures = int(
+                        state.get("consecutive_failures", 0) or 0)
+                    streak = int(
+                        state.get("consecutive_streak", 0) or 0)
+                    if (args.max_recovery_failures > 0 and
+                            failures >= args.max_recovery_failures) or \
+                            (args.max_recovery_streak > 0 and
+                             streak >= args.max_recovery_streak):
+                        log("recovery retry limit reached (failures=%d, "
+                            "streak=%d); stopping" % (failures, streak))
+                        return 6
+                    time.sleep(1.0)
+                    continue
+                recovered = True
+
+            target = float(state.get("target_fuzz_sec", 0) or 0)
+            total_fuzz = float(state.get("total_fuzz_sec", 0) or 0)
+            if target > 0 and total_fuzz >= target:
+                log("target fuzz duration reached: %s/%s" %
+                    (common._format_seconds(total_fuzz),
+                     common._format_seconds(target)))
+                break
+            if args.total_sec > 0 and \
+                    time.monotonic() - invocation_start >= args.total_sec:
+                log("invocation wall duration reached")
+                break
+
+            if not pending:
+                healthy, errors = _fast_health(args)
+                if not healthy:
+                    log("NFS mounts unhealthy before segment: %s" %
+                        "; ".join(errors))
+                    try:
+                        _remount_nfs(args)
+                    except CampaignError as exc:
+                        log("NFS soft remount failed: %s" % exc)
+                        common._write_pending(
+                            args.run_dir, "remount_failure", segment=segment)
+                        state["consecutive_streak"] = int(
+                            state.get("consecutive_streak", 0) or 0) + 1
+                        common._write_campaign_state(args.run_dir, state)
+                        if args.max_recovery_streak > 0 and \
+                                state["consecutive_streak"] >= \
+                                args.max_recovery_streak:
+                            log("recovery streak reached (remount failure); "
+                                "stopping")
+                            return 6
+                        continue
+                    healthy, errors = _check_nfs(args)
+                    if not healthy:
+                        common._write_pending(
+                            args.run_dir, "unhealthy", segment=segment)
+                        state["consecutive_streak"] = int(
+                            state.get("consecutive_streak", 0) or 0) + 1
+                        common._write_campaign_state(args.run_dir, state)
+                        if args.max_recovery_streak > 0 and \
+                                state["consecutive_streak"] >= \
+                                args.max_recovery_streak:
+                            log("recovery streak reached (unhealthy mounts); "
+                                "stopping")
+                            return 6
+                        continue
+
+            segment = max(segment, int(state.get("next_segment", 1) or 1))
+            state["next_segment"] = segment + 1
+            state["last_segment"] = segment
+            state["last_segment_started_at"] = time.time()
+            state["last_segment_elapsed_sec"] = 0.0
+            common._write_campaign_state(args.run_dir, state)
+
+            common._clear_summary(args.run_dir)
+            common._clear_started_marker(args.run_dir)
+            mount_start = time.monotonic()
+            mount_wall_start = time.time()
+            resume = common._resume_ready(feedback_root)
+            if resume and not common._read_guidance(args.run_dir) and \
+                    not args.allow_missing_guidance:
+                log("resume has no guidance_state.json; start a new run-dir "
+                    "or pass --allow-missing-guidance")
+                return 2
+            command = common._fuzzer_command(
+                fuzzer_config, run_dir=args.run_dir, mounts=args.mounts,
+                top_marker=args.top_marker, segment_sec=args.segment_sec,
+                feedback_dir=args.feedback_dir, resume=resume,
+                recover_on_bug=args.recover_on_bug,
+                stop_marker=common._pending_path(args.run_dir))
+            campaign_dir = common._campaign_dir(args.run_dir)
+            os.makedirs(campaign_dir, exist_ok=True)
+            segment_log = os.path.join(
+                campaign_dir, "segment-%06d.fuzzer.log" % segment)
+            proc = None
+            outcome = ""
+            try:
+                with open(segment_log, "ab", buffering=0) as log_handle:
+                    log_handle.write(("\n+ %s\n" % " ".join(
+                        shlex.quote(part) for part in command)).encode("utf-8"))
+                    proc = subprocess.Popen(
+                        command, stdout=log_handle, stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL, start_new_session=True)
+                outcome = _monitor_nfs_fuzzer(proc, args, mount_start)
+            finally:
+                if proc is not None:
+                    mount_age = time.monotonic() - mount_start
+                    urgent = (
+                        outcome in ("hard_timeout", "stalled") or
+                        (outcome == "unhealthy" and
+                         args.hard_mount_age_sec > 0 and
+                         mount_age >= args.hard_mount_age_sec -
+                         common.URGENT_AGE_MARGIN_SEC))
+                    common._stop_fuzzer(
+                        proc, args.stop_grace_sec, args.term_grace_sec,
+                        urgent=urgent)
+
+            summary_raw = common._read_summary(args.run_dir)
+            summary = summary_raw or {}
+            summary_missing = summary_raw is None
+            pending_after = common._read_pending(args.run_dir)
+            guidance = common._read_guidance(args.run_dir)
+            bugs, marker_bug = common._segment_bug_count(
+                summary, pending_after, prior_bugs)
+            feedback_bugs = common._feedback_bug_count(feedback_root)
+            if feedback_bugs is not None:
+                bugs = max(bugs, feedback_bugs)
+            new_bug = bugs > prior_bugs
+            startup_ok = summary.get("startup_ok", True)
+            startup_allowed = common._startup_allowed(summary)
+            started = (common._fuzzer_started(args.run_dir) or
+                       (not summary_missing and startup_allowed))
+            if started and not summary.get("guidance_save_error"):
+                state["consecutive_failures"] = 0
+            elapsed_raw = common._segment_elapsed(
+                summary, missing=summary_missing,
+                wall_sec=time.time() - mount_wall_start,
+                segment_sec=args.segment_sec,
+                hard_age_sec=args.hard_mount_age_sec or args.segment_sec)
+            elapsed = elapsed_raw if startup_allowed else 0.0
+            state["total_fuzz_sec"] = float(
+                state.get("total_fuzz_sec", 0) or 0) + elapsed
+            state["last_invocation_fuzz_sec"] = float(
+                state.get("last_invocation_fuzz_sec", 0) or 0) + elapsed
+            state["last_segment_elapsed_sec"] = elapsed
+            state["last_segment_stopped_at"] = time.time()
+            target = float(state.get("target_fuzz_sec", 0) or 0)
+            state["remaining_fuzz_sec"] = (
+                max(0.0, target - float(state["total_fuzz_sec"]))
+                if target > 0 else 0.0)
+            if summary.get("start"):
+                try:
+                    state["last_segment_started_at"] = float(
+                        summary.get("start"))
+                except (TypeError, ValueError):
+                    pass
+            if summary.get("end"):
+                try:
+                    state["last_segment_stopped_at"] = float(
+                        summary.get("end"))
+                except (TypeError, ValueError):
+                    pass
+            progress = common._segment_progress(
+                summary, state, asan="none", new_bug=new_bug,
+                outcome=outcome, returncode=proc.returncode,
+                segment_sec=args.segment_sec)
+            common._update_progress_baselines(state, summary)
+            collector_failures = _collector_failures(summary)
+            record = {
+                "segment": segment,
+                "dfs_type": "nfs",
+                "outcome": outcome,
+                "fuzzer_returncode": proc.returncode,
+                "used_recovery": recovered,
+                "recovery_reason": "",
+                "suspected_bug": bool(new_bug),
+                "new_bug": new_bug,
+                "bugs": bugs,
+                "progress": progress,
+                "total_fuzz_sec": state.get("total_fuzz_sec", 0),
+                "remaining_fuzz_sec": state.get("remaining_fuzz_sec", 0),
+                "fuse_pids": {},
+                "summary": summary,
+                "summary_missing": summary_missing,
+                "stop_reason": summary.get("stop_reason"),
+                "fuzzer_started": started,
+                "bug_from_marker": marker_bug,
+                "pending": pending_after or {},
+                "guidance": guidance,
+                "asan": "none",
+                "collector_failures": collector_failures,
+                "stall_timeout_sec": args.stall_timeout_sec,
+            }
+
+            if collector_failures and not args.ignore_collector_failures:
+                record["action"] = "stop"
+                record["recovery_reason"] = "collector_failure"
+                common._write_segment_record(args, record)
+                log("NFS collector failure: trace=%s server_cov=%s; stopping" %
+                    (summary.get("trace_ready_failures"),
+                     summary.get("server_cov_ready_failures")))
+                return 6
+
+            guidance_missing = (guidance is None and
+                                not args.allow_missing_guidance)
+            guidance_regressed = False
+            regressed_weight = ""
+            if guidance is not None and previous_guidance is not None:
+                regressed_weight = common._weights_regressed(
+                    previous_guidance["weights"], guidance["weights"])
+                guidance_regressed = bool(
+                    guidance["max_period"] + 1e-9 <
+                    previous_guidance["max_period"] or
+                    guidance["update_count"] <
+                    previous_guidance["update_count"] or
+                    regressed_weight)
+
+            recovery_reason = _recovery_reason_for(
+                "none", new_bug, outcome, args)
+            if new_bug and not args.recover_on_bug and \
+                    not args.continue_on_bug:
+                record["recovery_reason"] = "bug_recovery_disabled"
+                record["action"] = "stop"
+                common._write_segment_record(args, record)
+                log("new bug count %d > %d; stopping" %
+                    (bugs, prior_bugs))
+                return 3
+
+            if guidance_missing or guidance_regressed:
+                if recovery_reason:
+                    record["recovery_reason"] = recovery_reason
+                    record["action"] = "recovery_before_stop"
+                else:
+                    record["action"] = "stop"
+                common._write_segment_record(args, record)
+                if guidance_missing:
+                    log("guidance_state.json is missing after segment %d; "
+                        "stopping" % segment)
+                else:
+                    log("guidance regressed across segments%s; stopping" %
+                        ((" (weight %s)" % regressed_weight)
+                         if regressed_weight else ""))
+                if recovery_reason:
+                    _perform_recovery(args, state, fuzzer_config,
+                                      recovery_reason, segment)
+                return 6
+
+            if not recovery_reason and outcome in ("stalled", "hard_timeout"):
+                if outcome == "stalled" and not args.recover_on_stall:
+                    reason = "stall_recovery_disabled"
+                elif outcome == "hard_timeout" and \
+                        not args.recover_on_timeout:
+                    reason = "timeout_recovery_disabled"
+                else:
+                    reason = ""
+                if reason:
+                    record["recovery_reason"] = reason
+                    record["action"] = "stop"
+                    common._write_segment_record(args, record)
+                    log("%s; recovery disabled; stopping" % outcome)
+                    return 6
+
+            unexpected_stop = common._unexpected_stop_reason(
+                outcome, summary, new_bug)
+            fuzzer_failed = (
+                not startup_allowed or
+                bool(summary.get("guidance_save_error")) or
+                bool(unexpected_stop) or
+                (outcome == "exited" and proc.returncode not in (0, None)
+                 and startup_allowed and
+                 not common._mount_failure_kind(outcome, summary))
+            )
+            mount_failure_kind = common._mount_failure_kind(
+                outcome, summary)
+
+            if fuzzer_failed and not recovery_reason:
+                record["recovery_reason"] = "fuzzer_failure"
+                record["action"] = "recovery" if recovered else "stop"
+                if unexpected_stop:
+                    record["unexpected_stop"] = unexpected_stop
+                common._write_segment_record(args, record)
+                log("fuzzer failed: outcome=%s returncode=%s "
+                    "startup_allowed=%s unexpected_stop=%s" %
+                    (outcome, proc.returncode, startup_allowed,
+                     unexpected_stop or "-"))
+                if recovered:
+                    state["consecutive_failures"] = int(
+                        state.get("consecutive_failures", 0) or 0) + 1
+                    state["consecutive_streak"] = int(
+                        state.get("consecutive_streak", 0) or 0) + 1
+                    common._write_pending(
+                        args.run_dir, "recovery_startup", segment=segment)
+                    common._write_campaign_state(args.run_dir, state)
+                    failures = int(state["consecutive_failures"])
+                    streak = int(state["consecutive_streak"])
+                    if (args.max_recovery_failures > 0 and
+                            failures >= args.max_recovery_failures) or \
+                            (args.max_recovery_streak > 0 and
+                             streak >= args.max_recovery_streak):
+                        log("recovery retry limit reached after fuzzer "
+                            "failure; stopping")
+                        return 6
+                    continue
+                return 5 if not startup_allowed else 6
+
+            if recovery_reason:
+                record["recovery_reason"] = recovery_reason
+                record["action"] = "recovery"
+                if mount_failure_kind:
+                    record["mount_failure"] = mount_failure_kind
+                common._write_segment_record(args, record)
+                common._write_pending(
+                    args.run_dir, recovery_reason, segment=segment,
+                    new_bug=new_bug, bugs=bugs)
+                state["consecutive_streak"] = 0 if progress else int(
+                    state.get("consecutive_streak", 0) or 0) + 1
+                common._write_campaign_state(args.run_dir, state)
+                prior_bugs = bugs
+                previous_guidance = guidance
+                log("segment %d: recovery scheduled reason=%s progress=%s" %
+                    (segment, recovery_reason, progress))
+                if args.max_recovery_streak > 0 and \
+                        state["consecutive_streak"] >= \
+                        args.max_recovery_streak:
+                    log("recovery streak reached (%s); stopping" %
+                        recovery_reason)
+                    return 6
+                continue
+
+            if mount_failure_kind:
+                count, escalate, streak_limit = \
+                    common._register_mount_failure(state, progress, args)
+                record["mount_failure"] = mount_failure_kind
+                record["mount_failure_count"] = count
+                if escalate or streak_limit:
+                    record["recovery_reason"] = mount_failure_kind
+                    record["action"] = "recovery"
+                    common._write_segment_record(args, record)
+                    common._write_pending(
+                        args.run_dir, mount_failure_kind, segment=segment,
+                        outcome=outcome, stop_reason=summary.get("stop_reason"))
+                    common._write_campaign_state(args.run_dir, state)
+                    prior_bugs = bugs
+                    previous_guidance = guidance
+                    log("segment %d: NFS mount failure=%s count=%d/%d; "
+                        "scheduling recovery progress=%s" %
+                        (segment, mount_failure_kind, count,
+                         args.mount_failure_escalate_after, progress))
+                    if streak_limit:
+                        log("recovery streak reached (%s); stopping" %
+                            mount_failure_kind)
+                        return 6
+                    continue
+                record["action"] = "soft_remount_next"
+                common._write_segment_record(args, record)
+                prior_bugs = bugs
+                previous_guidance = guidance
+                common._write_campaign_state(args.run_dir, state)
+                log("segment %d: NFS mount failure=%s count=%d/%d; "
+                    "soft remount next" %
+                    (segment, mount_failure_kind, count,
+                     args.mount_failure_escalate_after))
+                continue
+
+            record["action"] = "normal_segment"
+            common._write_segment_record(args, record)
+            state["consecutive_streak"] = 0
+            state["consecutive_failures"] = 0
+            state["consecutive_mount_failures"] = 0
+            prior_bugs = bugs
+            previous_guidance = guidance
+            common._write_campaign_state(args.run_dir, state)
+            log("segment %d: progress=%s bugs=%d total_fuzz=%s" %
+                (segment, progress, bugs,
+                 common._format_seconds(state.get("total_fuzz_sec", 0))))
+            if guidance is not None:
+                log("segment %d: max_period=%.3f update_count=%d "
+                    "weights=%d dirty=%s" %
+                    (segment, guidance["max_period"],
+                     guidance["update_count"],
+                     guidance["nondefault_weights"],
+                     guidance["baseline_dirty"]))
+            if startup_ok is False and startup_allowed:
+                log("fuzzer startup check found differences; continuing "
+                    "with the dirty baseline")
+            if target > 0 and \
+                    float(state.get("total_fuzz_sec", 0) or 0) >= target:
+                log("target fuzz duration reached")
+                break
+
+        return 0
+    except CampaignError as exc:
+        log(str(exc))
+        return 2
+    except OSError as exc:
+        log("campaign I/O error: %s" % exc)
+        return 2
+    except (TypeError, ValueError) as exc:
+        log("campaign state/value error: %s" % exc)
+        return 2
+    except KeyboardInterrupt:
+        log("interrupted")
+        return 130
+    finally:
+        if state is not None:
+            state["last_stopped_at"] = time.time()
+            try:
+                common._write_campaign_state(args.run_dir, state)
+                common._print_campaign_state("campaign stopped", state)
+            except Exception as exc:
+                log("could not write campaign state: %s" % exc)
+        try:
+            lock.close()
+        except Exception:
+            pass
+        common._restore_signal_handlers(previous_signals)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

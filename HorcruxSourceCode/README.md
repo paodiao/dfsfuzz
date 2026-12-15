@@ -18,8 +18,10 @@ documented in
   [`restore/GLUSTERFS_MANUAL_SETUP.md`](restore/GLUSTERFS_MANUAL_SETUP.md)
 - GlusterFS 72h segmented campaign / recovery / state:
   [`restore/GLUSTERFS_CAMPAIGN.md`](restore/GLUSTERFS_CAMPAIGN.md)
-- NFS single-host 3-mount runbook:
+- NFS single-host 3-mount 48h standalone runbook:
   [`RUN_NFS_48H.md`](RUN_NFS_48H.md)
+- NFS 72h segmented campaign / recovery / state:
+  [`restore/NFS_CAMPAIGN.md`](restore/NFS_CAMPAIGN.md)
 - HMDFS/GlusterFS/NFS restore scripts:
   [`restore/README.md`](restore/README.md)
 - Feedback design, output and resume semantics:

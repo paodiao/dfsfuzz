@@ -394,6 +394,10 @@ fuzzer 对 HMDFS 的 rename 目标会保持在 source 目录，GlusterFS/NFS 则
 
 ## 5. NFS：1 nfsd + 1 export + 3 个 NFSv4 client
 
+> 72h 自动分段、反馈续跑和恢复 campaign 见
+> [`../HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md)；
+> 本节保留拓扑和单次运行/restore 说明。
+
 ### 5.1 拓扑
 
 单机仍然是 1 个 nfsd 和 1 个 export。关键是让三个 mount 使用不同的
