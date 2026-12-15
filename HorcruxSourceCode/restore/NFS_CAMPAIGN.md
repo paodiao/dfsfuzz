@@ -15,6 +15,45 @@ Manual mount preparation and the historical 48h standalone run are in
 [`../RUN_NFS_48H.md`](../RUN_NFS_48H.md).  The GlusterFS segmented campaign is
 in [`GLUSTERFS_CAMPAIGN.md`](GLUSTERFS_CAMPAIGN.md).
 
+## VM boot / NFS server startup
+
+`setup_nfs.py` and the campaign do not start or restart nfsd.  After a VM
+boot, start the NFS server services before running the campaign.  Never run
+`systemctl restart nfs-kernel-server`: on the 5.15 NFS kernel an
+unconditional restart can hit `svc_destroy`'s `BUG_ON` and panic the VM.
+
+```bash
+if ! pgrep -x rpc.statd >/dev/null 2>&1; then
+  systemctl start nfs-common 2>/dev/null || \
+  systemctl start rpc-statd 2>/dev/null || \
+  rpc.statd 2>/dev/null || \
+  /sbin/rpc.statd 2>/dev/null || \
+  /usr/sbin/rpc.statd 2>/dev/null
+fi
+
+if ! systemctl is-active --quiet nfs-kernel-server; then
+  systemctl start nfs-kernel-server
+fi
+
+if [ "$(cat /proc/fs/nfsd/threads 2>/dev/null || echo 0)" = "0" ]; then
+  rpc.nfsd 8
+fi
+
+exportfs -ra
+```
+
+Check:
+
+```bash
+cat /proc/fs/nfsd/threads
+cat /proc/fs/nfsd/portlist
+ss -ltn | grep ':2049'
+exportfs -v
+```
+
+Expected: `threads > 0`, port 2049 bound on `0.0.0.0:2049` or `*:2049`,
+and `/mnt/tbdisk/horcrux-nfs` visible with `fsid=0`.
+
 ## Why 1-hour segments
 
 GlusterFS is segmented at 6 minutes because its FUSE clients have a 600s
@@ -64,7 +103,8 @@ stop fuzzer
 
 `setup_nfs.py` never restarts nfsd automatically.  If nfsd has no threads or
 the export is missing, the recovery fails and the campaign counts failures;
-fix nfsd manually (5.15 can panic on an unconditional restart).
+fix nfsd manually with the idempotent start commands above; never restart it
+(5.15 can panic on an unconditional restart).
 
 ## NFS setup and health
 
