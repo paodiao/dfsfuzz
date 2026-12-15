@@ -30,6 +30,7 @@ def _args(temp, **overrides):
         hard_mount_age_sec=3720.0,
         stall_timeout_sec=420.0,
         health_interval_sec=5.0,
+        allow_lazy_umount=False,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -64,6 +65,10 @@ class NfsConfigTest(unittest.TestCase):
         self.assertEqual(args.segment_sec, 3600)
         self.assertEqual(args.hard_mount_age_sec, 3720.0)
         self.assertEqual(args.stall_timeout_sec, 420.0)
+        self.assertEqual(args.mount_timeout_sec, 30.0)
+        self.assertEqual(args.umount_timeout_sec, 30.0)
+        self.assertEqual(args.verify_timeout_sec, 15.0)
+        self.assertEqual(args.setup_timeout_sec, 540.0)
 
 
 class NfsRecoveryTest(unittest.TestCase):
@@ -110,6 +115,31 @@ class NfsRecoveryTest(unittest.TestCase):
             setup.assert_called_once()
             self.assertEqual(setup.call_args.kwargs["seed_source"], "/seed")
             restore.assert_not_called()
+
+    def test_recovery_restore_beats_initial_seed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = _args(temp, initial_seed_source="/initial")
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            events = []
+            with mock.patch.object(campaign, "_run_setup",
+                                   side_effect=lambda *a, **k:
+                                   events.append("setup")), \
+                    mock.patch.object(
+                        campaign.common, "_run_fuzzer_restore",
+                        side_effect=lambda *a: events.append("restore")), \
+                    mock.patch.object(
+                        campaign, "_check_nfs", return_value=(True, [])):
+                self.assertTrue(campaign._perform_recovery(
+                    args, state, {"restore_cmd": "bash restore.sh"}, "bug", 1))
+            self.assertEqual(events, ["restore", "setup"])
+
+    def test_soft_remount_after_previous_mount_failure(self):
+        state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+        self.assertFalse(campaign._needs_soft_remount(state))
+        state["consecutive_mount_failures"] = 1
+        self.assertTrue(campaign._needs_soft_remount(state))
+        state["consecutive_mount_failures"] = "bad"
+        self.assertFalse(campaign._needs_soft_remount(state))
 
     def test_collector_failure_counts(self):
         self.assertEqual(

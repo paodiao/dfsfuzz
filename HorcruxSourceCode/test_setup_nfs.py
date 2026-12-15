@@ -19,6 +19,9 @@ class SetupNfsTest(unittest.TestCase):
                          ["127.0.0.2", "127.0.0.3", "127.0.0.4"])
         self.assertEqual(args.hostnames, ["nfsA", "nfsB", "nfsC"])
         self.assertEqual(args.mount_opts, "vers=4.2,actimeo=0,noac")
+        self.assertEqual(args.mount_timeout_sec, 30.0)
+        self.assertEqual(args.umount_timeout_sec, 30.0)
+        self.assertEqual(args.verify_timeout_sec, 15.0)
 
     def test_parse_rejects_bad_marker_or_duplicates(self):
         with self.assertRaises(SystemExit):
@@ -114,9 +117,31 @@ class SetupNfsTest(unittest.TestCase):
         with mock.patch.object(setup, "is_mounted", side_effect=mounted), \
                 mock.patch.object(setup, "run") as run, \
                 mock.patch.object(setup, "log"):
-            setup._umount("/mnt/nfsA", 30.0)
+            setup._umount("/mnt/nfsA", 30.0, allow_lazy=True)
         self.assertEqual([c.args[0][:2] for c in run.call_args_list],
                          [["umount", "-f"], ["umount", "-l"]])
+
+    def test_lazy_umount_requires_opt_in(self):
+        with mock.patch.object(setup, "is_mounted", return_value=True), \
+                mock.patch.object(setup, "run") as run, \
+                mock.patch.object(setup, "log"):
+            with self.assertRaises(SystemExit):
+                setup._umount("/mnt/nfsA", 30.0)
+        self.assertEqual([c.args[0][:2] for c in run.call_args_list],
+                         [["umount", "-f"]])
+
+    def test_seed_rejects_source_inside_mount(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = os.path.join(temp, "mnt", "seed")
+            os.makedirs(source)
+            export_top = os.path.join(temp, "export", "test_dfs_fuzzer")
+            baseline = os.path.join(temp, "baseline")
+            with mock.patch.object(setup, "log"):
+                with self.assertRaises(SystemExit):
+                    setup.seed_tree(
+                        export_top, baseline, "test_dfs_fuzzer",
+                        source, [os.path.join(temp, "mnt")],
+                        ["127.0.0.2"], ["nfsA"])
 
     def test_nfsd_threads_handles_missing_file(self):
         with mock.patch("builtins.open", side_effect=OSError("missing")):

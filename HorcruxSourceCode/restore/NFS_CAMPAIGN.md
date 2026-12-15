@@ -44,7 +44,12 @@ Normal segments do **not** remount the three NFS clients.  They only verify
 nfsd, the export, and the three mounts, then run the fuzzer.  This preserves
 the NFSv4 clientids/leases and matches the existing 48h run.  Segment records
 use `action="normal_segment"`; a mount failure below the escalation threshold
-uses `action="soft_remount_next"`.
+uses `action="soft_remount_next"`, and the next segment preparation performs
+that soft remount even if the fast health check is already healthy.
+
+Recovery tree source precedence is the same as GlusterFS:
+`--recovery-seed-source` -> fuzzer `--restore-cmd`/`--restore-conf` ->
+`--initial-seed-source`.
 
 A recovery (and only a recovery or a mount-failure soft repair) remounts the
 clients:
@@ -81,13 +86,19 @@ Modes:
 - `--check`: nfsd threads, export, exact `mountinfo` entries with
   `nfs/nfs4` and the expected `addr=127.0.0.2/3/4`, `/proc/fs/nfsfs/servers`
   and `/proc/fs/nfsd/clients` clientid/name checks.
-- `--remount`: `umount -f` (fallback `-l`), then
+- `--remount`: `umount -f`, then
   `unshare --uts sh -c 'hostname nfsA; mount -t nfs ... 127.0.0.2:/ /mnt/nfsA'`
-  for all three clients, followed by the full health check.
-- `--seed-source PATH`: rsync the seed into the export TOP and baseline,
-  `sync`, and verify all three client views have the same counts.  This is
-  for a fresh campaign only.
+  for all three clients, followed by the full health check.  If `umount -f`
+  leaves a mount busy it fails by default; `umount -l` is only used when
+  `--allow-lazy-umount` is passed explicitly (it can leave old NFS state).
+- `--seed-source PATH`: rsync the seed into the export TOP and baseline
+  (each rsync timeout 90s), `sync`, and verify all three client views have
+  the same counts.  This is for a fresh campaign only.
 - `--dry-run`: print the plan without changes.
+
+Timeouts: mount 30s, umount 30s, verify 15s, seed rsync 90s each, sync 30s;
+the campaign's outer setup watchdog is 540s.  The setup script rejects a
+seed source inside an NFS mount and rejects export/baseline containment.
 
 v1 of `setup_nfs.py` is for the single-host `NFS_SERVER=local` setup.  A
 remote NFS server can still use `restore_nfs.sh` over SSH for per-round and
@@ -229,8 +240,11 @@ Exit codes:
 - six-minute/510s FUSE logic does **not** apply to NFS;
 - NFS segment: 1h, hard watchdog 62min, stall watchdog 7min;
 - per-round fuzzer execution timeout: 6min;
+- setup defaults: mount/umount 30s, verify 15s, seed rsync 90s, outer
+  setup watchdog 540s;
 - normal segments do not remount clients;
 - recovery restores server export and remounts clients;
+- lazy umount is explicit opt-in (`--allow-lazy-umount`);
 - nfsd is never restarted automatically;
 - one active fuzzer per run-dir/feedback-dir;
 - keep `NFS_BASELINE`, `restore.conf`, export TOP, and run-dir on reliable

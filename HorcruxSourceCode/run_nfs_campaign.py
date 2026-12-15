@@ -14,10 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -141,11 +139,14 @@ def _run_setup(args: argparse.Namespace, *, remount: bool = False,
         command.append("--check")
     if seed_source:
         command.extend(["--seed-source", seed_source])
+    if getattr(args, "allow_lazy_umount", False):
+        command.append("--allow-lazy-umount")
     timeout = float(args.setup_timeout_sec)
     campaign_dir = common._campaign_dir(args.run_dir)
     os.makedirs(campaign_dir, exist_ok=True)
     log_path = os.path.join(campaign_dir, "setup-nfs.log")
     log("+ " + " ".join(shlex.quote(part) for part in command))
+    start = time.monotonic()
     with open(log_path, "a", encoding="utf-8") as handle:
         handle.write("\n+ %s\n" % " ".join(
             shlex.quote(part) for part in command))
@@ -155,14 +156,20 @@ def _run_setup(args: argparse.Namespace, *, remount: bool = False,
                 command, stdout=handle, stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
+            elapsed = time.monotonic() - start
             raise CampaignError(
-                "setup_nfs timed out after %.0fs" % timeout) from exc
+                "setup_nfs timed out after %.0fs (elapsed %s)" %
+                (timeout, common._format_seconds(elapsed))) from exc
         except OSError as exc:
             raise CampaignError("cannot run setup_nfs: %s" % exc) from exc
+    elapsed = time.monotonic() - start
     if result.returncode != 0:
         raise CampaignError(
-            "setup_nfs failed with status %d; see %s" %
-            (result.returncode, log_path))
+            "setup_nfs failed with status %d after %s; see %s" %
+            (result.returncode, common._format_seconds(elapsed), log_path))
+    log("setup_nfs complete: remount=%s check=%s seed=%s elapsed=%s" %
+        (remount, check, bool(seed_source),
+         common._format_seconds(elapsed)))
 
 
 def _check_nfs(args: argparse.Namespace) -> tuple[bool, list[str]]:
@@ -217,15 +224,18 @@ def _perform_recovery(args: argparse.Namespace, state: dict,
     log("NFS recovery started: reason=%s segment=%d" % (reason, segment))
     start = time.monotonic()
     try:
-        seed_source = args.recovery_seed_source or args.initial_seed_source
-        if seed_source:
-            _run_setup(args, remount=True, seed_source=seed_source)
+        if args.recovery_seed_source:
+            _run_setup(args, remount=True,
+                       seed_source=args.recovery_seed_source)
         elif fuzzer_config.get("restore_cmd"):
             # Restore the server export first, then replace the client
             # generation so a stale NFS cache cannot leak into the next
             # segment.
             common._run_fuzzer_restore(args, fuzzer_config)
             _run_setup(args, remount=True)
+        elif args.initial_seed_source:
+            _run_setup(args, remount=True,
+                       seed_source=args.initial_seed_source)
         else:
             raise CampaignError(
                 "NFS recovery needs --recovery-seed-source or a fuzzer "
@@ -274,6 +284,13 @@ def _recovery_reason_for(asan: str, new_bug: bool, outcome: str,
     if outcome == "hard_timeout" and args.recover_on_timeout:
         return "hard_timeout"
     return ""
+
+
+def _needs_soft_remount(state: dict) -> bool:
+    try:
+        return int(state.get("consecutive_mount_failures", 0) or 0) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def _collector_failures(summary: dict) -> int:
@@ -384,10 +401,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         default="/mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer")
     parser.add_argument("--setup-baseline",
                         default="/mnt/tbdisk/horcrux-nfs-baseline")
-    parser.add_argument("--setup-timeout-sec", type=float, default=180.0)
-    parser.add_argument("--mount-timeout-sec", type=float, default=120.0)
+    parser.add_argument("--setup-timeout-sec", type=float, default=540.0)
+    parser.add_argument("--mount-timeout-sec", type=float, default=30.0)
     parser.add_argument("--umount-timeout-sec", type=float, default=30.0)
     parser.add_argument("--verify-timeout-sec", type=float, default=15.0)
+    parser.add_argument("--allow-lazy-umount", action="store_true",
+                        help="allow umount -l fallback when umount -f "
+                             "leaves the mount busy")
     parser.add_argument("--initial-setup", action="store_true")
     parser.add_argument("--initial-seed-source", default="")
     parser.add_argument("--recovery-seed-source", default="")
@@ -591,9 +611,13 @@ def main(argv: list[str] | None = None) -> int:
 
             if not pending:
                 healthy, errors = _fast_health(args)
-                if not healthy:
-                    log("NFS mounts unhealthy before segment: %s" %
-                        "; ".join(errors))
+                needs_soft_remount = _needs_soft_remount(state)
+                if not healthy or needs_soft_remount:
+                    if needs_soft_remount and healthy:
+                        log("soft remount after previous mount failure")
+                    else:
+                        log("NFS mounts unhealthy before segment: %s" %
+                            "; ".join(errors))
                     try:
                         _remount_nfs(args)
                     except CampaignError as exc:
@@ -739,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
                 "progress": progress,
                 "total_fuzz_sec": state.get("total_fuzz_sec", 0),
                 "remaining_fuzz_sec": state.get("remaining_fuzz_sec", 0),
-                "fuse_pids": {},
+                "mounts": list(args.mounts),
                 "summary": summary,
                 "summary_missing": summary_missing,
                 "stop_reason": summary.get("stop_reason"),

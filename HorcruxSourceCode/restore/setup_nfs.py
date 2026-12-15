@@ -229,10 +229,12 @@ def health(mounts: list[str], server_ips: list[str], *,
     return not errors, errors
 
 
-def _umount(mount: str, timeout: float) -> None:
+def _umount(mount: str, timeout: float, *, allow_lazy: bool = False) -> None:
     if not is_mounted(mount):
         return
-    attempts = (["umount", "-f", mount], ["umount", "-l", mount])
+    attempts = [["umount", "-f", mount]]
+    if allow_lazy:
+        attempts.append(["umount", "-l", mount])
     for index, command in enumerate(attempts):
         try:
             result = run(command, timeout=timeout, check=False)
@@ -247,6 +249,9 @@ def _umount(mount: str, timeout: float) -> None:
         if result.returncode != 0:
             log("warning: %s returned %d (still mounted)" %
                 (command[0], result.returncode))
+    if not allow_lazy and is_mounted(mount):
+        die("failed to unmount NFS mount %s; lazy umount is disabled "
+            "(pass --allow-lazy-umount to override)" % mount)
     die("failed to unmount NFS mount: %s" % mount)
 
 
@@ -282,9 +287,10 @@ def _verify(mounts: list[str], ips: list[str], hostnames: list[str],
 
 def remount_clients(mounts: list[str], ips: list[str],
                     hostnames: list[str], mount_opts: str,
-                    export_top: str, *, mount_timeout: float = 120.0,
+                    export_top: str, *, mount_timeout: float = 30.0,
                     umount_timeout: float = 30.0,
-                    verify_timeout: float = 15.0) -> None:
+                    verify_timeout: float = 15.0,
+                    allow_lazy_umount: bool = False) -> None:
     if len(set(mounts)) != len(mounts):
         die("mount paths must be distinct")
     if len(set(ips)) != len(ips):
@@ -297,7 +303,7 @@ def remount_clients(mounts: list[str], ips: list[str],
         die("NFS export is not visible: %s" % export_top)
     os.chdir("/")
     for mount in mounts:
-        _umount(mount, umount_timeout)
+        _umount(mount, umount_timeout, allow_lazy=allow_lazy_umount)
     for mount, ip, hostname in zip(mounts, ips, hostnames):
         _mount_client(mount, ip, hostname, mount_opts, mount_timeout)
     _verify(mounts, ips, hostnames, export_top, verify_timeout)
@@ -325,18 +331,32 @@ def _guard_path(label: str, path: str) -> str:
     return os.path.realpath(path)
 
 
+def _path_within(parent: str, child: str) -> bool:
+    parent = os.path.realpath(parent)
+    child = os.path.realpath(child)
+    if parent == child:
+        return True
+    return child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
 def seed_tree(export_top: str, baseline: str, top_name: str,
               seed_source: str, mounts: list[str], ips: list[str],
-              hostnames: list[str], *, timeout: float = 120.0) -> None:
+              hostnames: list[str], *, timeout: float = 90.0) -> None:
     source = _guard_path("seed source", seed_source)
     export_top = _guard_path("export TOP", export_top)
     baseline = _guard_path("baseline", baseline)
     if not os.path.isdir(source):
         die("seed source is not a directory: %s" % source)
-    if export_top == source or baseline == source:
-        die("seed source must differ from export TOP and baseline")
-    if export_top == baseline:
-        die("export TOP and baseline must differ")
+    if _path_within(export_top, baseline) or \
+            _path_within(baseline, export_top):
+        die("export TOP and baseline must not contain each other")
+    if _path_within(export_top, source) or _path_within(source, export_top):
+        die("seed source and export TOP must not contain each other")
+    if _path_within(baseline, source) or _path_within(source, baseline):
+        die("seed source and baseline must not contain each other")
+    for mount in mounts:
+        if _path_within(mount, source) or _path_within(source, mount):
+            die("seed source must be outside NFS mounts (mount=%s)" % mount)
     if top_name and top_name not in export_top:
         die("export TOP does not contain top marker %r: %s" %
             (top_name, export_top))
@@ -409,7 +429,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--remount", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--skip-clientid-check", action="store_true")
-    parser.add_argument("--mount-timeout-sec", type=float, default=120.0)
+    parser.add_argument("--allow-lazy-umount", action="store_true",
+                        help="allow umount -l fallback when umount -f "
+                             "leaves the mount busy")
+    parser.add_argument("--mount-timeout-sec", type=float, default=30.0)
     parser.add_argument("--umount-timeout-sec", type=float, default=30.0)
     parser.add_argument("--verify-timeout-sec", type=float, default=15.0)
     parser.add_argument("--dry-run", action="store_true")
@@ -459,11 +482,12 @@ def main(argv: list[str] | None = None) -> int:
                 args.mount_opts, args.export_top,
                 mount_timeout=args.mount_timeout_sec,
                 umount_timeout=args.umount_timeout_sec,
-                verify_timeout=args.verify_timeout_sec)
+                verify_timeout=args.verify_timeout_sec,
+                allow_lazy_umount=args.allow_lazy_umount)
         if args.seed_source:
             seed_tree(args.export_top, args.baseline, args.top_name,
                       args.seed_source, args.mounts, args.server_ips,
-                      args.hostnames)
+                      args.hostnames, timeout=90.0)
         if args.check or (not args.remount and not args.seed_source):
             if args.skip_clientid_check:
                 healthy, errors = health(
