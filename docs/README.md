@@ -1,6 +1,6 @@
 # Horcrux 文档索引
 
-最后更新：2026-12-15
+最后更新：2026-12-19
 
 这个索引只做两件事：
 
@@ -23,6 +23,7 @@
 | GlusterFS 单机手动准备 / standalone 调试 / resume | [`../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md) |
 | GlusterFS 72h 分段 campaign / 自动 recovery / state | [`../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md) |
 | NFS 72h 分段 campaign / 自动 recovery / state | [`../HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md) |
+| NFS host 侧 VM watchdog（设计/操作约定） | [`horcrux-vm-watchdog.md`](horcrux-vm-watchdog.md) |
 | NFS 单机 3-mount 48h standalone 运行 | [`../HorcruxSourceCode/RUN_NFS_48H.md`](../HorcruxSourceCode/RUN_NFS_48H.md) |
 | HMDFS/GlusterFS/NFS restore 脚本 | [`../HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md) |
 | Feedback 设计、输出、resume 语义 | [`horcrux-feedback-measurement.md`](horcrux-feedback-measurement.md) |
