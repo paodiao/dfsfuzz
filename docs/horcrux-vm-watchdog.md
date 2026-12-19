@@ -163,7 +163,7 @@ qemu-system-x86_64
     "fuzz_checkpoint_interval_sec": 10
   },
   "probe": {
-    "interval_sec": 5,
+    "interval_sec": 60,
     "timeout_sec": 8,
     "failure_threshold": 3,
     "boot_timeout_sec": 120
@@ -251,7 +251,7 @@ watchdog 通过 SSH 读取 VM 内 `campaign_state.json`：
 
 ## 6. 检测与重启逻辑
 
-每 `probe.interval_sec`（默认 5s）：
+每 `probe.interval_sec`（默认 60s，不必做到秒级）：
 
 1. 读取/验证 QEMU PID：
    - PID 存在且 `/proc/<pid>/cmdline` 匹配配置的 `image`；
@@ -271,6 +271,13 @@ watchdog 通过 SSH 读取 VM 内 `campaign_state.json`：
    - 使用 `launch_argv` 启动新 QEMU，生成新的时间戳 serial log；
    - 等待 SSH 就绪，最长 `probe.boot_timeout_sec`（默认 120s）；
    - 执行 VM 内恢复脚本（见第 7 节）。
+
+按默认配置的发现延迟：
+
+- QEMU 进程直接退出：约 1 分钟内发现；
+- SSH 快速拒绝或超时：连续 3 次失败约 2～3 分钟判定 VM dead；
+- 探测间隔只影响 VM 死亡发现与恢复延迟，不影响 VM 内 fuzz 时间累计；
+  campaign 自身健康检查仍为 5s，fuzz checkpoint 仍为 10s。
 
 重启/恢复失败处理（约定）：
 
