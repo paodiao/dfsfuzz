@@ -346,12 +346,21 @@ def _fsync_directory(path: str) -> None:
 def _write_fuzz_checkpoint(args: argparse.Namespace, state: dict,
                            base_total: float, base_invocation: float,
                            elapsed: float) -> None:
-    elapsed = max(0.0, float(elapsed))
+    elapsed = float(elapsed)
     if not math.isfinite(elapsed):
         raise ValueError("non-finite checkpoint elapsed")
+    elapsed = max(0.0, elapsed)
+    try:
+        previous = max(
+            0.0, float(state.get("last_segment_elapsed_sec", 0) or 0))
+    except (TypeError, ValueError):
+        previous = 0.0
+    if not math.isfinite(previous):
+        previous = 0.0
     hard_age = float(args.hard_mount_age_sec or 0.0)
     if hard_age > 0:
         elapsed = min(elapsed, hard_age)
+    elapsed = max(elapsed, previous)
     state["total_fuzz_sec"] = base_total + elapsed
     state["last_invocation_fuzz_sec"] = base_invocation + elapsed
     state["last_segment_elapsed_sec"] = elapsed

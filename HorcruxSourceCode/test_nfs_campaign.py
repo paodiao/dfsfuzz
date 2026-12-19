@@ -440,6 +440,39 @@ class NfsMonitorTest(unittest.TestCase):
             saved = campaign.common._load_campaign_state(temp)
             self.assertEqual(saved["total_fuzz_sec"], 62.5)
 
+    def test_checkpoint_helper_does_not_regress_on_clock_backwards(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = _args(temp)
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            state["last_segment_elapsed_sec"] = 20.0
+            state["target_fuzz_sec"] = 100.0
+            with mock.patch.object(campaign, "_fsync_directory"):
+                campaign._write_fuzz_checkpoint(
+                    args, state, 50.0, 5.0, 10.0)
+            self.assertEqual(state["last_segment_elapsed_sec"], 20.0)
+            self.assertEqual(state["total_fuzz_sec"], 70.0)
+            self.assertEqual(state["last_invocation_fuzz_sec"], 25.0)
+            saved = campaign.common._load_campaign_state(temp)
+            self.assertEqual(saved["total_fuzz_sec"], 70.0)
+
+    def test_checkpoint_helper_rejects_non_finite_elapsed(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), \
+                    tempfile.TemporaryDirectory() as temp:
+                args = _args(temp)
+                state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+                state["total_fuzz_sec"] = 30.0
+                with mock.patch.object(
+                        campaign, "_fsync_directory") as sync:
+                    with self.assertRaises(ValueError):
+                        campaign._write_fuzz_checkpoint(
+                            args, state, 50.0, 5.0, value)
+                sync.assert_not_called()
+                self.assertEqual(state["total_fuzz_sec"], 30.0)
+                self.assertEqual(state["last_segment_elapsed_sec"], 0.0)
+                self.assertFalse(os.path.exists(
+                    campaign.common._state_path(temp)))
+
     def test_monitor_checkpoints_after_interval(self):
         with tempfile.TemporaryDirectory() as temp:
             started_at = 1000.0
