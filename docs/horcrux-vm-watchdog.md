@@ -9,24 +9,32 @@
 ## 1. 目标与边界
 
 本工具运行在 **Ubuntu host**，监控一台运行 NFS Horcrux campaign 的 QEMU
-虚拟机：
+虚拟机，只负责 VM 级崩溃看护：
 
-1. 周期判断 VM 是否已经死了（kernel panic、死锁、QEMU 退出等）；
+1. 周期判断 VM 是否已经死了（kernel panic、内核死锁、QEMU 退出等），
+   只依据 QEMU PID 和 SSH 探测；
 2. VM 死亡后只终止该 VM 的 QEMU 进程，保留本轮 serial 日志；
 3. 用同一配置重新启动 VM；
-4. 等 SSH 就绪后，在 VM 内执行恢复流程并续跑原有 campaign：
+4. 等 SSH 就绪后，在 VM 内执行崩溃恢复流程并续跑原有 campaign：
    - 启动 NFS 服务；
    - 有 `recovery_pending.json` 时让 campaign 自己 recovery；
    - 没有 pending 时执行 `restore_nfs.sh` + `setup_nfs.py --remount`；
-   - 使用同一 run-dir/feedback-dir 启动 resume campaign（不带 `--initial-*`）。
+   - 使用同一 run-dir/feedback-dir 启动 resume campaign（不带 `--initial-*`）；
+5. 恢复启动完成后返回纯 VM 存活监控，不跟踪 campaign 进度。
 
 边界：
 
 - 每台 VM 一份独立配置文件、一个独立 watchdog 进程；
 - 不全局 `pkill qemu`，不按模糊名字操作其他并行 VM；
 - 不在 VM 内运行 watchdog 主循环（VM 死了还能由 host 重启它）；
-- 不替代 campaign 自己的 stall / hard-timeout / pending recovery 逻辑；
-- host 只负责 VM 级死亡处理，以及 SSH 正常但 campaign 进程消失时的续跑。
+- 正常监控期间只检查 QEMU PID 与 SSH 存活，不检查 Horcrux campaign
+  的进程、轮次、coverage/DAG/feedback、checkpoint 或是否完成；
+- 只有当 VM 判死时才干预；VM 存活时由 campaign 自己负责运行、stall /
+  hard-timeout / pending recovery 和正常完成；
+- VM 存活但 `run_nfs_campaign.py` 退出或卡住时，watchdog 不重启 VM、
+  不自动续跑 campaign，由 campaign 自身机制或人工排查；
+- 不替代 campaign 自己的 recovery 逻辑；host 只在 VM 崩溃重启后调用
+  恢复脚本拉起 resume。
 
 ## 2. 前置条件
 
@@ -186,6 +194,9 @@ campaign.run_dir / feedback_dir（如每台不同）
 
 每台 VM 使用独立 qcow2 路径是强制的，不能两台 VM 共用同一个镜像文件。
 
+`campaign` 字段只用于 VM 崩溃重启后的恢复与 resume 启动，不用于正常监控
+期间的 Horcrux 状态检查。
+
 ## 5. 使用流程
 
 ### 5.1 首次启动 VM
@@ -241,13 +252,15 @@ sudo python3 /path/to/scripts/horcrux_vm_watchdog.py \
 watchdog 接管监控；首次手动启动的 VM 通过 image 路径和 QEMU 命令行匹配
 PID。
 
-### 5.3 正常完成
+### 5.3 正常完成与停止
 
-watchdog 通过 SSH 读取 VM 内 `campaign_state.json`：
+watchdog 不检测 campaign 是否完成，也不会因 campaign 达到
+`total_fuzz_sec` 自动退出。只要 VM 存活（QEMU PID 匹配且 SSH 探测成功），
+watchdog 就继续按探测间隔检查，不干预 VM 内的 Horcrux 运行。
 
-- `target_fuzz_sec > 0` 且 `total_fuzz_sec >= target_fuzz_sec`：记录完成，
-  exit 0；
-- 不做额外重启。
+campaign 正常结束后，由人工按 `NFS_CAMPAIGN.md` 核对结果并停止
+watchdog（`SIGINT`/`SIGTERM`）。watchdog 自身在收到停止信号、致命配置/
+隔离错误，或重启/恢复连续失败达到约定上限时退出。
 
 ## 6. 检测与重启逻辑
 
@@ -272,6 +285,20 @@ watchdog 通过 SSH 读取 VM 内 `campaign_state.json`：
    - 等待 SSH 就绪，最长 `probe.boot_timeout_sec`（默认 120s）；
    - 执行 VM 内恢复脚本（见第 7 节）。
 
+正常监控的判定矩阵：
+
+| QEMU PID | SSH 探测 | 判定与动作 |
+|---|---|---|
+| 存在且 cmdline 匹配 | 成功 | VM 存活，无动作；不检查 campaign 进程或状态 |
+| 不存在或不匹配 | 任意 | VM dead，进入重启与恢复 |
+| 存在且匹配 | 连续失败达到阈值 | VM dead，进入重启与恢复 |
+
+VM 存活期间 Horcrux 的异常（例如 `run_nfs_campaign.py` 退出、用户态卡死、
+轮次无进展）不属于 host watchdog 职责；即使 campaign 进程缺失或卡住，
+只要 QEMU PID 和 SSH 正常，仍判 VM 存活，watchdog 不干预。这类问题由
+campaign 自身的 stall / hard-timeout / recovery 机制处理，或由人工查看
+日志处理。
+
 按默认配置的发现延迟：
 
 - QEMU 进程直接退出：约 1 分钟内发现；
@@ -290,7 +317,8 @@ watchdog 通过 SSH 读取 VM 内 `campaign_state.json`：
 `sshpass -e ssh ... root@<ip> 'bash -s -- ...' < horcrux_vm_guest_recover.sh`
 （脚本经 SSH stdin 推送，不依赖 VM 上 repo 是否是最新版本）。
 
-恢复步骤：
+以下步骤只在 watchdog 判定 VM dead、重启并等到 SSH 就绪后执行一次；
+VM 存活期间不执行：
 
 1. 调用幂等 NFS 启动脚本（`start_nfs_server.sh` 是计划中的配套脚本）：
    ```bash
@@ -300,10 +328,11 @@ watchdog 通过 SSH 读取 VM 内 `campaign_state.json`：
    `nfs-kernel-server`、`/proc/fs/nfsd/threads` 为 0 时 `rpc.nfsd 8`、
    `exportfs -ra`，并检查 threads > 0、2049 监听、export
    `/mnt/tbdisk/horcrux-nfs` 可见。绝不 `systemctl restart`。
-2. 检查 campaign 状态：
-   - 若 `campaign_state.json` 已达到 `target_fuzz_sec`：输出 `DONE`，watchdog
-     正常退出；
-   - 若 `run_nfs_campaign.py` 进程已存在：不重复启动。
+2. 恢复入口只做一次防重复/已完成保护（不是周期监控）：
+   - 若 `run_nfs_campaign.py` 进程已存在：不重复启动，恢复调用返回成功；
+   - 若 `campaign_state.json` 已达到 `target_fuzz_sec`：不重新拉起
+     campaign，恢复调用返回成功（watchdog 继续 VM 存活监控，不自动退出）；
+   - 否则继续下面的恢复和 resume。
 3. 检查 `campaign/recovery_pending.json`：
    - **存在**：跳过手动 restore/remount，由 resume campaign 自己执行 pending
      recovery；
@@ -346,12 +375,8 @@ watchdog 通过 SSH 读取 VM 内 `campaign_state.json`：
    `campaign_state.json` 中的 `total_fuzz_sec` 从最后一次 10 秒 checkpoint
    继续，最多损失最后一个 checkpoint 间隔。
 
-### SSH 正常但 campaign 进程已消失
-
-watchdog 区分两种状态：
-
-- `campaign_state.json` 达到 target：任务完成，watchdog exit 0；
-- 未达到 target：不重启整台 VM，走第 7 节的恢复与 resume 流程。
+恢复调用成功后，host watchdog 回到第 6 节的 VM 存活监控，不跟踪这次
+resume campaign 的进度或完成状态。
 
 ## 8. 多 VM 隔离与安全规则
 
@@ -401,6 +426,11 @@ VM 内：
 - **`sshpass` 不存在**：host 侧直接报配置错误；安装 `sshpass`。
 - **QEMU 匹配到 0 个或多个进程**：确认 image 绝对路径唯一、没有两台 VM
   共用同一个 qcow2；不要用宽泛的 `pgrep qemu`。
+- **VM 存活但 Horcrux 异常/退出**：watchdog 不会重启 VM 或续跑；按
+  `NFS_CAMPAIGN.md` 查看 `<run_dir>/campaign/campaign.log`、
+  `campaign_state.json` 和 `manager.log`，人工处理。
+- **campaign 已完成但 watchdog 仍在运行**：正常；watchdog 不检测完成，
+  人工确认结果后停止 watchdog。
 - **SSH 无法连接但 QEMU 仍在跑**：检查 VM IP/端口、bridge、sshd；
   watchdog 达到连续失败阈值才会判死并重启。
 - **重启后没有 serial 日志**：检查 `launch_argv` 是否有
@@ -419,6 +449,12 @@ VM 内：
   （默认 3 次）降低误判，极端网络故障仍可能触发重启。
 - 只有当 VM 完全不响应 SSH（或 QEMU 退出）时才判 VM dead；campaign
   进程自身卡死由 campaign 的 stall/hard-timeout/recovery 机制处理。
+- VM 存活期间 watchdog 不检查 Horcrux campaign 的进程、进度、coverage/DAG
+  或完成状态；只要 QEMU PID 和 SSH 正常，VM 内 Horcrux 异常不会触发 host
+  watchdog 干预。
+- watchdog 不因 campaign 达到 target 自动退出，需人工停止。
+- 崩溃恢复只在 VM dead 重启后执行一次；恢复入口的已完成/已运行检查仅用于
+  防重复启动，不是周期性监控。
 - 若 QEMU 整个 VM 冻结，最后一次 campaign_state checkpoint 之后最多 10 秒
   的 fuzz 时间会丢失（`--fuzz-checkpoint-interval-sec 10`）。
 - 首次用旧 `-serial stdio` 启动的 VM 没有 host 端 serial 文件；后续统一
