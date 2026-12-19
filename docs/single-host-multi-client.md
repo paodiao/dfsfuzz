@@ -152,8 +152,9 @@ sudo python3 HorcruxSourceCode/native/ucov/broker.py \
   --pid-file /run/horcrux-ucov-broker.pid &
 ```
 
-VM 重启后 broker 不会自动启动；先跑 `--rebootstrap`，不要直接用
-`--no-rebootstrap`。否则 glusterd 可能先起来，brick 会空读并 latch。
+VM 重启后 broker 不会自动启动；先跑 `setup_glusterfs.py --rebootstrap`，
+不要只跑 `init_glusterfs_volume.sh` 或先 `systemctl start glusterd` 启动
+glusterd/brick。否则 glusterd 可能先起来，brick 会空读并 latch。
 
 2. glusterd 用 server 角色启动，brick 继承同一环境：
 

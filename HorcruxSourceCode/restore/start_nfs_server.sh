@@ -3,7 +3,8 @@
 #
 # Starts rpc.statd/nfs-kernel-server only when needed, runs rpc.nfsd when
 # /proc/fs/nfsd/threads is 0, refreshes exports with exportfs -ra, and
-# verifies threads, port 2049, and the configured export root.
+# verifies threads, wildcard port 2049, and the configured export root with
+# fsid=0.
 #
 # Never runs `systemctl restart nfs-kernel-server`: on the 5.15 target an
 # unconditional restart can hit svc_destroy's BUG_ON and panic the VM.
@@ -26,26 +27,30 @@ require_command() {
   command -v "$name" >/dev/null 2>&1 || die "required command not found: $name"
 }
 
+require_command id
 [[ "$(id -u)" -eq 0 ]] || die "must run as root"
 [[ -n "$EXPORT_ROOT" ]] || die "EXPORT_ROOT must not be empty"
 [[ "$EXPORT_ROOT" == /* ]] || die "EXPORT_ROOT must be an absolute path: $EXPORT_ROOT"
-[[ "$EXPORT_ROOT" != "/" ]] || die "EXPORT_ROOT must not be /"
 [[ "$EXPORT_ROOT" != *$'\n'* && "$EXPORT_ROOT" != *$'\r'* ]] || \
   die "EXPORT_ROOT must be one line"
-[[ "/$EXPORT_ROOT/" != *"/../"* ]] || \
-  die "EXPORT_ROOT must not contain '..': $EXPORT_ROOT"
 [[ "$NFSD_THREADS" =~ ^[1-9][0-9]*$ ]] || \
   die "NFSD_THREADS must be a positive integer: $NFSD_THREADS"
 [[ -d "$EXPORT_ROOT" ]] || die "export root directory not found: $EXPORT_ROOT"
 
-require_command id
 require_command pgrep
 require_command systemctl
 require_command rpc.nfsd
 require_command exportfs
 require_command cat
 require_command awk
+require_command grep
 require_command sleep
+require_command realpath
+
+canonical_root="$(realpath -e -- "$EXPORT_ROOT" 2>/dev/null)" || \
+  die "cannot resolve export root: $EXPORT_ROOT"
+[[ "$canonical_root" != "/" ]] || die "EXPORT_ROOT must not be /"
+EXPORT_ROOT="$canonical_root"
 
 wait_for_statd() {
   local attempt
@@ -59,13 +64,31 @@ wait_for_statd() {
 }
 
 if ! pgrep -x rpc.statd >/dev/null 2>&1; then
-  # Preserve the image/project fallback chain; ignore individual start errors
-  # and verify the final process state below.
-  systemctl start nfs-common >/dev/null 2>&1 || \
-    systemctl start rpc-statd >/dev/null 2>&1 || \
-    rpc.statd >/dev/null 2>&1 || \
-    /sbin/rpc.statd >/dev/null 2>&1 || \
-    /usr/sbin/rpc.statd >/dev/null 2>&1 || true
+  # Try each fallback until pgrep actually observes rpc.statd; do not rely on
+  # a unit's exit status alone.
+  for candidate in systemctl-nfs-common systemctl-rpc-statd rpc.statd \
+                   /sbin/rpc.statd /usr/sbin/rpc.statd; do
+    if pgrep -x rpc.statd >/dev/null 2>&1; then
+      break
+    fi
+    case "$candidate" in
+      systemctl-nfs-common)
+        systemctl start nfs-common >/dev/null 2>&1 || true
+        ;;
+      systemctl-rpc-statd)
+        systemctl start rpc-statd >/dev/null 2>&1 || true
+        ;;
+      rpc.statd)
+        rpc.statd >/dev/null 2>&1 || true
+        ;;
+      /sbin/rpc.statd)
+        /sbin/rpc.statd >/dev/null 2>&1 || true
+        ;;
+      /usr/sbin/rpc.statd)
+        /usr/sbin/rpc.statd >/dev/null 2>&1 || true
+        ;;
+    esac
+  done
 fi
 wait_for_statd || die "rpc.statd is not running after startup attempts"
 
@@ -100,14 +123,45 @@ threads="$(read_threads)"
 
 exportfs -ra || die "exportfs -ra failed"
 
-if ! exportfs -v 2>/dev/null | \
-    awk -v root="$EXPORT_ROOT" '$1 == root { found = 1 } END { exit(found ? 0 : 1) }'; then
-  die "export root '$EXPORT_ROOT' is not visible in exportfs -v"
-fi
+export_output="$(exportfs -v 2>/dev/null)" || die "exportfs -v failed"
+export_ok=0
+in_target=0
+while IFS= read -r line; do
+  if [[ "$line" =~ ^[[:space:]] ]]; then
+    if [[ "$in_target" -eq 1 && \
+          "$line" =~ (^|[[:space:],])fsid=0([[:space:],]|$) ]]; then
+      export_ok=1
+    fi
+    continue
+  fi
+  [[ -n "$line" ]] || { in_target=0; continue; }
+  read -r first _ <<< "$line"
+  path="${first%\"}"
+  path="${path#\"}"
+  canon_path="$(realpath -m -- "$path" 2>/dev/null || true)"
+  if [[ -n "$canon_path" && "$canon_path" == "$EXPORT_ROOT" ]]; then
+    in_target=1
+    if [[ "$line" =~ (^|[[:space:],])fsid=0([[:space:],]|$) ]]; then
+      export_ok=1
+    fi
+  else
+    in_target=0
+  fi
+done <<< "$export_output"
+[[ "$export_ok" -eq 1 ]] || \
+  die "export root '$EXPORT_ROOT' with fsid=0 is not visible in exportfs -v"
 
 if command -v ss >/dev/null 2>&1; then
-  if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq '(:|\.)2049$'; then
-    die "port 2049 is not listening (ss -ltn)"
+  if ! ss -ltn 2>/dev/null | awk '
+      {
+        addr = $4
+        if (addr ~ /^(0\.0\.0\.0|\[::\]|\*):2049$/) {
+          found = 1
+        }
+      }
+      END { exit(found ? 0 : 1) }
+    '; then
+    die "port 2049 is not listening on a wildcard address (ss -ltn)"
   fi
 elif [[ -r /proc/fs/nfsd/portlist ]]; then
   if ! grep -Eq '(^|[^0-9])2049([^0-9]|$)' /proc/fs/nfsd/portlist; then

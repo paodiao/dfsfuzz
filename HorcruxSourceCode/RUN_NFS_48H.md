@@ -1,8 +1,10 @@
 # NFS 48h 运行记录
 
-> 状态：NFS 单机 3-mount **standalone 48h / legacy 基线**；记录日期：2026-11-30。
-> 72h 自动分段、反馈续跑和恢复 campaign 见
+> 状态：**Historical** — NFS 单机 3-mount **standalone 48h / legacy 基线**；记录日期：2026-11-30。
+> 当前 72h 自动分段、反馈续跑和恢复 campaign 见
 > [`restore/NFS_CAMPAIGN.md`](restore/NFS_CAMPAIGN.md)。
+> 本文旧运行的 baseline 为历史路径 `/mnt/tbdisk/horcrux-nfs-baseline`；当前
+> campaign/`restore.conf` 使用 `/home/baseline/nfs`，不要按本文旧路径部署新运行。
 > Restore 脚本参考：[`restore/README.md`](restore/README.md)。
 > 文档索引：[`../docs/README.md`](../docs/README.md)。
 
@@ -30,7 +32,7 @@
 | 另外两个 mount | `/mnt/nfsB/test_dfs_fuzzer`、`/mnt/nfsC/test_dfs_fuzzer` |
 | NFS export root（server） | `/mnt/tbdisk/horcrux-nfs` |
 | NFS export TOP | `/mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer` |
-| baseline | `/mnt/tbdisk/horcrux-nfs-baseline` |
+| baseline（历史） | `/mnt/tbdisk/horcrux-nfs-baseline`（当前用 `/home/baseline/nfs`） |
 | run dirs | `/mnt/tbdisk/horcrux-runs/` |
 | repo | `~/HorcruxSourceCode` |
 | restore conf | `~/HorcruxSourceCode/restore/restore.conf` |
@@ -127,7 +129,11 @@ rsync -a --delete shared/ /mnt/nfsA/test_dfs_fuzzer/
 
 B/C 是同一 export 的另外两个独立 client view，不需要分别复制。
 
-## restore.conf 关键字段
+## restore.conf 关键字段（历史记录）
+
+以下是旧 48h standalone 运行使用的值，baseline 为旧路径；当前 72h
+campaign 的 `restore.conf` 应使用 `/home/baseline/nfs`（见
+`restore/NFS_CAMPAIGN.md`）：
 
 ```bash
 NFS_SERVER="local"
@@ -213,9 +219,9 @@ sudo python3 dfsFuzzer.py \
    - 不 unmount client；
    - 不重启 nfsd；
    - 只清空并 rsync `NFS_EXPORT_TOP`。
-6. 不要删除：
+6. 不要删除（历史运行记录；当前 campaign baseline 见 `NFS_CAMPAIGN.md`）：
    - `/mnt/tbdisk/horcrux-nfs`（export）
-   - `/mnt/tbdisk/horcrux-nfs-baseline`
+   - `/mnt/tbdisk/horcrux-nfs-baseline`（旧历史 baseline；当前为 `/home/baseline/nfs`）
    - `restore/restore.conf`
 
 ## CSV / 冻结行为

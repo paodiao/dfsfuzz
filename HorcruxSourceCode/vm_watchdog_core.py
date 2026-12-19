@@ -83,7 +83,13 @@ class RecoveryExhausted(WatchdogError):
 
 
 class CommandTimeout(WatchdogError):
-    """Host-side SSH command timeout."""
+    """Host-side SSH command timeout with any captured output tail."""
+
+    def __init__(self, message: str, *, stdout: str = "",
+                 stderr: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 class StopRequested(Exception):
@@ -182,6 +188,10 @@ def abs_path(value: Any, field: str) -> str:
     text = plain_string(value, field)
     if not posixpath.isabs(text):
         raise ConfigError("%s must be an absolute path: %s" % (field, text))
+    if text.startswith("//") or text != posixpath.normpath(text):
+        raise ConfigError(
+            "%s must be a normalized absolute path without '.'/'..' or "
+            "trailing slashes: %s" % (field, text))
     return text
 
 
@@ -189,14 +199,17 @@ def number(value: Any, field: str, *, minimum: Optional[float] = None,
             strictly_positive: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError("%s must be a number" % field)
-    number = float(value)
-    if not math.isfinite(number):
+    try:
+        parsed = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ConfigError("%s must be finite" % field) from exc
+    if not math.isfinite(parsed):
         raise ConfigError("%s must be finite" % field)
-    if strictly_positive and number <= 0:
+    if strictly_positive and parsed <= 0:
         raise ConfigError("%s must be > 0" % field)
-    if minimum is not None and number < minimum:
+    if minimum is not None and parsed < minimum:
         raise ConfigError("%s must be >= %s" % (field, minimum))
-    return number
+    return parsed
 
 
 def integer(value: Any, field: str, *, minimum: Optional[int] = None,
@@ -243,15 +256,22 @@ def _parse_launch_argv(value: Any) -> Tuple[str, ...]:
 
     image_occurrences = sum(token.count("{image}") for token in argv)
     serial_occurrences = sum(token.count("{serial_log}") for token in argv)
-    if image_occurrences != 1:
-        raise ConfigError("qemu.launch_argv must contain {image} exactly once")
+    exact_image_tokens = sum(1 for token in argv if token == "{image}")
+    if image_occurrences != 1 or exact_image_tokens != 1:
+        raise ConfigError(
+            "qemu.launch_argv must contain exactly one standalone {image} token")
     if serial_occurrences != 1:
         raise ConfigError("qemu.launch_argv must contain {serial_log} exactly once")
 
-    serial_index = next(index for index, token in enumerate(argv)
-                        if "{serial_log}" in token)
-    if serial_index == 0 or argv[serial_index - 1] != "-serial" or \
-            argv[serial_index] != "file:{serial_log}":
+    serial_indices = [index for index, token in enumerate(argv)
+                      if token == "-serial" or token.startswith("-serial=")]
+    if len(serial_indices) != 1:
+        raise ConfigError(
+            "qemu.launch_argv must have exactly one -serial argument")
+    serial_index = serial_indices[0]
+    if argv[serial_index] != "-serial" or \
+            serial_index + 1 >= len(argv) or \
+            argv[serial_index + 1] != "file:{serial_log}":
         raise ConfigError(
             "qemu.launch_argv must use '-serial file:{serial_log}' for serial output")
 
@@ -260,8 +280,11 @@ def _parse_launch_argv(value: Any) -> Tuple[str, ...]:
             raise ConfigError("qemu.launch_argv must not use -snapshot")
         if token == "stdio" and index > 0 and argv[index - 1] == "-serial":
             raise ConfigError("qemu.launch_argv must not use '-serial stdio'")
-        if token == "file:stdio" or token.startswith("-serial=stdio"):
+        if token.startswith("file:stdio") or token.startswith("-serial=stdio"):
             raise ConfigError("qemu.launch_argv must not use serial stdio")
+        if token == "-chardev" and index + 1 < len(argv) and \
+                argv[index + 1].split(",", 1)[0].strip() == "stdio":
+            raise ConfigError("qemu.launch_argv must not use a stdio chardev")
     return argv
 
 
@@ -324,6 +347,8 @@ def parse_common_config(
         serial_log_dir=abs_path(qobj["serial_log_dir"], "qemu.serial_log_dir"),
         launch_argv=_parse_launch_argv(qobj["launch_argv"]),
     )
+    if qemu.pid_file == qemu.lock_file:
+        raise ConfigError("qemu.pid_file and qemu.lock_file must be distinct paths")
 
     sobj = require_object(obj["ssh"], "ssh")
     require_exact_fields(
@@ -415,9 +440,13 @@ def read_config_payload(path: str) -> Any:
         raise ConfigError("cannot read config %s: %s" % (path, exc)) from exc
 
 
-def resolve_qemu_executable(token: str) -> str:
-    if os.path.dirname(token) or "/" in token or "\\" in token:
+def resolve_qemu_executable(token: str, *,
+                            workdir: Optional[str] = None) -> str:
+    if os.path.isabs(token):
         candidate = token
+    elif os.path.dirname(token) or "/" in token or "\\" in token:
+        base = workdir if workdir is not None else os.getcwd()
+        candidate = os.path.join(base, token)
     else:
         candidate = shutil.which(token) or ""
     if not candidate:
@@ -537,6 +566,32 @@ class FileLock:
 # ---------------------------------------------------------------------------
 
 
+def validate_recovery_invocation(invocation: RecoveryInvocation) -> None:
+    if not isinstance(invocation, RecoveryInvocation):
+        raise ConfigError("invalid recovery invocation")
+    path = invocation.script_path
+    if not isinstance(path, str) or not path:
+        raise ConfigError("guest recovery script path must be a non-empty string")
+    if "\x00" in path:
+        raise ConfigError("guest recovery script path must not contain NUL")
+    if not os.path.isabs(path):
+        raise ConfigError(
+            "guest recovery script path must be absolute: %s" % path)
+    if not os.path.isfile(path):
+        raise ConfigError("guest recovery script not found: %s" % path)
+    if not os.access(path, os.R_OK):
+        raise ConfigError("guest recovery script is not readable: %s" % path)
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise ConfigError("cannot stat guest recovery script %s: %s" %
+                          (path, exc)) from exc
+    if size <= 0:
+        raise ConfigError("guest recovery script is empty: %s" % path)
+    if not all(isinstance(arg, str) for arg in invocation.args):
+        raise ConfigError("guest recovery arguments must be strings")
+
+
 def validate_environment(config: VmWatchdogConfig, *, require_root: bool = True,
                          require_posix: bool = True) -> None:
     if require_posix and os.name != "posix":
@@ -552,7 +607,8 @@ def validate_environment(config: VmWatchdogConfig, *, require_root: bool = True,
     if config.ssh.password and shutil.which("sshpass") is None:
         raise ConfigError("sshpass not found in PATH but ssh.password is set")
 
-    resolve_qemu_executable(config.qemu.launch_argv[0])
+    resolve_qemu_executable(config.qemu.launch_argv[0],
+                            workdir=config.qemu.workdir)
     if not os.path.isdir(config.qemu.workdir):
         raise ConfigError("qemu.workdir does not exist: %s" % config.qemu.workdir)
     if not os.path.isfile(config.qemu.image):
@@ -881,12 +937,25 @@ class SshClient:
                 stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             _kill_process_group(proc)
+            partial_stdout = _decode_output(getattr(exc, "output", b""))
+            partial_stderr = _decode_output(getattr(exc, "stderr", b""))
+            try:
+                final_out, final_err = proc.communicate(timeout=5.0)
+                captured_out = _decode_output(final_out) or partial_stdout
+                captured_err = _decode_output(final_err) or partial_stderr
+            except Exception:
+                captured_out = partial_stdout
+                captured_err = partial_stderr
+            raise CommandTimeout(
+                "ssh command timed out after %gs" % float(timeout),
+                stdout=captured_out, stderr=captured_err) from exc
+        except BaseException:
+            _kill_process_group(proc)
             try:
                 proc.communicate(timeout=5.0)
             except Exception:
                 pass
-            raise CommandTimeout(
-                "ssh command timed out after %gs" % float(timeout)) from exc
+            raise
         return CommandResult(returncode=int(proc.returncode),
                              stdout=_decode_output(stdout),
                              stderr=_decode_output(stderr))
@@ -958,7 +1027,8 @@ class Watchdog:
     def expected_qemu_exe(self) -> str:
         if self.qemu_exe is None:
             self.qemu_exe = resolve_qemu_executable(
-                self.config.qemu.launch_argv[0])
+                self.config.qemu.launch_argv[0],
+                workdir=self.config.qemu.workdir)
         return self.qemu_exe
 
     def discover_qemu_pids(self) -> List[int]:
@@ -1006,6 +1076,16 @@ class Watchdog:
 
     # -- attach existing VM ------------------------------------------------
 
+    def _refresh_boot_paths(self, pid: int) -> bool:
+        payload = read_current_boot(self.config)
+        if payload is not None and payload.get("qemu_pid") == pid:
+            self.current_serial_log = str(payload["serial_log"])
+            self.current_qemu_log = str(payload["qemu_log"])
+            return True
+        self.current_serial_log = "unknown"
+        self.current_qemu_log = "unknown"
+        return False
+
     def attach_existing(self) -> int:
         pids = self.discover_qemu_pids()
         if len(pids) > 1:
@@ -1019,15 +1099,10 @@ class Watchdog:
                 self.config.qemu.image)
         pid = pids[0]
         self.current_pid = pid
-        payload = read_current_boot(self.config)
-        if payload is not None and payload.get("qemu_pid") == pid:
-            self.current_serial_log = str(payload["serial_log"])
-            self.current_qemu_log = str(payload["qemu_log"])
+        if self._refresh_boot_paths(pid):
             self.log("attached pid=%d serial_log=%s qemu_log=%s" %
                      (pid, self.current_serial_log, self.current_qemu_log))
         else:
-            self.current_serial_log = "unknown"
-            self.current_qemu_log = "unknown"
             self.log("attached pid=%d current-boot.json missing/mismatched; "
                      "serial_log=unknown qemu_log=unknown" % pid)
         return pid
@@ -1047,9 +1122,22 @@ class Watchdog:
                 return False
             self.sleep(min(STOP_POLL_INTERVAL_SEC, remaining))
 
+    def _rescan_verified_target(self, pid: int, phase: str) -> bool:
+        pids = self.discover_qemu_pids()
+        if len(pids) > 1:
+            raise FatalIsolationError(
+                "multiple QEMU processes match %s during %s: %s" %
+                (self.config.qemu.image, phase,
+                 ", ".join(str(p) for p in pids)))
+        if pid not in pids:
+            self.log("stop pid=%d: already absent during %s" % (pid, phase))
+            return False
+        return True
+
     def stop_verified_pid(self, pid: int) -> bool:
-        if not self.pid_matches(pid):
-            self.log("stop pid=%d: already absent" % pid)
+        self.log("stop pid=%d: serial_log=%s qemu_log=%s" %
+                 (pid, self.current_serial_log, self.current_qemu_log))
+        if not self._rescan_verified_target(pid, "pre-SIGTERM"):
             return True
         self.log("stop pid=%d: sending SIGTERM (term grace %gs)" %
                  (pid, TERM_GRACE_SEC))
@@ -1064,8 +1152,7 @@ class Watchdog:
             self.log("stop pid=%d: exited after SIGTERM" % pid)
             return True
 
-        if not self.pid_matches(pid):
-            self.log("stop pid=%d: exited before SIGKILL" % pid)
+        if not self._rescan_verified_target(pid, "pre-SIGKILL"):
             return True
         self.log("stop pid=%d: SIGTERM grace elapsed, sending SIGKILL" % pid)
         try:
@@ -1088,6 +1175,15 @@ class Watchdog:
                      (path, _one_line_tail(tail, 1500)))
 
     def launch_new_qemu(self) -> bool:
+        pids = self.discover_qemu_pids()
+        if len(pids) > 1:
+            raise FatalIsolationError(
+                "multiple QEMU processes match %s before launch: %s" %
+                (self.config.qemu.image, ", ".join(str(p) for p in pids)))
+        if pids:
+            self.log("QEMU launch refused: existing matching pid(s): %s" %
+                     ", ".join(str(p) for p in pids))
+            return False
         try:
             result = spawn_qemu(self.config, self.log)
         except (WatchdogError, OSError) as exc:
@@ -1166,12 +1262,21 @@ class Watchdog:
             self.log("guest recovery script unreadable (%s): %s" %
                      (script_path, exc))
             return False
+        if not script_bytes.strip():
+            self.log("guest recovery script is empty: %s" % script_path)
+            return False
         args = list(invocation.args)
         try:
             result = self.ssh.run_recovery(
                 args, script_bytes, self.config.recovery.command_timeout_sec)
         except CommandTimeout as exc:
             self.log("guest recovery timed out: %s" % exc)
+            if exc.stdout:
+                self.log("guest recovery timeout stdout tail: %s" %
+                         _one_line_tail(exc.stdout, 1500))
+            if exc.stderr:
+                self.log("guest recovery timeout stderr tail: %s" %
+                         _one_line_tail(exc.stderr, 1500))
             return False
         except (WatchdogError, OSError) as exc:
             self.log("guest recovery SSH failed: %s" % exc)
@@ -1186,8 +1291,21 @@ class Watchdog:
                 self.log("guest recovery stdout tail: %s" %
                          _one_line_tail(stdout, 1000))
             return False
+        status_values = []
+        for line in result.stdout.splitlines():
+            text = line.strip()
+            if text.startswith("status="):
+                status_values.append(text.split("=", 1)[1].strip())
+        allowed = {"already_running", "already_complete", "started"}
+        if not status_values or status_values[-1] not in allowed:
+            self.log("guest recovery returned invalid/missing status line: %s" %
+                     _one_line_tail(stdout or stderr or "<empty>", 1000))
+            return False
         self.log("guest recovery succeeded: %s" %
-                 _one_line_tail(stdout or stderr or "ok", 800))
+                 _one_line_tail(stdout, 800))
+        if stderr:
+            self.log("guest recovery stderr tail: %s" %
+                     _one_line_tail(stderr, 1000))
         return True
 
     # -- recovery state machine -------------------------------------------
@@ -1200,7 +1318,9 @@ class Watchdog:
                 (self.config.qemu.image, ", ".join(str(p) for p in pids)))
         if len(pids) == 1:
             pid = pids[0]
-            self.current_pid = pid
+            if pid != self.current_pid:
+                self.current_pid = pid
+                self._refresh_boot_paths(pid)
             ok, detail = self.probe_ssh()
             if ok:
                 self.log("recovery check: VM healthy pid=%d ssh=%s" %
@@ -1239,8 +1359,9 @@ class Watchdog:
                 self.log("recovery attempt %d/%d error: %s" %
                          (attempt, max_attempts, exc))
             if attempt >= max_attempts:
-                raise RecoveryExhausted(
-                    "recovery attempts exhausted after %d attempt(s)" % attempt)
+                message = "recovery attempts exhausted after %d attempt(s)" % attempt
+                self.log("VM recovery exhausted: %s" % message)
+                raise RecoveryExhausted(message)
             delay = self.config.recovery.retry_delay_sec
             self.log("waiting %gs before recovery retry" % delay)
             self.sleep(delay)
@@ -1263,8 +1384,11 @@ class Watchdog:
                 return "qemu_missing"
             pid = pids[0]
             if pid != self.current_pid:
-                self.log("monitor attached QEMU pid=%d" % pid)
                 self.current_pid = pid
+                failure_count = 0
+                self._refresh_boot_paths(pid)
+                self.log("monitor attached QEMU pid=%d serial_log=%s qemu_log=%s" %
+                         (pid, self.current_serial_log, self.current_qemu_log))
             ok, detail = self.probe_ssh()
             if ok:
                 if failure_count:
@@ -1338,7 +1462,18 @@ def run_launch_vm_only(config: VmWatchdogConfig) -> int:
                 "QEMU already running for %s: pid(s) %s" %
                 (config.qemu.image, ", ".join(str(p) for p in pids)))
         result = spawn_qemu(config, log)
-        time.sleep(LAUNCH_CONFIRM_SEC)
+        try:
+            time.sleep(LAUNCH_CONFIRM_SEC)
+        except BaseException:
+            if result.proc.poll() is None:
+                try:
+                    record_current_boot(config, result)
+                    log("launch interrupted after QEMU start; recorded pid=%d "
+                        "serial_log=%s qemu_log=%s" %
+                        (result.pid, result.serial_log, result.qemu_log))
+                except OSError as exc:
+                    log("launch interrupted; cannot write pid/state: %s" % exc)
+            raise
         if result.proc.poll() is not None:
             detail = tail_text_from_file(result.qemu_log)
             log("QEMU exited immediately rc=%s" % result.proc.returncode)
@@ -1362,8 +1497,17 @@ def run_watchdog(config: VmWatchdogConfig,
                  recovery_invocation: RecoveryInvocation) -> int:
     validate_environment(config)
     log = EventLog(os.path.join(config.host_log_dir, "watchdog.log"))
+    try:
+        validate_recovery_invocation(recovery_invocation)
+    except ConfigError as exc:
+        log("startup recovery validation failed: %s" % exc)
+        raise
     lock = FileLock(config.qemu.lock_file)
-    lock.acquire()
+    try:
+        lock.acquire()
+    except WatchdogError as exc:
+        log("startup lock failed: %s" % exc)
+        raise
     previous_signals = _install_signal_handlers()
     try:
         watchdog = Watchdog(config, log=log,
@@ -1376,6 +1520,9 @@ def run_watchdog(config: VmWatchdogConfig,
     except StopRequested as exc:
         log("stop requested (%s); leaving QEMU/VM untouched" % exc)
         return EXIT_OK
+    except (FatalIsolationError, RecoveryExhausted, WatchdogError, OSError) as exc:
+        log("fatal exit: %s: %s" % (type(exc).__name__, exc))
+        raise
     finally:
         _restore_signal_handlers(previous_signals)
         lock.release()
@@ -1426,4 +1573,4 @@ def run_cli(
         print("host I/O error: %s" % exc, file=sys.stderr)
         return EXIT_FATAL
     except KeyboardInterrupt:
-        return EXIT_OK
+        return EXIT_FATAL

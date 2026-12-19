@@ -13,10 +13,13 @@ for implementing other DFS watchdogs on top of ``vm_watchdog_core.py``.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import posixpath
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple
+
+from config import parse_duration
 
 import vm_watchdog_core as core
 
@@ -64,10 +67,34 @@ class NfsWatchdogConfig(core.VmWatchdogConfig):
     campaign: NfsCampaignConfig
 
 
+def _three_distinct_paths(value: Any, field: str) -> Tuple[str, str, str]:
+    if not isinstance(value, list) or len(value) != 3:
+        raise core.ConfigError("%s must be an array of exactly 3 paths" % field)
+    items = tuple(core.abs_path(item, "%s[%d]" % (field, index))
+                  for index, item in enumerate(value))
+    if len(set(items)) != 3:
+        raise core.ConfigError("%s values must be distinct" % field)
+    return items  # type: ignore[return-value]
+
+
+def _duration_field(value: Any, field: str, *, allow_zero: bool = False) -> int:
+    text = core.plain_string(value, field)
+    try:
+        seconds = parse_duration(text)
+    except (argparse.ArgumentTypeError, OverflowError, ValueError,
+            TypeError) as exc:
+        raise core.ConfigError("%s: %s" % (field, exc)) from exc
+    if seconds < 0:
+        raise core.ConfigError("%s must be >= 0" % field)
+    if seconds == 0 and not allow_zero:
+        raise core.ConfigError("%s must be positive" % field)
+    return seconds
+
+
 def parse_campaign_config(value: Any) -> NfsCampaignConfig:
     cobj = core.require_object(value, "campaign")
     core.require_exact_fields(cobj, CAMPAIGN_FIELDS, CAMPAIGN_FIELDS, "campaign")
-    mounts = core.three_distinct_strings(cobj["mounts"], "campaign.mounts")
+    mounts = _three_distinct_paths(cobj["mounts"], "campaign.mounts")
     server_ips = core.three_distinct_strings(cobj["server_ips"],
                                               "campaign.server_ips")
     hostnames = core.three_distinct_strings(cobj["hostnames"],
@@ -84,12 +111,30 @@ def parse_campaign_config(value: Any) -> NfsCampaignConfig:
     top_marker = core.plain_string(cobj["top_marker"], "campaign.top_marker")
     if "/" in top_marker or top_marker in (".", ".."):
         raise core.ConfigError("campaign.top_marker must be a single path component")
-    if top_marker not in export_top:
-        raise core.ConfigError("campaign.export_top must contain campaign.top_marker")
+    if posixpath.basename(export_top) != top_marker:
+        raise core.ConfigError(
+            "campaign.top_marker must equal the basename of campaign.export_top "
+            "(export_top must be a direct child of the export root)")
     mount_opts = core.plain_string(cobj["mount_opts"], "campaign.mount_opts")
+    if mount_opts.startswith("-"):
+        raise core.ConfigError("campaign.mount_opts must not start with '-'")
     segment_sec = core.plain_string(cobj["segment_sec"], "campaign.segment_sec")
     total_fuzz_sec = core.plain_string(cobj["total_fuzz_sec"],
                                         "campaign.total_fuzz_sec")
+    segment_seconds = _duration_field(segment_sec, "campaign.segment_sec")
+    _duration_field(total_fuzz_sec, "campaign.total_fuzz_sec", allow_zero=True)
+    hard_mount_age_sec = core.number(
+        cobj["hard_mount_age_sec"], "campaign.hard_mount_age_sec",
+        minimum=0.0)
+    if hard_mount_age_sec > 0 and segment_seconds >= hard_mount_age_sec:
+        raise core.ConfigError(
+            "campaign.segment_sec must be below campaign.hard_mount_age_sec")
+    stall_timeout_sec = core.number(
+        cobj["stall_timeout_sec"], "campaign.stall_timeout_sec",
+        minimum=0.0)
+    fuzz_checkpoint_interval_sec = core.number(
+        cobj["fuzz_checkpoint_interval_sec"],
+        "campaign.fuzz_checkpoint_interval_sec", minimum=0.0)
     return NfsCampaignConfig(
         run_dir=core.abs_path(cobj["run_dir"], "campaign.run_dir"),
         feedback_dir=core.abs_path(cobj["feedback_dir"],
@@ -105,15 +150,9 @@ def parse_campaign_config(value: Any) -> NfsCampaignConfig:
         mount_opts=mount_opts,
         segment_sec=segment_sec,
         total_fuzz_sec=total_fuzz_sec,
-        hard_mount_age_sec=core.number(
-            cobj["hard_mount_age_sec"], "campaign.hard_mount_age_sec",
-            minimum=0.0),
-        stall_timeout_sec=core.number(
-            cobj["stall_timeout_sec"], "campaign.stall_timeout_sec",
-            minimum=0.0),
-        fuzz_checkpoint_interval_sec=core.number(
-            cobj["fuzz_checkpoint_interval_sec"],
-            "campaign.fuzz_checkpoint_interval_sec", minimum=0.0),
+        hard_mount_age_sec=hard_mount_age_sec,
+        stall_timeout_sec=stall_timeout_sec,
+        fuzz_checkpoint_interval_sec=fuzz_checkpoint_interval_sec,
     )
 
 

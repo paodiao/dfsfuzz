@@ -72,6 +72,8 @@ class NfsConfigTest(unittest.TestCase):
         self.assertEqual(args.setup_timeout_sec, 540.0)
         self.assertEqual(args.setup_mount_opts,
                          "vers=4.2,timeo=1,retrans=1,soft")
+        self.assertEqual(args.setup_baseline,
+                         os.path.abspath("/home/baseline/nfs"))
         self.assertEqual(args.fuzz_checkpoint_interval_sec, 10.0)
 
     def test_parse_rejects_bad_checkpoint_interval(self):

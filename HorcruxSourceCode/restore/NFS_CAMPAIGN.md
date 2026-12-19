@@ -9,7 +9,18 @@ independent clients (1 nfsd + 1 export + 3 NFSv4 clients):
 /mnt/nfsC -> 127.0.0.4:/ (UTS nfsC)
 server export TOP: /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer
 baseline:          /home/baseline/nfs
+restore.conf:      /home/HorcruxSourceCode/restore/restore.conf
+  NFS_SERVER="local"
+  NFS_EXPORT_TOP="/mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer"
+  NFS_BASELINE="/home/baseline/nfs"
+  TOP_GUARD_MARKER="test_dfs_fuzzer"
 ```
+
+Current baseline is `/home/baseline/nfs`; `run_nfs_campaign.py`'s
+`--setup-baseline` defaults to it.  `restore.conf` (or the file selected by
+`--restore-conf` in the fuzzer config) must match this topology; the host
+watchdog guest recovery script validates these values before starting NFS or
+running restore/remount.
 
 Manual mount preparation and the historical 48h standalone run are in
 [`../RUN_NFS_48H.md`](../RUN_NFS_48H.md).  The GlusterFS segmented campaign is
@@ -28,10 +39,12 @@ Run the idempotent startup helper:
 sudo bash /home/HorcruxSourceCode/restore/start_nfs_server.sh
 ```
 
-The helper starts `rpc.statd` if needed, starts `nfs-kernel-server` only if
+The helper starts `rpc.statd` if needed (falling back across start methods
+until `pgrep` actually observes it), starts `nfs-kernel-server` only if
 inactive, runs `rpc.nfsd 8` when `/proc/fs/nfsd/threads` is 0, runs
-`exportfs -ra`, then verifies threads, port 2049, and the export root.  It
-never restarts `nfs-kernel-server`.
+`exportfs -ra`, then verifies threads > 0, the canonical export root in
+`exportfs -v` with `fsid=0`, and a wildcard port 2049 listener
+(`0.0.0.0` / `[::]` / `*`).  It never restarts `nfs-kernel-server`.
 
 Check:
 
@@ -42,8 +55,9 @@ ss -ltn | grep ':2049'
 exportfs -v
 ```
 
-Expected: `threads > 0`, port 2049 bound on `0.0.0.0:2049` or `*:2049`,
-and `/mnt/tbdisk/horcrux-nfs` visible with `fsid=0`.
+Expected: `threads > 0`, port 2049 bound on a wildcard address
+(`0.0.0.0:2049`, `[::]:2049` or `*:2049`), and
+`/mnt/tbdisk/horcrux-nfs` visible with `fsid=0`.
 
 ## Why 10-minute segments
 
@@ -53,10 +67,12 @@ have that failure mode.  NFS segments exist for checkpointing, cumulative
 feedback/guidance state, and bounded recovery.
 
 The 5.15 NFS target can also die from kernel memory-corruption or deadlock
-bugs before a 1-hour segment finishes.  The campaign only adds a segment's
-elapsed time to `total_fuzz_sec` after the segment completes, so a VM crash
-mid-segment loses that partial segment's checkpoint.  NFS therefore uses
-10-minute segments so completed work is checkpointed more often.
+bugs before a 1-hour segment finishes.  A completed segment adds its elapsed
+time to `total_fuzz_sec`; while a segment is running the campaign monitor
+writes a provisional `total_fuzz_sec` checkpoint every
+`--fuzz-checkpoint-interval-sec` (default 10s), so a VM crash loses at most
+that interval rather than the whole segment (see below).  NFS still uses
+10-minute segments as the normal segment/recovery unit.
 
 Timeouts follow the EIFuzz/syzkaller per-round defaults plus a small margin
 for Horcrux's metadata waits:
@@ -91,6 +107,12 @@ with the fuzzer summary elapsed time without double-counting.  After a
 reboot, inspect `campaign_state.json`, restore/remount if needed, and resume
 with the same run-dir/feedback-dir; the checkpointed total continues.
 
+The watchdog guest recovery script's completion guard uses the watchdog's
+configured `total_fuzz_sec` as the effective target (the same value passed as
+`--total-fuzz-sec` to the resumed runner).  `recovery_pending.json` takes
+precedence: while pending exists, recovery always launches the runner before
+any already-complete check, matching the runner's own startup order.
+
 ## Normal segment vs recovery
 
 Normal segments do **not** remount the three NFS clients.  They only verify
@@ -111,7 +133,7 @@ clients:
 stop fuzzer
 -> restore_nfs.sh (server-side export restore)
 -> setup_nfs.py --remount
--> verify nfsd/export/mount/clientid
+-> verify nfsd/export/mount/client name
 -> same run-dir --resume-feedback
 ```
 
@@ -137,9 +159,13 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_nfs.py \
 
 Modes:
 
-- `--check`: nfsd threads, export, exact `mountinfo` entries with
-  `nfs/nfs4` and the expected `addr=127.0.0.2/3/4`, `/proc/fs/nfsfs/servers`
-  and `/proc/fs/nfsd/clients` clientid/name checks.
+- `--check`: nfsd threads > 0, export visible in `exportfs -v`, exact
+  `mountinfo` entries with `nfs/nfs4` and the expected `addr=127.0.0.2/3/4`,
+  `/proc/fs/nfsfs/servers` containing each server IP, and at least three
+  `/proc/fs/nfsd/clients/*/info` `name:` entries matching `nfsA/B/C`.
+  It does not verify `clientid` uniqueness; confirm distinct `clientid`/name
+  manually with `single-host-multi-client.md`.  `--skip-clientid-check` skips
+  these server-list/client-name checks.
 - `--remount`: `umount -f`, then
   `unshare --uts sh -c 'hostname nfsA; mount -t nfs ... 127.0.0.2:/ /mnt/nfsA'`
   for all three clients, followed by the full health check.  If `umount -f`

@@ -545,7 +545,8 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_glusterfs.py \
 ```
 
 VM 重启后 broker 不会自动在 glusterd 前启动。必须重新跑
-`--rebootstrap`；不要直接跑 `--no-rebootstrap`。否则 glusterd 可能先启动，
+`--rebootstrap`；不要只跑 `init_glusterfs_volume.sh` 或先
+`systemctl start glusterd` 启动 glusterd/brick。否则 glusterd 可能先启动，
 brick 会在 `/root/areas` 为空时 latch，server 覆盖无法恢复。
 
 ### 8.3 setup 实际做什么

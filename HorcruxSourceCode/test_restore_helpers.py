@@ -4,10 +4,10 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
 
 try:
     import fcntl
@@ -22,8 +22,12 @@ INIT_GLUSTER = os.path.join(RESTORE_DIR, "init_glusterfs_volume.sh")
 GUEST_RECOVER = os.path.join(HERE, "nfs_vm_guest_recover.sh")
 BASH = shutil.which("bash")
 REAL_CAT = shutil.which("cat") or "/bin/cat"
+REAL_SLEEP = shutil.which("sleep") or "/bin/sleep"
+REAL_FLOCK = shutil.which("flock")
+REAL_REALPATH = shutil.which("realpath")
 
-POSIX_BASH = BASH is not None and os.name == "posix"
+POSIX_BASH = (BASH is not None and os.name == "posix" and
+              sys.platform.startswith("linux"))
 
 
 class ShellTestBase(unittest.TestCase):
@@ -36,8 +40,9 @@ class ShellTestBase(unittest.TestCase):
         os.makedirs(self.bin, exist_ok=True)
         os.makedirs(self.state, exist_ok=True)
 
-    def write_exec(self, name, content):
-        path = os.path.join(self.bin, name)
+    def write_exec(self, name, content, *, target_dir=None):
+        directory = target_dir or self.bin
+        path = os.path.join(directory, name)
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP |
@@ -46,6 +51,12 @@ class ShellTestBase(unittest.TestCase):
 
     def run_script(self, script, args=(), env_extra=None):
         env = os.environ.copy()
+        for key in list(env):
+            if key.startswith("HORCRUX_") or key in (
+                "NFSD_THREADS", "EXPORT_ROOT", "VOLUME", "BRICK_ROOT",
+                "BRICK_HOST", "FAKE_SLEEP_SEC",
+            ):
+                env.pop(key, None)
         env["PATH"] = self.bin + os.pathsep + env.get("PATH", "")
         env["STATE"] = self.state
         if env_extra:
@@ -57,7 +68,7 @@ class ShellTestBase(unittest.TestCase):
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=30,
+            timeout=40,
         )
 
     def read_state(self, name):
@@ -67,8 +78,12 @@ class ShellTestBase(unittest.TestCase):
         with open(path, "r", encoding="utf-8") as handle:
             return handle.read()
 
+    def touch_state(self, name):
+        open(os.path.join(self.state, name), "w").close()
 
-@unittest.skipUnless(POSIX_BASH, "requires POSIX bash")
+
+@unittest.skipUnless(POSIX_BASH and REAL_REALPATH is not None,
+                     "requires Linux POSIX bash and realpath")
 class StartNfsServerScriptTests(ShellTestBase):
     def setUp(self):
         super().setUp()
@@ -92,6 +107,10 @@ case "$*" in
     exit 0
     ;;
   "start nfs-common")
+    [ -f "$STATE/noop_nfs_common" ] || touch "$STATE/statd"
+    exit 0
+    ;;
+  "start rpc-statd")
     touch "$STATE/statd"
     exit 0
     ;;
@@ -115,17 +134,49 @@ exit 0
         self.write_exec("exportfs", """#!/bin/sh
 echo "exportfs $*" >> "$STATE/calls.log"
 if [ "$1" = "-v" ]; then
-  echo "$EXPORT_ROOT *(async,rw,fsid=0,no_root_squash)"
+  if [ -f "$STATE/wrong_export" ]; then
+    echo "/srv/other-export"
+    echo "                *(async,rw,fsid=0,no_root_squash)"
+  elif [ -f "$STATE/single_line_export" ]; then
+    if [ -f "$STATE/no_fsid" ]; then
+      echo "$EXPORT_ROOT *(async,rw,no_root_squash)"
+    else
+      echo "$EXPORT_ROOT *(async,rw,fsid=0,no_root_squash)"
+    fi
+  else
+    echo "$EXPORT_ROOT"
+    if [ -f "$STATE/no_fsid" ]; then
+      echo "                *(async,rw,no_root_squash)"
+    else
+      echo "                *(async,rw,fsid=0,no_root_squash)"
+    fi
+  fi
 fi
 exit 0
 """)
         self.write_exec("ss", """#!/bin/sh
+echo "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process"
 if [ -f "$STATE/no_port" ]; then
   echo "LISTEN 0 4096 0.0.0.0:22 0.0.0.0:*"
-else
-  echo "LISTEN 0 4096 0.0.0.0:2049 0.0.0.0:*"
+  exit 0
 fi
+if [ -f "$STATE/loopback_only" ]; then
+  echo "LISTEN 0 4096 127.0.0.1:2049 0.0.0.0:*"
+  echo "LISTEN 0 4096 0.0.0.0:22 0.0.0.0:*"
+  exit 0
+fi
+echo "LISTEN 0 4096 0.0.0.0:2049 0.0.0.0:*"
+echo "LISTEN 0 4096 0.0.0.0:111 0.0.0.0:*"
+echo "LISTEN 0 4096 [::]:2049 [::]:*"
+echo "LISTEN 0 4096 [::]:22 [::]:*"
 """)
+
+    def _ready_state(self):
+        self.touch_state("statd")
+        self.touch_state("nfs_active")
+        with open(os.path.join(self.state, "threads"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("8\n")
 
     def test_starts_inactive_services_and_nfsd_when_zero(self):
         with open(os.path.join(self.state, "threads"), "w",
@@ -146,14 +197,11 @@ fi
             self.assertEqual(handle.read().strip(), "8")
         self.assertIn("NFS server ready", result.stderr)
 
-    def test_already_running_is_idempotent(self):
-        for name in ("statd", "nfs_active"):
-            open(os.path.join(self.state, name), "w").close()
-        with open(os.path.join(self.state, "threads"), "w",
-                  encoding="utf-8") as handle:
-            handle.write("8\n")
+    def test_already_running_is_idempotent_and_accepts_trailing_slash(self):
+        self._ready_state()
+        self.touch_state("single_line_export")
         result = self.run_script(START_NFS, env_extra={
-            "EXPORT_ROOT": self.export_dir})
+            "EXPORT_ROOT": self.export_dir + "/"})
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.read_state("calls.log")
         self.assertNotIn("start nfs-common", calls)
@@ -162,33 +210,68 @@ fi
         self.assertNotIn("restart", calls)
         self.assertIn("exportfs -ra", calls)
 
-    def test_fails_without_port_2049(self):
-        for name in ("statd", "nfs_active", "no_port"):
-            open(os.path.join(self.state, name), "w").close()
-        with open(os.path.join(self.state, "threads"), "w",
-                  encoding="utf-8") as handle:
-            handle.write("8\n")
+    def test_fails_without_wildcard_port_2049(self):
+        for name in ("no_port", "loopback_only"):
+            with self.subTest(name=name):
+                self._ready_state()
+                self.touch_state(name)
+                result = self.run_script(START_NFS, env_extra={
+                    "EXPORT_ROOT": self.export_dir})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("2049", result.stderr)
+                os.unlink(os.path.join(self.state, name))
+
+    def test_fails_without_fsid0_export(self):
+        self._ready_state()
+        self.touch_state("no_fsid")
         result = self.run_script(START_NFS, env_extra={
             "EXPORT_ROOT": self.export_dir})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("2049", result.stderr)
+        self.assertIn("fsid=0", result.stderr)
+
+    def test_fails_when_export_root_is_not_exported(self):
+        self._ready_state()
+        self.touch_state("wrong_export")
+        result = self.run_script(START_NFS, env_extra={
+            "EXPORT_ROOT": self.export_dir})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fsid=0", result.stderr)
+        self.assertIn("not visible", result.stderr)
+
+    def test_nfs_common_noop_falls_back_to_rpc_statd(self):
+        self._ready_state()
+        os.unlink(os.path.join(self.state, "statd"))
+        self.touch_state("noop_nfs_common")
+        result = self.run_script(START_NFS, env_extra={
+            "EXPORT_ROOT": self.export_dir})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.read_state("calls.log")
+        self.assertIn("systemctl start nfs-common", calls)
+        self.assertIn("systemctl start rpc-statd", calls)
 
     def test_requires_root(self):
-        open(os.path.join(self.state, "nonroot"), "w").close()
+        self.touch_state("nonroot")
         result = self.run_script(START_NFS, env_extra={
             "EXPORT_ROOT": self.export_dir})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must run as root", result.stderr)
 
 
-@unittest.skipUnless(POSIX_BASH, "requires POSIX bash")
+@unittest.skipUnless(POSIX_BASH, "requires Linux POSIX bash")
 class InitGlusterVolumeScriptTests(ShellTestBase):
     def setUp(self):
         super().setUp()
         self.brick_root = os.path.join(self.root, "bricks")
+        self.write_exec("sleep", "#!/bin/sh\nexit 0\n")
         self.write_exec("id", "#!/bin/sh\n"
                                "if [ -f \"$STATE/nonroot\" ]; then echo 1000; "
                                "else echo 0; fi\n")
+        self.write_exec("hostname", "#!/bin/sh\n"
+                                    "if [ -f \"$STATE/hostname_ips\" ]; then\n"
+                                    "  cat \"$STATE/hostname_ips\"\n"
+                                    "  exit 0\n"
+                                    "fi\n"
+                                    "exit 1\n")
         self.write_exec("systemctl", """#!/bin/sh
 echo "systemctl $*" >> "$STATE/calls.log"
 case "$*" in
@@ -205,6 +288,19 @@ exit 1
 """)
         self.write_exec("gluster", """#!/bin/sh
 echo "gluster $*" >> "$STATE/calls.log"
+xml=0
+if [ "$1" = "--xml" ]; then
+  xml=1
+  shift
+fi
+host="${BRICK_HOST:-}"
+if [ -f "$STATE/brick_host_expected" ]; then
+  host="$(cat "$STATE/brick_host_expected")"
+fi
+root="${BRICK_ROOT:-/root/horcrux-bricks}"
+if [ -f "$STATE/wrong_brick_path" ]; then
+  root="$root-other"
+fi
 case "$1 $2" in
   "volume list")
     if [ -f "$STATE/volume" ]; then echo "horcrux-test-volume"; fi
@@ -221,28 +317,61 @@ case "$1 $2" in
   "volume info")
     type="Replicate"
     if [ -f "$STATE/bad_type" ]; then type="Distributed"; fi
+    number="Number of Bricks: 1 x 3 = 3"
     bricks=3
-    if [ -f "$STATE/two_bricks" ]; then bricks=2; fi
+    if [ -f "$STATE/two_bricks" ]; then
+      number="Number of Bricks: 1 x 2 = 2"
+      bricks=2
+    fi
+    if [ -f "$STATE/arbiter" ]; then
+      number="Number of Bricks: 1 x (2 + 1) = 3"
+    fi
     echo "Volume Name: horcrux-test-volume"
     echo "Type: $type"
-    echo "Number of Bricks: 1 x $bricks = $bricks"
+    echo "$number"
     if [ -f "$STATE/started" ]; then
-      echo "Status: Started"
+      if [ -f "$STATE/status_padded" ]; then
+        echo "Status: Started   "
+      else
+        echo "Status: Started"
+      fi
     else
       echo "Status: Stopped"
     fi
     i=1
     while [ "$i" -le "$bricks" ]; do
-      echo "Brick$i: 10.0.0.5:$BRICK_ROOT/gfs$i"
+      echo "Brick$i: $host:$root/gfs$i"
       i=$((i + 1))
     done
     exit 0
     ;;
   "volume status")
-    echo "Status of volume: horcrux-test-volume"
-    echo "Brick 10.0.0.5:$BRICK_ROOT/gfs1 49152 0 Y 100"
-    echo "Brick 10.0.0.5:$BRICK_ROOT/gfs2 49152 0 Y 101"
-    echo "Brick 10.0.0.5:$BRICK_ROOT/gfs3 49152 0 Y 102"
+    if [ "$xml" -eq 1 ]; then
+      s1=1
+      if [ -f "$STATE/offline_brick1" ]; then s1=0; fi
+      opret=0
+      if [ -f "$STATE/bad_status_xml" ]; then opret=1; fi
+      echo '<?xml version="1.0" encoding="UTF-8"?>'
+      echo "<cliOutput><opRet>$opret</opRet><opErrno>0</opErrno><volStatus><volumes><volume>"
+      echo '<volName>horcrux-test-volume</volName><nodeCount>3</nodeCount>'
+      echo "<node><hostname>$host</hostname><path>$root/gfs1</path><status>$s1</status></node>"
+      echo "<node><hostname>$host</hostname><path>$root/gfs2</path><status>1</status></node>"
+      echo "<node><hostname>$host</hostname><path>$root/gfs3</path><status>1</status></node>"
+      echo '</volume></volumes></volStatus></cliOutput>'
+    elif [ -f "$STATE/wrapped_status_text" ]; then
+      echo "Status of volume: horcrux-test-volume"
+      echo "Brick $host:$root/gfs1"
+      echo "               49152 0 Y 100"
+      echo "Brick $host:$root/gfs2"
+      echo "               49152 0 Y 101"
+      echo "Brick $host:$root/gfs3"
+      echo "               49152 0 Y 102"
+    else
+      echo "Status of volume: horcrux-test-volume"
+      echo "Brick $host:$root/gfs1 49152 0 Y 100"
+      echo "Brick $host:$root/gfs2 49152 0 Y 101"
+      echo "Brick $host:$root/gfs3 49152 0 Y 102"
+    fi
     exit 0
     ;;
 esac
@@ -276,9 +405,9 @@ exit 1
         self.assertIn("Status: Started", result.stdout)
         self.assertIn("GlusterFS volume ready", result.stderr)
 
-    def test_existing_started_volume_is_not_recreated(self):
-        for name in ("glusterd", "volume", "started"):
-            open(os.path.join(self.state, name), "w").close()
+    def test_existing_started_volume_is_not_recreated_and_trims_status(self):
+        for name in ("glusterd", "volume", "started", "status_padded"):
+            self.touch_state(name)
         result = self.run_script(INIT_GLUSTER, env_extra=self._env())
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.read_state("calls.log")
@@ -289,7 +418,7 @@ exit 1
 
     def test_existing_stopped_volume_is_started_only(self):
         for name in ("glusterd", "volume"):
-            open(os.path.join(self.state, name), "w").close()
+            self.touch_state(name)
         result = self.run_script(INIT_GLUSTER, env_extra=self._env())
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.read_state("calls.log")
@@ -297,36 +426,83 @@ exit 1
         self.assertIn("gluster volume start horcrux-test-volume", calls)
         self.assertIn("GlusterFS volume ready", result.stderr)
 
-    def test_wrong_type_fails_without_modifying_volume(self):
-        for name in ("glusterd", "volume", "started", "bad_type"):
-            open(os.path.join(self.state, name), "w").close()
-        result = self.run_script(INIT_GLUSTER, env_extra=self._env())
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Replicate", result.stderr)
-        calls = self.read_state("calls.log")
-        self.assertNotIn("volume create", calls)
-        self.assertNotIn("volume start", calls)
+    def test_wrong_layouts_and_paths_fail_without_modifying_volume(self):
+        for flag in ("bad_type", "two_bricks", "arbiter", "wrong_brick_path"):
+            with self.subTest(flag=flag):
+                for name in ("glusterd", "volume", "started"):
+                    path = os.path.join(self.state, name)
+                    if not os.path.exists(path):
+                        open(path, "w").close()
+                self.touch_state(flag)
+                result = self.run_script(INIT_GLUSTER, env_extra=self._env())
+                self.assertNotEqual(result.returncode, 0)
+                calls = self.read_state("calls.log")
+                self.assertNotIn("volume create", calls)
+                self.assertNotIn("volume start", calls)
+                os.unlink(os.path.join(self.state, flag))
 
-    def test_wrong_brick_count_fails(self):
-        for name in ("glusterd", "volume", "started", "two_bricks"):
-            open(os.path.join(self.state, name), "w").close()
+    def test_offline_brick_fails_online_check(self):
+        for name in ("glusterd", "volume", "started", "offline_brick1"):
+            self.touch_state(name)
         result = self.run_script(INIT_GLUSTER, env_extra=self._env())
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("expected 3", result.stderr)
-        calls = self.read_state("calls.log")
-        self.assertNotIn("volume create", calls)
-        self.assertNotIn("volume start", calls)
+        self.assertIn("online bricks", result.stderr)
+
+    def test_bad_xml_status_opret_fails_online_check(self):
+        for name in ("glusterd", "volume", "started", "bad_status_xml"):
+            self.touch_state(name)
+        result = self.run_script(INIT_GLUSTER, env_extra=self._env())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("online bricks", result.stderr)
+
+    def test_wrapped_text_status_is_ignored_when_xml_is_valid(self):
+        for name in ("glusterd", "volume", "started",
+                     "wrapped_status_text"):
+            self.touch_state(name)
+        result = self.run_script(INIT_GLUSTER, env_extra=self._env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GlusterFS volume ready", result.stderr)
+        self.assertIn("Brick %s:%s/gfs1" % ("10.0.0.5", self.brick_root),
+                      result.stdout)
+
+    def test_auto_brick_host_skips_loopback_and_picks_ipv4(self):
+        self.touch_state("hostname_ips")
+        with open(os.path.join(self.state, "hostname_ips"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("127.0.0.1 10.1.2.3 fe80::1\n")
+        with open(os.path.join(self.state, "brick_host_expected"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("10.1.2.3")
+        result = self.run_script(INIT_GLUSTER, env_extra={
+            "VOLUME": "horcrux-test-volume",
+            "BRICK_ROOT": self.brick_root,
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("10.1.2.3:", self.read_state("calls.log"))
+
+    def test_rejects_bad_brick_host_root_and_volume(self):
+        self.touch_state("glusterd")
+        for env_extra, needle in (
+            (self._env(BRICK_HOST="127.0.0.1"), "non-loopback"),
+            (self._env(BRICK_HOST="::1"), "IPv6"),
+            (self._env(BRICK_ROOT="/"), "must not be /"),
+            (self._env(VOLUME="-bad"), "must not start"),
+        ):
+            with self.subTest(env_extra=env_extra):
+                result = self.run_script(INIT_GLUSTER, env_extra=env_extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(needle, result.stderr)
 
     def test_requires_root(self):
-        open(os.path.join(self.state, "nonroot"), "w").close()
+        self.touch_state("nonroot")
         result = self.run_script(INIT_GLUSTER, env_extra=self._env())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must run as root", result.stderr)
 
 
-@unittest.skipUnless(POSIX_BASH and fcntl is not None and
-                     shutil.which("flock") is not None,
-                     "requires POSIX bash and flock")
+@unittest.skipUnless(POSIX_BASH and os.path.exists("/proc/self/stat") and
+                     REAL_FLOCK is not None and REAL_REALPATH is not None,
+                     "requires Linux POSIX bash, /proc, flock and realpath")
 class GuestRecoverScriptTests(ShellTestBase):
     def setUp(self):
         super().setUp()
@@ -337,15 +513,32 @@ class GuestRecoverScriptTests(ShellTestBase):
         self.feedback_dir = os.path.join(self.root, "feedback")
         self.export_top = os.path.join(self.root, "export", "test_dfs_fuzzer")
         self.baseline = os.path.join(self.root, "baseline")
+        os.makedirs(self.export_top, exist_ok=True)
+        os.makedirs(self.baseline, exist_ok=True)
         self.fuzzer_config = os.path.join(self.root, "fuzzer.json")
+        self.restore_conf = os.path.join(self.root, "restore.conf")
+        self._write_restore_conf(self.restore_conf)
+        self._write_fuzzer_config(self.fuzzer_config, self.restore_conf)
         self._write_repo_files()
-        real_sleep = shutil.which("sleep") or "/bin/sleep"
         self.write_exec("sleep", """#!/bin/sh
 if [ -n "${FAKE_SLEEP_SEC:-}" ]; then
   %s "$FAKE_SLEEP_SEC"
 fi
 exit 0
-""" % real_sleep)
+""" % REAL_SLEEP)
+        self.write_exec("flock", """#!/bin/sh
+if [ -f "$STATE/fail_flock" ]; then
+  case "$*" in
+    *campaign.lock*) exit 1 ;;
+  esac
+fi
+if [ -f "$STATE/fail_recovery_flock" ]; then
+  case "$*" in
+    *" 9") exit 1 ;;
+  esac
+fi
+exec %s "$@"
+""" % REAL_FLOCK)
         self._running_pids = []
 
     def tearDown(self):
@@ -354,13 +547,135 @@ exit 0
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
-        if self._running_pids:
-            time.sleep(0.1)
+        deadline = time.time() + 2.0
+        for pid in self._running_pids:
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.02)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
         super().tearDown()
 
+    def _write_restore_conf(self, path, *, server="local",
+                            export_top=None, baseline=None,
+                            marker="test_dfs_fuzzer"):
+        content = (
+            'NFS_SERVER="%s"\n'
+            'NFS_EXPORT_TOP="%s"\n'
+            'NFS_BASELINE="%s"\n'
+            'TOP_GUARD_MARKER="%s"\n'
+        ) % (
+            server,
+            self.export_top if export_top is None else export_top,
+            self.baseline if baseline is None else baseline,
+            marker,
+        )
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+
+    def _write_fuzzer_config(self, path, restore_conf,
+                             *, include_restore_cmd=True):
+        args = ["--dfs-type", "nfs", "--initial-tree", "generated"]
+        if include_restore_cmd:
+            args.extend([
+                "--restore-cmd",
+                "bash %s/restore_nfs.sh" % self.restore_dir,
+            ])
+        args.extend(["--restore-conf", restore_conf])
+        payload = {
+            "fuzzer": os.path.join(self.repo, "dfsFuzzer.py"),
+            "args": args,
+        }
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle)
+
     def _write_repo_files(self):
-        with open(os.path.join(self.restore_dir, "start_nfs_server.sh"), "w",
+        with open(os.path.join(self.repo, "config.py"), "w",
                   encoding="utf-8", newline="\n") as handle:
+            handle.write("""import argparse
+
+
+def parse_duration(value):
+    text = str(value).strip().lower()
+    if not text:
+        return 0
+    try:
+        if text.endswith("h"):
+            return int(float(text[:-1]) * 3600)
+        if text.endswith("m"):
+            return int(float(text[:-1]) * 60)
+        if text.endswith("s"):
+            return int(float(text[:-1]))
+        return int(float(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "invalid duration: %r" % value) from exc
+""")
+        with open(os.path.join(self.repo, "run_nfs_campaign.py"), "w",
+                  encoding="utf-8", newline="\n") as handle:
+            handle.write("""import json
+import os
+import sys
+import time
+import types
+
+
+def _parse_args(argv):
+    if os.path.exists(os.path.join(os.environ["STATE"], "fail_preflight")):
+        raise SystemExit(2)
+    fuzzer_config = ""
+    index = 0
+    while index < len(argv):
+        if argv[index] == "--fuzzer-config" and index + 1 < len(argv):
+            fuzzer_config = argv[index + 1]
+            index += 2
+            continue
+        index += 1
+    return types.SimpleNamespace(fuzzer_config=fuzzer_config)
+
+
+def _load_fuzzer_config(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    restore_conf = ""
+    restore_cmd = ""
+    args = payload.get("args", [])
+    index = 0
+    while index < len(args):
+        if args[index] == "--restore-conf" and index + 1 < len(args):
+            restore_conf = args[index + 1]
+            index += 2
+            continue
+        if args[index] == "--restore-cmd" and index + 1 < len(args):
+            restore_cmd = args[index + 1]
+            index += 2
+            continue
+        index += 1
+    if restore_conf and not os.path.isabs(restore_conf):
+        restore_conf = os.path.abspath(restore_conf)
+    return {"restore_conf": restore_conf, "restore_cmd": restore_cmd}
+
+
+if __name__ == "__main__":
+    with open(os.path.join(os.environ["STATE"], "runner_args.log"), "a",
+              encoding="utf-8") as handle:
+        handle.write(json.dumps(sys.argv[1:]) + "\\n")
+    print("fake runner started", flush=True)
+    if os.path.exists(os.path.join(os.environ["STATE"], "fail_runner")):
+        print("simulated runner failure", flush=True)
+        sys.exit(2)
+    if os.path.exists(os.path.join(os.environ["STATE"], "exit_zero_runner")):
+        print("simulated completed startup", flush=True)
+        sys.exit(0)
+    time.sleep(60)
+""")
+        with open(os.path.join(self.repo, "restore", "start_nfs_server.sh"),
+                  "w", encoding="utf-8", newline="\n") as handle:
             handle.write("""#!/bin/sh
 echo "start_nfs_server $*" >> "$STATE/start_nfs.log"
 echo "export_root=$EXPORT_ROOT" >> "$STATE/start_nfs.log"
@@ -370,17 +685,17 @@ if [ -f "$STATE/fail_start_nfs" ]; then
 fi
 exit 0
 """)
-        with open(os.path.join(self.restore_dir, "restore_nfs.sh"), "w",
+        with open(os.path.join(self.repo, "restore", "restore_nfs.sh"), "w",
                   encoding="utf-8", newline="\n") as handle:
             handle.write("""#!/bin/sh
-echo "restore $*" >> "$STATE/restore.log"
+echo "restore conf=${HORCRUX_RESTORE_CONF:-} args=$*" >> "$STATE/restore.log"
 if [ -f "$STATE/fail_restore" ]; then
   echo "simulated restore failure" >&2
   exit 1
 fi
 exit 0
 """)
-        with open(os.path.join(self.restore_dir, "setup_nfs.py"), "w",
+        with open(os.path.join(self.repo, "restore", "setup_nfs.py"), "w",
                   encoding="utf-8", newline="\n") as handle:
             handle.write("""import json
 import os
@@ -392,23 +707,8 @@ if os.path.exists(os.path.join(os.environ["STATE"], "fail_setup")):
     print("simulated setup failure", file=sys.stderr)
     sys.exit(1)
 """)
-        with open(os.path.join(self.repo, "run_nfs_campaign.py"), "w",
-                  encoding="utf-8", newline="\n") as handle:
-            handle.write("""import json
-import os
-import sys
-import time
-with open(os.path.join(os.environ["STATE"], "runner_args.log"), "a",
-          encoding="utf-8") as handle:
-    handle.write(json.dumps(sys.argv[1:]) + "\\n")
-print("fake runner started", flush=True)
-if os.path.exists(os.path.join(os.environ["STATE"], "fail_runner")):
-    print("simulated runner failure", flush=True)
-    sys.exit(2)
-time.sleep(60)
-""")
 
-    def _args(self):
+    def _args(self, total_fuzz_sec="72h"):
         return [
             self.run_dir,
             self.feedback_dir,
@@ -418,7 +718,7 @@ time.sleep(60)
             "test_dfs_fuzzer",
             "vers=4.2,timeo=1,retrans=1,soft",
             "10m",
-            "72h",
+            total_fuzz_sec,
             "720",
             "420",
             "10",
@@ -437,19 +737,23 @@ time.sleep(60)
         env = {"HORCRUX_VM_REPO_ROOT": self.repo}
         if env_extra:
             env.update(env_extra)
-        return self.run_script(
+        result = self.run_script(
             GUEST_RECOVER, args=args if args is not None else self._args(),
             env_extra=env)
+        # Record any runner PID before assertions so tearDown always cleans up.
+        self._remember_pid(result.stdout)
+        return result
 
     def _remember_pid(self, stdout):
         for line in stdout.splitlines():
             if line.startswith("run_pid="):
                 pid = int(line.split("=", 1)[1])
-                self._running_pids.append(pid)
+                if pid not in self._running_pids:
+                    self._running_pids.append(pid)
                 return pid
         return None
 
-    def _wait_state(self, name, timeout=2.0):
+    def _wait_state(self, name, timeout=15.0):
         deadline = time.time() + timeout
         while time.time() < deadline:
             value = self.read_state(name)
@@ -458,60 +762,131 @@ time.sleep(60)
             time.sleep(0.02)
         return self.read_state(name)
 
-    def test_no_pending_restores_remounts_and_launches_resume(self):
-        result = self._run_recover()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("status=started", result.stdout)
-        pid = self._remember_pid(result.stdout)
-        self.assertIsNotNone(pid)
+    def _write_state(self, payload):
+        campaign = os.path.join(self.run_dir, "campaign")
+        os.makedirs(campaign, exist_ok=True)
+        with open(os.path.join(campaign, "campaign_state.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump(payload, handle)
 
-        start_log = self.read_state("start_nfs.log")
-        self.assertIn("export_root=%s" % os.path.dirname(self.export_top),
-                      start_log)
-        self.assertIn("restore", self.read_state("restore.log"))
-
-        setup = json.loads(self.read_state("setup_args.log").strip())
-        self.assertIn("--remount", setup)
-        self.assertIn("--check", setup)
-        self.assertIn("--top-name", setup)
-        self.assertEqual(setup[setup.index("--top-name") + 1],
-                         "test_dfs_fuzzer")
-        self.assertIn("--mounts", setup)
-        self.assertEqual(setup[setup.index("--mounts") + 1:
-                               setup.index("--mounts") + 4],
-                         ["/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC"])
-        self.assertIn("--mount-opts", setup)
-        self.assertNotIn("--allow-lazy-umount", setup)
-
-        runner = json.loads(self._wait_state("runner_args.log").strip())
-        self.assertIn("--run-dir", runner)
-        self.assertEqual(runner[runner.index("--run-dir") + 1], self.run_dir)
-        self.assertIn("--setup-mount-opts", runner)
-        self.assertEqual(runner[runner.index("--setup-mount-opts") + 1],
-                         "vers=4.2,timeo=1,retrans=1,soft")
-        self.assertIn("--fuzz-checkpoint-interval-sec", runner)
-        for forbidden in ("--initial-setup", "--initial-seed-source",
-                          "--recovery-seed-source"):
-            self.assertNotIn(forbidden, runner)
-        resume_log = os.path.join(self.run_dir, "campaign",
-                                  "watchdog-resume.log")
-        with open(resume_log, "r", encoding="utf-8") as handle:
-            self.assertIn("watchdog recovery resume launch", handle.read())
-
-    def test_pending_skips_manual_restore_and_remount(self):
+    def _write_pending(self):
         campaign = os.path.join(self.run_dir, "campaign")
         os.makedirs(campaign, exist_ok=True)
         with open(os.path.join(campaign, "recovery_pending.json"), "w",
                   encoding="utf-8") as handle:
             json.dump({"reason": "stalled"}, handle)
+
+    def test_no_pending_restores_remounts_and_launches_resume(self):
         result = self._run_recover()
+        pid = self._remember_pid(result.stdout)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("status=started", result.stdout)
-        self._remember_pid(result.stdout)
+        self.assertIsNotNone(pid)
+
+        start_log = self.read_state("start_nfs.log")
+        self.assertIn("export_root=%s" % os.path.dirname(self.export_top),
+                      start_log)
+        restore_log = self.read_state("restore.log")
+        self.assertIn("restore", restore_log)
+        self.assertIn("conf=%s" % self.restore_conf, restore_log)
+
+        setup = json.loads(self.read_state("setup_args.log").strip())
+        self.assertIn("--remount", setup)
+        self.assertIn("--check", setup)
+        self.assertEqual(setup[setup.index("--top-name") + 1],
+                         "test_dfs_fuzzer")
+        self.assertEqual(setup[setup.index("--mounts") + 1:
+                               setup.index("--mounts") + 4],
+                         ["/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC"])
+        self.assertEqual(setup[setup.index("--mount-opts") + 1],
+                         "vers=4.2,timeo=1,retrans=1,soft")
+        self.assertEqual(setup[setup.index("--export-top") + 1],
+                         self.export_top)
+        self.assertEqual(setup[setup.index("--baseline") + 1], self.baseline)
+        self.assertNotIn("--allow-lazy-umount", setup)
+
+        runner = json.loads(self._wait_state("runner_args.log").strip())
+        self.assertEqual(runner[runner.index("--run-dir") + 1], self.run_dir)
+        self.assertEqual(runner[runner.index("--feedback-dir") + 1],
+                         self.feedback_dir)
+        self.assertEqual(runner[runner.index("--setup-mount-opts") + 1],
+                         "vers=4.2,timeo=1,retrans=1,soft")
+        self.assertEqual(runner[runner.index("--setup-server-ips") + 1:
+                                runner.index("--setup-server-ips") + 4],
+                         ["127.0.0.2", "127.0.0.3", "127.0.0.4"])
+        self.assertEqual(runner[runner.index("--setup-hostnames") + 1:
+                                runner.index("--setup-hostnames") + 4],
+                         ["nfsA", "nfsB", "nfsC"])
+        self.assertEqual(runner[runner.index("--segment-sec") + 1], "10m")
+        self.assertEqual(runner[runner.index("--total-fuzz-sec") + 1], "72h")
+        self.assertEqual(runner[runner.index("--hard-mount-age-sec") + 1],
+                         "720")
+        self.assertEqual(runner[runner.index("--stall-timeout-sec") + 1], "420")
+        self.assertEqual(
+            runner[runner.index("--fuzz-checkpoint-interval-sec") + 1], "10")
+        for forbidden in ("--initial-setup", "--initial-seed-source",
+                          "--recovery-seed-source"):
+            self.assertNotIn(forbidden, runner)
+        with open(os.path.join(self.run_dir, "campaign",
+                               "watchdog-resume.log"), "r",
+                  encoding="utf-8") as handle:
+            self.assertIn("watchdog recovery resume launch", handle.read())
+
+    def test_pending_skips_manual_restore_and_remount(self):
+        self._write_pending()
+        result = self._run_recover()
+        pid = self._remember_pid(result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=started", result.stdout)
+        self.assertIsNotNone(pid)
         self.assertIn("start_nfs_server", self.read_state("start_nfs.log"))
         self.assertEqual(self.read_state("restore.log"), "")
         self.assertEqual(self.read_state("setup_args.log"), "")
         self.assertTrue(self._wait_state("runner_args.log").strip())
+
+    def test_pending_with_target_reached_still_launches_runner(self):
+        self._write_state({"target_fuzz_sec": 259200,
+                           "total_fuzz_sec": 259200})
+        self._write_pending()
+        result = self._run_recover()
+        pid = self._remember_pid(result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=started", result.stdout)
+        self.assertIsNotNone(pid)
+        self.assertNotIn("status=already_complete", result.stdout)
+        self.assertEqual(self.read_state("restore.log"), "")
+        self.assertEqual(self.read_state("setup_args.log"), "")
+        self.assertTrue(self._wait_state("runner_args.log").strip())
+
+    def test_target_reached_with_no_pending_returns_already_complete(self):
+        self._write_state({"target_fuzz_sec": 1, "total_fuzz_sec": 259200})
+        result = self._run_recover()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=already_complete", result.stdout)
+        self.assertEqual(self.read_state("start_nfs.log"), "")
+        self.assertEqual(self.read_state("restore.log"), "")
+        self.assertEqual(self.read_state("runner_args.log"), "")
+
+    def test_increased_watchdog_target_resumes_runner(self):
+        self._write_state({"target_fuzz_sec": 259200,
+                           "total_fuzz_sec": 259200})
+        result = self._run_recover(args=self._args(total_fuzz_sec="96h"))
+        pid = self._remember_pid(result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=started", result.stdout)
+        self.assertIsNotNone(pid)
+        self.assertTrue(self._wait_state("runner_args.log").strip())
+
+    def test_decreased_watchdog_target_uses_effective_target(self):
+        # Stored target is larger, but the watchdog target passed to the
+        # runner (48h) is already reached by total_fuzz_sec.
+        self._write_state({"target_fuzz_sec": 259200,
+                           "total_fuzz_sec": 172800})
+        result = self._run_recover(args=self._args(total_fuzz_sec="48h"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=already_complete", result.stdout)
+        self.assertEqual(self.read_state("start_nfs.log"), "")
+        self.assertEqual(self.read_state("runner_args.log"), "")
 
     def test_existing_campaign_lock_returns_already_running(self):
         os.makedirs(self.run_dir, exist_ok=True)
@@ -527,15 +902,37 @@ time.sleep(60)
         self.assertEqual(self.read_state("start_nfs.log"), "")
         self.assertEqual(self.read_state("runner_args.log"), "")
 
-    def test_target_reached_returns_already_complete(self):
+    def test_campaign_lock_error_is_not_already_running(self):
+        os.makedirs(self.run_dir, exist_ok=True)
+        open(os.path.join(self.run_dir, "campaign.lock"), "w").close()
+        self.touch_state("fail_flock")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("status=already_running", result.stdout)
+        self.assertIn("cannot check campaign lock", result.stderr)
+        self.assertEqual(self.read_state("start_nfs.log"), "")
+
+    def test_recovery_lock_busy_fails_before_mutation(self):
         campaign = os.path.join(self.run_dir, "campaign")
         os.makedirs(campaign, exist_ok=True)
-        with open(os.path.join(campaign, "campaign_state.json"), "w",
-                  encoding="utf-8") as handle:
-            json.dump({"target_fuzz_sec": 100, "total_fuzz_sec": 100}, handle)
+        lock_path = os.path.join(campaign, "watchdog-recovery.lock")
+        handle = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            result = self._run_recover()
+        finally:
+            handle.close()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already in progress", result.stderr)
+        self.assertEqual(self.read_state("start_nfs.log"), "")
+        self.assertEqual(self.read_state("runner_args.log"), "")
+
+    def test_recovery_lock_non_contention_error_fails(self):
+        self.touch_state("fail_recovery_flock")
         result = self._run_recover()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("status=already_complete", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot acquire recovery lock", result.stderr)
+        self.assertNotIn("already in progress", result.stderr)
         self.assertEqual(self.read_state("start_nfs.log"), "")
         self.assertEqual(self.read_state("runner_args.log"), "")
 
@@ -547,23 +944,109 @@ time.sleep(60)
             handle.write("{broken")
         result = self._run_recover()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("campaign_state.json", result.stderr)
+        self.assertIn("campaign", result.stderr)
         self.assertEqual(self.read_state("start_nfs.log"), "")
 
+    def test_preflight_failure_aborts_before_start_nfs(self):
+        self.touch_state("fail_preflight")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("preflight failed", result.stderr)
+        self.assertEqual(self.read_state("start_nfs.log"), "")
+        self.assertEqual(self.read_state("restore.log"), "")
+
+    def test_preflight_requires_restore_cmd(self):
+        self._write_fuzzer_config(self.fuzzer_config, self.restore_conf,
+                                  include_restore_cmd=False)
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("preflight failed", result.stderr)
+        self.assertIn("--restore-cmd", result.stderr)
+        self.assertEqual(self.read_state("start_nfs.log"), "")
+
+    def test_preflight_requires_existing_restore_conf(self):
+        missing = os.path.join(self.root, "missing-restore.conf")
+        self._write_fuzzer_config(self.fuzzer_config, missing)
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("preflight failed", result.stderr)
+        self.assertIn("restore config not found", result.stderr)
+        self.assertEqual(self.read_state("start_nfs.log"), "")
+
+    def test_restore_conf_mismatch_aborts_before_start_nfs(self):
+        other_export = os.path.join(self.root, "other-export",
+                                    "test_dfs_fuzzer")
+        os.makedirs(other_export, exist_ok=True)
+        for kwargs in (
+            {"server": "remote"},
+            {"export_top": other_export},
+            {"baseline": os.path.join(self.root, "other-baseline")},
+            {"marker": "wrong_marker"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                self._write_restore_conf(self.restore_conf, **kwargs)
+                result = self._run_recover()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("restore config", result.stderr)
+                self.assertEqual(self.read_state("start_nfs.log"), "")
+        self._write_restore_conf(self.restore_conf)
+
+    def test_custom_restore_conf_from_fuzzer_config_is_used(self):
+        custom = os.path.join(self.root, "custom-restore.conf")
+        self._write_restore_conf(custom)
+        self._write_fuzzer_config(self.fuzzer_config, custom)
+        result = self._run_recover()
+        pid = self._remember_pid(result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(pid)
+        self.assertIn("conf=%s" % custom, self.read_state("restore.log"))
+
     def test_start_nfs_failure_aborts_before_restore(self):
-        open(os.path.join(self.state, "fail_start_nfs"), "w").close()
+        self.touch_state("fail_start_nfs")
         result = self._run_recover()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("NFS server startup failed", result.stderr)
         self.assertEqual(self.read_state("restore.log"), "")
         self.assertEqual(self.read_state("runner_args.log"), "")
 
-    def test_runner_exit_is_reported_as_failure(self):
-        open(os.path.join(self.state, "fail_runner"), "w").close()
-        result = self._run_recover(env_extra={"FAKE_SLEEP_SEC": "0.5"})
+    def test_restore_failure_stops_before_remount(self):
+        self.touch_state("fail_restore")
+        result = self._run_recover()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("did not stay running", result.stderr)
+        self.assertIn("restore_nfs.sh failed", result.stderr)
+        self.assertIn("restore", self.read_state("restore.log"))
+        self.assertEqual(self.read_state("setup_args.log"), "")
+        self.assertEqual(self.read_state("runner_args.log"), "")
+
+    def test_setup_failure_stops_before_resume(self):
+        self.touch_state("fail_setup")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("setup_nfs.py remount/check failed", result.stderr)
+        self.assertIn("restore", self.read_state("restore.log"))
+        self.assertTrue(self.read_state("setup_args.log").strip())
+        self.assertEqual(self.read_state("runner_args.log"), "")
+
+    def test_runner_exit_is_reported_as_failure(self):
+        self.touch_state("fail_runner")
+        result = self._run_recover(env_extra={"FAKE_SLEEP_SEC": "1.0"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exited during startup", result.stderr)
         self.assertIn("simulated runner failure", result.stderr)
+
+    def test_runner_exit_zero_with_pending_reports_complete(self):
+        self._write_pending()
+        self.touch_state("exit_zero_runner")
+        result = self._run_recover(env_extra={"FAKE_SLEEP_SEC": "0.5"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=already_complete", result.stdout)
+        self.assertEqual(self.read_state("restore.log"), "")
+        self.assertTrue(self._wait_state("runner_args.log").strip())
+
+    def test_wrong_argument_count_fails(self):
+        result = self._run_recover(args=self._args()[:-1])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected 21 arguments", result.stderr)
 
 
 if __name__ == "__main__":

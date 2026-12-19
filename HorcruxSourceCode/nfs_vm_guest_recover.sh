@@ -83,114 +83,116 @@ require_command flock
 require_command python3
 require_command bash
 require_command dirname
+require_command realpath
 require_command nohup
 require_command kill
-require_command cat
 require_command awk
 require_command tail
 require_command sleep
+require_command date
 
+[[ -d "$repo_root" ]] || die "repo root not found: $repo_root"
+start_nfs_script="$repo_root/restore/start_nfs_server.sh"
+restore_script="$repo_root/restore/restore_nfs.sh"
+setup_script="$repo_root/restore/setup_nfs.py"
+runner="$repo_root/run_nfs_campaign.py"
+for required_file in "$start_nfs_script" "$restore_script" \
+                     "$setup_script" "$runner"; do
+  [[ -f "$required_file" ]] || die "missing $required_file"
+done
+
+# Run all Python imports / relative fuzzer-config paths from the repo root,
+# independent of the SSH session's default cwd.
+cd "$repo_root" || die "cannot cd to $repo_root"
 mkdir -p "$run_dir/campaign" || die "cannot create $run_dir/campaign"
 
-# 1. Idempotence/completion guards.  Check the campaign lock with a one-shot
-#    flock so the lock is released immediately before we later start a runner.
+# 1. If the campaign runner already holds campaign.lock, recovery is done.
 lock_path="$run_dir/campaign.lock"
-if flock -n "$lock_path" true 2>/dev/null; then
-  :
-else
-  if [[ -e "$lock_path" ]]; then
-    printf 'status=already_running\n'
-    exit 0
-  fi
-  die "cannot check campaign lock: $lock_path"
+flock_rc=0
+flock -n -E 75 "$lock_path" true 2>/dev/null || flock_rc=$?
+if [[ "$flock_rc" -eq 75 ]]; then
+  printf 'status=already_running\n'
+  exit 0
+elif [[ "$flock_rc" -ne 0 ]]; then
+  die "cannot check campaign lock $lock_path (flock rc=$flock_rc)"
 fi
 
+# 2. Completion guard: pending recovery takes precedence over the stored
+#    state target; the effective target is the watchdog's total_fuzz_sec
+#    (the runner overwrites state target_fuzz_sec with this same value).
 state_path="$run_dir/campaign/campaign_state.json"
-if [[ -e "$state_path" ]]; then
-  rc=0
-  python3 - "$state_path" <<'PY' || rc=$?
+pending_path="$run_dir/campaign/recovery_pending.json"
+state_rc=0
+python3 - "$state_path" "$pending_path" "$repo_root" "$total_fuzz_sec" <<'PY' || state_rc=$?
 import json
 import math
+import os
 import sys
 
-path = sys.argv[1]
+state_path, pending_path, repo_root, total_text = sys.argv[1:5]
+sys.path.insert(0, repo_root)
 try:
-    with open(path, "r", encoding="utf-8") as handle:
-        payload = json.load(handle)
-    if not isinstance(payload, dict):
-        raise ValueError("campaign_state.json is not a JSON object")
-    values = []
-    for key in ("target_fuzz_sec", "total_fuzz_sec"):
-        raw = payload.get(key, 0)
-        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
-            raise ValueError("%s is not numeric" % key)
-        value = float(raw)
-        if not math.isfinite(value) or value < 0:
-            raise ValueError("%s must be finite and >= 0" % key)
-        values.append(value)
+    from config import parse_duration
 except Exception as exc:
-    print("invalid campaign_state.json: %s" % exc, file=sys.stderr)
+    print("cannot import config.parse_duration: %s" % exc, file=sys.stderr)
+    sys.exit(2)
+try:
+    target = float(parse_duration(total_text))
+except Exception as exc:
+    print("invalid total_fuzz_sec %r: %s" % (total_text, exc), file=sys.stderr)
+    sys.exit(2)
+if not math.isfinite(target) or target < 0:
+    print("total_fuzz_sec must be finite and >= 0", file=sys.stderr)
     sys.exit(2)
 
-target, total = values
-sys.exit(0 if target > 0 and total >= target else 3)
+total = 0.0
+if os.path.exists(state_path):
+    try:
+        with open(state_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            raise ValueError("not a JSON object")
+        raw = payload.get("total_fuzz_sec", 0)
+        if raw is None:
+            raw = 0
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            raise ValueError("total_fuzz_sec is not numeric")
+        total = float(raw)
+        if not math.isfinite(total) or total < 0:
+            raise ValueError("total_fuzz_sec must be finite and >= 0")
+    except Exception as exc:
+        print("invalid campaign_state.json: %s" % exc, file=sys.stderr)
+        sys.exit(2)
+
+if os.path.exists(pending_path):
+    sys.exit(3)
+if target > 0 and total >= target:
+    sys.exit(0)
+sys.exit(3)
 PY
-  if [[ "$rc" -eq 0 ]]; then
-    printf 'status=already_complete\n'
-    exit 0
-  elif [[ "$rc" -eq 3 ]]; then
-    :
-  else
-    die "campaign_state.json is unreadable or invalid (python exit $rc)"
-  fi
-fi
-
-# 2. Idempotent NFS server startup/export refresh.
-start_nfs_script="$repo_root/restore/start_nfs_server.sh"
-[[ -f "$start_nfs_script" ]] || die "missing $start_nfs_script"
-export_root="$(dirname "$export_top")"
-if ! EXPORT_ROOT="$export_root" bash "$start_nfs_script"; then
-  die "NFS server startup failed"
-fi
-
-# 3. Pending recovery owns the next restore/remount; otherwise restore the
-#    server export and remount all three NFS clients now.
-pending_path="$run_dir/campaign/recovery_pending.json"
-if [[ -e "$pending_path" ]]; then
-  log "recovery_pending.json exists; leaving restore/remount to resume campaign"
+if [[ "$state_rc" -eq 0 ]]; then
+  printf 'status=already_complete\n'
+  exit 0
+elif [[ "$state_rc" -eq 3 ]]; then
+  :
 else
-  restore_script="$repo_root/restore/restore_nfs.sh"
-  setup_script="$repo_root/restore/setup_nfs.py"
-  [[ -f "$restore_script" ]] || die "missing $restore_script"
-  [[ -f "$setup_script" ]] || die "missing $setup_script"
-
-  if ! bash "$restore_script"; then
-    die "restore_nfs.sh failed"
-  fi
-  if ! python3 "$setup_script" \
-      --mounts "$mount_a" "$mount_b" "$mount_c" \
-      --server-ips "$ip_a" "$ip_b" "$ip_c" \
-      --hostnames "$host_a" "$host_b" "$host_c" \
-      --mount-opts "$mount_opts" \
-      --export-top "$export_top" \
-      --baseline "$baseline" \
-      --top-name "$top_marker" \
-      --remount --check; then
-    die "setup_nfs.py remount/check failed"
-  fi
+  die "campaign state/target validation failed (python exit $state_rc)"
 fi
 
-# 4. Start the resume campaign detached.  Never pass --initial-setup,
-#    --initial-seed-source, or --recovery-seed-source here.
-runner="$repo_root/run_nfs_campaign.py"
-[[ -f "$runner" ]] || die "missing $runner"
+# 3. Serialize the destructive boot/recovery phase.  This lock is held by
+#    this shell until exit; all child commands close fd 9 so a background
+#    runner or daemon can never inherit the recovery lock.
+recovery_lock="$run_dir/campaign/watchdog-recovery.lock"
+exec 9>"$recovery_lock" || die "cannot open recovery lock: $recovery_lock"
+flock_rc=0
+flock -n -E 75 9 2>/dev/null || flock_rc=$?
+if [[ "$flock_rc" -eq 75 ]]; then
+  die "another watchdog recovery is already in progress"
+elif [[ "$flock_rc" -ne 0 ]]; then
+  die "cannot acquire recovery lock $recovery_lock (flock rc=$flock_rc)"
+fi
 
-resume_log="$run_dir/campaign/watchdog-resume.log"
-printf '\n[%s] watchdog recovery resume launch\n' \
-  "$(date '+%Y-%m-%d %H:%M:%S')" >> "$resume_log"
-
-cmd=(
-  python3 "$runner"
+runner_flags=(
   --run-dir "$run_dir"
   --feedback-dir "$feedback_dir"
   --mounts "$mount_a" "$mount_b" "$mount_c"
@@ -207,7 +209,107 @@ cmd=(
   --stall-timeout-sec "$stall_timeout_sec"
   --fuzz-checkpoint-interval-sec "$fuzz_checkpoint_interval_sec"
 )
-nohup "${cmd[@]}" >> "$resume_log" 2>&1 < /dev/null &
+
+# 4. Preflight the exact runner arguments and fuzzer config BEFORE touching
+#    NFS services or the export tree.  Also resolve the fuzzer config's
+#    --restore-conf so direct restore uses the same file as runner recovery.
+preflight_rc=0
+restore_conf="$(python3 - "$repo_root" "${runner_flags[@]}" 9>&- <<'PY'
+import os
+import sys
+
+repo_root = sys.argv[1]
+argv = sys.argv[2:]
+sys.path.insert(0, repo_root)
+os.chdir(repo_root)
+try:
+    import run_nfs_campaign as campaign
+    args = campaign._parse_args(argv)
+    config = campaign._load_fuzzer_config(args.fuzzer_config)
+except SystemExit as exc:
+    code = exc.code if isinstance(exc.code, int) else 1
+    print("runner config preflight failed (SystemExit %s)" % code,
+          file=sys.stderr)
+    sys.exit(2)
+except Exception as exc:
+    print("runner config preflight failed: %s" % exc, file=sys.stderr)
+    sys.exit(2)
+if not str(config.get("restore_cmd") or "").strip():
+    print("fuzzer config must include --restore-cmd", file=sys.stderr)
+    sys.exit(2)
+restore_conf = str(config.get("restore_conf") or "").strip()
+if not restore_conf:
+    restore_conf = os.path.join(repo_root, "restore", "restore.conf")
+if not os.path.isabs(restore_conf):
+    restore_conf = os.path.abspath(restore_conf)
+if not os.path.isfile(restore_conf):
+    print("restore config not found: %s" % restore_conf, file=sys.stderr)
+    sys.exit(2)
+print(restore_conf)
+PY
+)" || preflight_rc=$?
+if [[ "$preflight_rc" -ne 0 ]]; then
+  die "runner/fuzzer config preflight failed (python exit $preflight_rc)"
+fi
+[[ -n "$restore_conf" ]] || die "cannot determine restore config path"
+[[ -f "$restore_conf" ]] || die "restore config not found: $restore_conf"
+
+# 5. Verify restore.conf belongs to this watchdog's NFS topology before any
+#    destructive restore/remount.
+conf_dump="$(bash -c 'set -euo pipefail; source "$1"; printf "%s\t%s\t%s\t%s" "${NFS_SERVER:-}" "${NFS_EXPORT_TOP:-}" "${NFS_BASELINE:-}" "${TOP_GUARD_MARKER:-}"' \
+  _ "$restore_conf" 9>&-)" || die "cannot load restore config: $restore_conf"
+IFS=$'\t' read -r conf_server conf_export conf_baseline conf_marker <<< "$conf_dump"
+[[ "$conf_server" == "local" ]] || \
+  die "restore config NFS_SERVER must be 'local' (got '${conf_server}')"
+canon_export_top="$(realpath -e -- "$export_top" 2>/dev/null || true)"
+canon_baseline="$(realpath -e -- "$baseline" 2>/dev/null || true)"
+canon_conf_export="$(realpath -e -- "$conf_export" 2>/dev/null || true)"
+canon_conf_baseline="$(realpath -e -- "$conf_baseline" 2>/dev/null || true)"
+[[ -n "$canon_export_top" ]] || die "export_top directory not found: $export_top"
+[[ -n "$canon_baseline" ]] || die "baseline directory not found: $baseline"
+[[ -n "$canon_conf_export" && "$canon_conf_export" == "$canon_export_top" ]] || \
+  die "restore config NFS_EXPORT_TOP ($conf_export) does not match export_top ($export_top)"
+[[ -n "$canon_conf_baseline" && "$canon_conf_baseline" == "$canon_baseline" ]] || \
+  die "restore config NFS_BASELINE ($conf_baseline) does not match baseline ($baseline)"
+[[ "$conf_marker" == "$top_marker" ]] || \
+  die "restore config TOP_GUARD_MARKER ($conf_marker) does not match top_marker ($top_marker)"
+
+# 6. Idempotent NFS server startup/export refresh.
+export_root="$(dirname "$export_top")"
+if ! EXPORT_ROOT="$export_root" bash "$start_nfs_script" 9>&-; then
+  die "NFS server startup failed"
+fi
+
+# 7. Pending recovery owns the next restore/remount; otherwise restore the
+#    server export and remount all three NFS clients now.
+if [[ -e "$pending_path" ]]; then
+  log "recovery_pending.json exists; leaving restore/remount to resume campaign"
+else
+  if ! HORCRUX_RESTORE_CONF="$restore_conf" bash "$restore_script" 9>&-; then
+    die "restore_nfs.sh failed"
+  fi
+  if ! python3 "$setup_script" \
+      --mounts "$mount_a" "$mount_b" "$mount_c" \
+      --server-ips "$ip_a" "$ip_b" "$ip_c" \
+      --hostnames "$host_a" "$host_b" "$host_c" \
+      --mount-opts "$mount_opts" \
+      --export-top "$export_top" \
+      --baseline "$baseline" \
+      --top-name "$top_marker" \
+      --remount --check 9>&-; then
+    die "setup_nfs.py remount/check failed"
+  fi
+fi
+
+# 8. Start the resume campaign detached.  Never pass --initial-setup,
+#    --initial-seed-source, or --recovery-seed-source here.
+resume_log="$run_dir/campaign/watchdog-resume.log"
+printf '\n[%s] watchdog recovery resume launch\n' \
+  "$(date '+%Y-%m-%d %H:%M:%S')" >> "$resume_log" || \
+  die "cannot append to $resume_log"
+
+nohup python3 "$runner" "${runner_flags[@]}" \
+  >> "$resume_log" 2>&1 < /dev/null 9>&- &
 run_pid=$!
 
 sleep 3
@@ -225,6 +327,14 @@ if [[ "$alive" -eq 1 ]]; then
   exit 0
 fi
 
-printf 'ERROR: resume campaign did not stay running (pid=%s)\n' "$run_pid" >&2
+runner_rc=0
+wait "$run_pid" 2>/dev/null || runner_rc=$?
+if [[ "$runner_rc" -eq 0 ]]; then
+  printf 'status=already_complete\n'
+  exit 0
+fi
+
+printf 'ERROR: resume campaign exited during startup (pid=%s rc=%d)\n' \
+  "$run_pid" "$runner_rc" >&2
 tail -n 50 "$resume_log" >&2 || true
 exit 1

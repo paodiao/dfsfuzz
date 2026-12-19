@@ -74,8 +74,23 @@ class NfsConfigTests(unittest.TestCase):
             ("top_marker", "a/b"),
             ("top_marker", "not_present"),
             ("mount_opts", "a\nb"),
+            ("mount_opts", "-o nostrict"),
             ("segment_sec", ""),
+            ("segment_sec", "10x"),
+            ("segment_sec", "0"),
+            ("segment_sec", "12m"),
+            ("total_fuzz_sec", "-1h"),
+            ("total_fuzz_sec", "72x"),
+            ("segment_sec", "1e400h"),
+            ("total_fuzz_sec", "infh"),
             ("run_dir", "/mnt/a\nb"),
+            ("run_dir", "/mnt/../run"),
+            ("run_dir", "/mnt/run/"),
+            ("feedback_dir", "relative/path"),
+            ("mounts", ["/mnt/nfsA/", "/mnt/nfsB", "/mnt/nfsC"]),
+            ("mounts", ["/mnt/nfsA", "/mnt/../nfsA", "/mnt/nfsC"]),
+            ("export_top", "/mnt/tbdisk/horcrux-nfs/other"),
+            ("export_top", "/mnt/tbdisk/horcrux-nfs/../horcrux-nfs/test_dfs_fuzzer"),
         ]
         for key, value in fields:
             with self.subTest(key=key, value=value):
@@ -90,6 +105,7 @@ class NfsConfigTests(unittest.TestCase):
             ("stall_timeout_sec", True),
             ("fuzz_checkpoint_interval_sec", float("inf")),
             ("hard_mount_age_sec", "720"),
+            ("hard_mount_age_sec", 10 ** 400),
         ]
         for key, value in cases:
             with self.subTest(key=key, value=value):
@@ -97,6 +113,14 @@ class NfsConfigTests(unittest.TestCase):
                 payload["campaign"][key] = value
                 with self.assertRaises(core.ConfigError):
                     nfs.parse_nfs_config_payload(payload)
+
+    def test_accepts_zero_unlimited_total_and_zero_hard_age(self):
+        payload = _example_payload()
+        payload["campaign"]["total_fuzz_sec"] = "0"
+        payload["campaign"]["hard_mount_age_sec"] = 0
+        config = nfs.parse_nfs_config_payload(payload)
+        self.assertEqual(config.campaign.total_fuzz_sec, "0")
+        self.assertEqual(config.campaign.hard_mount_age_sec, 0.0)
 
     def test_load_nfs_config_file_and_bad_json(self):
         with tempfile.TemporaryDirectory() as temp:

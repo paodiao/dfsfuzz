@@ -99,7 +99,8 @@ run_cli(argv, *, description, load_config_fn, recovery_builder) -> int
   `plain_string`、`abs_path`、`number`、`integer`、
   `three_distinct_strings`、`path_within`）由所有 DFS backend 复用；
 - `Watchdog` 的恢复调用只接受 `RecoveryInvocation`：
-  - `script_path`：host 侧待推送的 guest 脚本；
+  - `script_path`：host 侧待推送的 guest 脚本；启动前由
+    `validate_recovery_invocation` 校验必须为绝对路径、存在、可读且非空；
   - `args`：backend 按自己的顺序构造的位置参数元组；
 - 不同 DFS 共享完全相同的 PID 匹配、SSH 探测、`SIGTERM`→`SIGKILL` 定向停止、
   QEMU 启动、boot 等待、恢复重试和日志/锁逻辑。
@@ -117,7 +118,9 @@ build_nfs_recovery_invocation(config, script_dir=None) -> RecoveryInvocation
 main(argv=None) -> int
 ```
 
-- NFS 配置 JSON 结构与改造前完全兼容；`campaign` 字段/校验规则不变；
+- NFS 配置 JSON 字段名/结构与改造前兼容；校验规则以 §5.1 为准
+  （规范化绝对路径、`top_marker` 与 `export_top` basename 一致、时长经
+  `config.parse_duration` 校验并约束 `segment_sec < hard_mount_age_sec` 等）；
 - `build_nfs_recovery_invocation` 默认从 `nfs_vm_watchdog.py` 同目录加载
   `nfs_vm_guest_recover.sh`；
 - `main()` 通过 `core.run_cli` 复用 `--config` / `--launch-vm-only`、异常和
@@ -133,17 +136,20 @@ main(argv=None) -> int
    - 调用 `parse_common_config(payload, required_extra_fields=("<dfs section>",))` 解析
      通用字段，再校验 DFS 专有段；
    - 定义 `build_<dfs>_recovery_invocation(config)`，返回
-     `RecoveryInvocation(script_path="<dfs>_vm_guest_recover.sh", args=...)`；
+     `RecoveryInvocation(script_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "<dfs>_vm_guest_recover.sh"), args=...)`；
+     `script_path` 必须是绝对路径（host 启动接管前会校验脚本存在、可读、非空）；
    - `main(argv=None)` 调用 `core.run_cli(...)`。
 
 2. **实现 `<dfs>_vm_guest_recover.sh`**
-   - 由 host 通过 SSH stdin 推送；host 用 shell 安全转义传递 backend 定义的位置参数；
+   - 由 host 通过 SSH stdin 以 `bash -s -- <quoted args>` 推送；host 用 shell 安全
+     转义传递 backend 定义的位置参数；VM 需要 `bash`，脚本必须兼容 Bash；
    - 必须保持与 NFS guest 脚本相同的总体顺序约束：
      1. 恢复入口幂等/已完成保护（如 DFS 有自己的 campaign 锁/状态文件）；
      2. DFS 服务启动（幂等、绝不无条件 restart 服务/内核）；
      3. 按 pending 状态决定是否手动 restore/remount；
      4. 后台启动 resume campaign，日志追加、关闭 stdin、校验进程存活；
-   - 输出 `status=...`/`run_pid=...` 契约和退出码语义与 NFS 一致；
+   - 输出 `status=...`/`run_pid=...` 契约和退出码语义与 NFS 一致
+     （`status=already_running`、`status=already_complete`、`status=started`）；
    - **不得照搬 NFS 专用动作**：例如 GlusterFS 恢复仍必须走
      `setup_glusterfs.py --rebootstrap`，以保证 ucov broker 先于 glusterd
      启动；不能调用 `start_nfs_server.sh` 或只调用 `init_glusterfs_volume.sh`
@@ -153,7 +159,7 @@ main(argv=None) -> int
    - 新增 `<dfs>_vm_watchdog.example.json`；
    - 为 DFS 的 campaign 配置字段、恢复参数顺序、guest 脚本路径、CLI 增加
      backend 测试；
-   - guest 恢复脚本增加 POSIX shell 行为测试（锁/pending/restart 失败分支）；
+   - guest 恢复脚本增加 Linux/POSIX Bash 行为测试（锁/pending/restart 失败分支）；
    - 通用引擎测试不需要因新增 DFS 修改；可用最小 `RecoveryInvocation`
      fake 验证通用引擎无 DFS 依赖。
 
@@ -246,8 +252,9 @@ main(argv=None) -> int
 - NFS 首次环境已按 `NFS_CAMPAIGN.md` 准备；
 - `sshd` 已运行，允许 root 登录；使用密码认证时允许 root 密码认证，
   使用 key 认证时 host 已有对应私钥/agent；
-- `flock`（util-linux）、`python3`、`bash`、`rsync`、`unshare`、`mount`、
-  `umount`、`findmnt`、`exportfs` 等恢复脚本依赖可用；
+- `flock`（util-linux，需支持 `-E` 冲突退出码）、`python3`、`bash`、
+  `realpath`、`rsync`、`unshare`、`mount`、`umount`、`findmnt`、`exportfs`
+  等恢复/启动和 guest 恢复脚本依赖可用；
 - 内核启动参数包含 `console=ttyS0`（当前 QEMU 命令已有），否则串口
   panic/deadlock 日志抓不到；
 - host 上为 serial/QEMU 日志预留足够磁盘空间；watchdog 不自动轮转/清理日志。
@@ -285,9 +292,13 @@ qemu-system-x86_64
   ```text
   /home/user/trixie/nfs_image/logs/nfs-vm2/serial-20261219-153000.log
   ```
-- `launch_argv` 中 `{image}`、`{serial_log}` 各恰好出现一次；
-  `{serial_log}` 必须用于 `-serial file:{serial_log}`；禁止 `-snapshot`
-  和 `-serial stdio`；
+- `launch_argv` 中 `{image}` 必须是独立的 argv 元素且恰好出现一次；
+  `{serial_log}` 必须用于唯一的 `-serial file:{serial_log}` 参数（禁止额外
+  `-serial`/`-serial=...`、`-serial stdio`、`mon:stdio`、stdio chardev），
+  并禁止 `-snapshot`；`launch_argv[0]` 为绝对路径或相对路径时相对
+  `qemu.workdir` 解析（裸命令名经 `PATH` 解析），与启动时 `cwd=workdir` 一致；
+- 启动新 QEMU 前再次扫描 `/proc`：若已有任何匹配 PID 则拒绝启动（多个直接
+  fatal），防止重复实例；
 - 每次启动生成的 serial log 不得覆盖已有文件；若时间戳同名，等待下一秒或
   追加 `-1`、`-2` 等后缀；
 - QEMU stdout/stderr 同轮启动另写到
@@ -378,16 +389,22 @@ qemu-system-x86_64
 }
 ```
 
+示例中的 `<VM_ROOT_PASSWORD>` 必须替换为实际 root 密码；使用 SSH key/agent
+认证时将其设为 `""`（或省略 `password` 字段）。部署时把示例复制为例如
+`/etc/horcrux-vm-watchdog/nfs-vm2.json`，修改本机路径/IP/密码后
+`chmod 600`。
+
 ### 5.1 字段校验规则
 
-- 所有路径字段必须是非空绝对路径，不含 NUL/换行；目录类字段
-  （`host_log_dir`、`serial_log_dir`）和父目录在执行前自动创建为 root 可写；
+- 所有路径字段必须是**规范化绝对路径**：不含 NUL/换行、不以 `//` 开头、
+  不含 `.`/`..` 分量、无尾随 `/`；目录类字段（`host_log_dir`、
+  `serial_log_dir`）和父目录在执行前自动创建为 root 可写；
 - `name`：非空字符串，匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*$`，仅用于日志标识；
-- `qemu.workdir`：绝对路径且必须是已存在目录；
-- `qemu.image`：绝对路径且必须是已存在普通文件；每台 VM 唯一；
-- `qemu.pid_file`、`qemu.lock_file`：绝对路径；所在父目录自动创建；
+- `qemu.workdir`：规范化绝对路径且必须是已存在目录；
+- `qemu.image`：规范化绝对路径且必须是已存在普通文件；每台 VM 唯一；
+- `qemu.pid_file`、`qemu.lock_file`：规范化绝对路径且必须互不相同；所在父目录自动创建；
 - `qemu.launch_argv`：非空字符串数组；第一个元素是可解析的 QEMU 可执行
-  文件；必须满足 §4 的占位符/`-serial file:`/禁止 `-snapshot` 规则；
+  文件；必须满足 §4 的占位符/唯一 `-serial file:`/禁止 `-snapshot`/stdio 规则；
 - `ssh.host`：非空字符串；`ssh.port`：1..65535 的整数；`ssh.user`
   必须为 `"root"`；
 - `ssh.password`：可选字符串；非空时启用 `sshpass -e`，缺失、`null` 或
@@ -395,18 +412,21 @@ qemu-system-x86_64
 - `ssh.options`：可选字符串数组，作为额外 SSH 参数追加；watchdog 始终
   内置安全选项见 §9；
 - `campaign.run_dir`、`campaign.feedback_dir`、`campaign.fuzzer_config`：
-  绝对路径；`feedback_dir` 可以与 `run_dir` 相同；
-- `campaign.mounts`、`server_ips`、`hostnames`：各恰好 3 个非空字符串，
-  且各自 3 个值互不重复；
-- `campaign.export_top`、`campaign.baseline`：绝对路径、不能是 `/`、
-  规范化后不得互相包含；`campaign.top_marker` 是单个路径分量（不含 `/`，
-  不是 `.`/`..`）且必须是 `export_top` 的子串；
-- `campaign.mount_opts`：非空单行字符串（不含 CR/LF/NUL）；
-- `campaign.segment_sec`、`campaign.total_fuzz_sec`：非空时长字符串，原样
-  作为单个 argv 传给 runner（如 `10m`、`72h`）；其最终语法由 runner 校验；
+  规范化绝对路径；`feedback_dir` 可以与 `run_dir` 相同；
+- `campaign.mounts`：各规范化绝对路径，恰好 3 个且互不重复；
+  `server_ips`、`hostnames`：各恰好 3 个非空字符串，且各自 3 个值互不重复；
+- `campaign.export_top`、`campaign.baseline`：规范化绝对路径、不能是 `/`、
+  不得互相包含；`campaign.top_marker` 是单个路径分量（不含 `/`，不是
+  `.`/`..`）且必须等于 `campaign.export_top` 的 basename（即 export_top 是
+  服务器导出根目录的直接子目录）；
+- `campaign.mount_opts`：非空单行字符串（不含 CR/LF/NUL），且不得以 `-` 开头；
+- `campaign.segment_sec`、`campaign.total_fuzz_sec`：非空时长字符串，由与
+  runner 相同的 `config.parse_duration` 校验：`segment_sec > 0`、
+  `total_fuzz_sec >= 0`（`0` 表示不限制）；`hard_mount_age_sec > 0` 时要求
+  `segment_sec < hard_mount_age_sec`；
 - `campaign.hard_mount_age_sec`、`stall_timeout_sec`、
-  `fuzz_checkpoint_interval_sec`：有限数字且 `>= 0`；`segment_sec <
-  hard_mount_age_sec` 等 runner 约束由 runner 执行；
+  `fuzz_checkpoint_interval_sec`：有限数字且 `>= 0`（拒绝布尔值、超大整数
+  溢出和 NaN/Inf）；
 - `probe.interval_sec > 0`，`probe.timeout_sec > 0`，
   `probe.boot_timeout_sec > 0`，`probe.failure_threshold` 为 `>= 1` 的整数；
 - `recovery.command_timeout_sec > 0`，`recovery.max_attempts` 为 `>= 1`
@@ -508,7 +528,8 @@ sudo python3 /path/to/HorcruxSourceCode/nfs_vm_watchdog.py \
 
 启动/接管顺序：
 
-1. 完整校验配置、工具和路径；失败立即非零退出，不做任何 kill/launch；
+1. 完整校验配置、工具和路径（含恢复脚本必须存在、可读、非空且为绝对路径）；
+   失败立即非零退出，不做任何 kill/launch；
 2. 以 `LOCK_EX | LOCK_NB` 获取 `qemu.lock_file`；拿不到锁（已有 watchdog
    或 `--launch-vm-only` 占用）立即非零退出；
 3. 扫描 `/proc`，要求 **恰好 1 个**匹配配置 image 的 QEMU 进程：
@@ -596,8 +617,8 @@ campaign 自身的 stall / hard-timeout / recovery 机制处理，或由人工�
    - 0 个匹配：视为已退出；
    - 1 个匹配：继续；
 3. 向该 PID 发送 `SIGTERM`，每 0.2s 检查一次是否退出，最多等待 10s；
-4. 仍存在时，再次核验 cmdline 后发送 `SIGKILL`，每 0.2s 检查一次，
-   最多等待 5s；
+4. 仍存在时，再次重新扫描 `/proc`、再次核验 cmdline 后发送 `SIGKILL`，
+   每 0.2s 检查一次，最多等待 5s；
 5. 只有确认该 PID 已消失（zombie 状态视为已退出，watchdog 自己启动的子进程
    需 `wait/poll` 回收）后才允许启动新 QEMU；
 6. 若无法确认旧 PID 退出（例如 D 状态），记录失败并**不得启动新 QEMU**；
@@ -607,12 +628,14 @@ campaign 自身的 stall / hard-timeout / recovery 机制处理，或由人工�
 
 ### 7.3 启动新 QEMU 并等待 SSH
 
-1. 按 §4 生成新的 serial/QEMU 日志路径，替换 `{image}`、`{serial_log}`；
-2. 直接 `Popen(argv, cwd=qemu.workdir, stdin=DEVNULL, stdout=qemu_log_fd,
+1. 启动前重新扫描 `/proc`：存在多个匹配 PID → fatal 退出；存在任一匹配
+   PID → 拒绝启动并记录；仅为 0 个时继续；
+2. 按 §4 生成新的 serial/QEMU 日志路径，替换 `{image}`、`{serial_log}`；
+3. 直接 `Popen(argv, cwd=qemu.workdir, stdin=DEVNULL, stdout=qemu_log_fd,
    stderr=STDOUT, start_new_session=True)`，不经过 shell；
-3. 写入 `qemu.pid_file` 和 `current-boot.json`（原子写；即使 QEMU 稍后
+4. 写入 `qemu.pid_file` 和 `current-boot.json`（原子写；即使 QEMU 稍后
    立即退出，也保留路径供排障）；
-4. 等待 SSH 就绪，总超时 `probe.boot_timeout_sec`（默认 120s），每 2s
+5. 等待 SSH 就绪，总超时 `probe.boot_timeout_sec`（默认 120s），每 2s
    执行一次与 §7.1 相同的 SSH 探测（连接失败立即继续，不计入监控循环的
    连续失败计数）：
    - 若新 QEMU 进程提前退出：立即判本次启动失败，记录 QEMU 日志尾部；
@@ -640,13 +663,14 @@ campaign 自身的 stall / hard-timeout / recovery 机制处理，或由人工�
 3. **调用 VM 内恢复脚本**（见 §8）：
    - 通过 SSH 执行，总超时 `recovery.command_timeout_sec`（默认 900s），
      超时杀掉 ssh/sshpass 进程组；
-   - 退出码 0 → 恢复调用成功；尝试计数和 SSH 连续失败计数一并清零，
-     记录日志并返回 §7.1 监控；
-   - 退出码非 0 或超时 → 本次尝试失败，记录捕获到的恢复输出尾部；
-     **不要杀掉已健康的 VM**；进入下一步；
+   - 退出码 0 **且 stdout 含合法 `status=` 行** → 恢复调用成功；尝试计数和
+     SSH 连续失败计数一并清零，记录日志并返回 §7.1 监控；
+   - 退出码非 0、超时或缺少/非法 `status=` 行 → 本次尝试失败，记录捕获到的
+     输出尾部；**不要杀掉已健康的 VM**；进入下一步；
 4. 本次尝试失败：
    - 若尝试计数已达到 `recovery.max_attempts`：记录
-     `recovery attempts exhausted` 并退出非零；
+     `VM recovery exhausted` / `recovery attempts exhausted` 并退出非零
+     （同时写入 `watchdog.log`）；
    - 否则等待 `recovery.retry_delay_sec` 后回到步骤 1。下一次尝试会重新
      检查 QEMU PID/SSH：VM 仍健康则只重试 VM 内恢复脚本；VM 已死则先
      停止残留 QEMU（如有）再重新启动。
@@ -666,45 +690,66 @@ sshpass -e ssh -p <port> [安全选项] root@<host> \
   命令，也不得把 SSH 密码放进命令行；
 - 只有 §7.4 判定 VM dead 并重启/确认健康后才执行；VM 正常存活期间不执行；
 - host 捕获脚本 stdout/stderr（可能包含 `start_nfs_server.sh`、
-  `restore_nfs.sh`、`setup_nfs.py` 输出）并写入 `watchdog.log`；失败时至少
-  记录输出尾部；
+  `restore_nfs.sh`、`setup_nfs.py` 输出）并写入 `watchdog.log`；成功、失败
+  和超时都记录输出尾部；
 - `recovery.command_timeout_sec` 是整条 SSH 恢复命令的总超时；
+- host 启动接管前会校验恢复脚本存在、可读、非空且为绝对路径；脚本运行后
+  host 也拒绝空脚本和无合法 `status=` 行的 stdout；
 - 下文命令块中的 `$run_dir`、`$mount_a` 等小写变量是恢复脚本从 host 传入
   的位置参数解析出的值；脚本必须校验必填参数非空，并始终以独立 argv
   元素调用命令（不得 `eval` 拼接 shell）。
 
-恢复脚本按以下顺序执行：
+恢复脚本按以下顺序执行（当前 NFS 实现还会先 `cd` 到 repo 根目录）：
 
-1. 准备日志目录：`mkdir -p "$run_dir/campaign"`；
-2. **恢复入口幂等/完成保护（只执行一次，不是周期监控）**：
-   - 检查 campaign 锁是否被占用：用一次性子进程
-     `flock -n <run_dir>/campaign.lock -c true` 尝试获取后立即释放
-     （恢复脚本不能长期持有该锁，否则随后启动的 runner 将拿不到锁）；
-     若锁被其他进程持有，说明 runner 已运行，输出
-     `status=already_running` 并退出 0；
-   - 检查 `<run_dir>/campaign/campaign_state.json`（用 `python3` 解析 JSON，
-     不要用 grep）：
-     - 文件不存在：视为未完成，继续；
-     - `target_fuzz_sec > 0` 且 `total_fuzz_sec >= target_fuzz_sec`
-       （均按有限数字解析）：输出 `status=already_complete` 并退出 0；
-     - JSON 不可读/非法或数值非有限：输出错误并非零退出（host 按失败重试，
-       不重复拉起 campaign）；
-   - 只有既没有已有 runner、也未达到目标时才继续下面的恢复和 resume；
-3. 调用幂等 NFS 启动脚本（`start_nfs_server.sh` 必须存在于 VM 的该路径）：
+1. 校验 21 个位置参数非空、固定 repo 内必需脚本存在，并
+   `mkdir -p "$run_dir/campaign"`；所有校验都在破坏性操作前完成；
+2. **入口锁与有效完成保护**：
+   - 用 `flock -n -E 75 <run_dir>/campaign.lock true` 检查 runner 锁：
+     返回 0 继续；返回 75 表示锁被 runner 持有，输出
+     `status=already_running` 并退出 0；其他非零返回视为锁检查错误，
+     直接失败（**不能**把任意 flock 错误误判为 already_running）；
+   - 解析 `campaign_state.json` 的 `total_fuzz_sec`（文件不存在按 0；JSON
+     非法或数值非法则失败）；**有效 target 使用 watchdog 传入的
+     `total_fuzz_sec`**（与 runner 启动时 `--total-fuzz-sec` 覆盖后的目标
+     一致，经 `config.parse_duration` 解析）；
+   - **先检查 `<run_dir>/campaign/recovery_pending.json`**：存在 pending 时
+     即使 `total_fuzz_sec >= target` 也**不返回 `already_complete`**，必须
+     启动 runner 让 pending recovery 先执行（与 runner 的处理顺序一致）；
+   - 仅当无 pending、有效 target > 0 且 `total_fuzz_sec >= target` 时输出
+     `status=already_complete` 并退出 0；
+   - 获取独立恢复锁 `<run_dir>/campaign/watchdog-recovery.lock`（bash fd 9 +
+     `flock -n -E 75`）并在整个恢复阶段持有；被占用或错误均失败退出，
+     防止超时重试与仍在运行的远端恢复并发执行；所有子进程和后台 runner
+     都关闭 fd 9（`9>&-`），避免继承恢复锁；
+3. **恢复前 preflight（在启动 NFS、restore、remount 之前）**：
+   - 用 runner 相同的 `run_nfs_campaign._parse_args` /
+     `_load_fuzzer_config` 校验最终参数和 fuzzer config；fuzzer config 必须
+     含非空 `--restore-cmd`；
+   - 从 fuzzer config 解析 `--restore-conf`（缺省
+     `<repo>/restore/restore.conf`），source 校验其值：
+     `NFS_SERVER=local`、`NFS_EXPORT_TOP` 与 `export_top` 指向同一目录、
+     `NFS_BASELINE` 与 `baseline` 指向同一目录、`TOP_GUARD_MARKER` 等于
+     `top_marker`；不一致则在任何破坏性操作前失败；
+   - 直接 restore 使用与 runner 相同的 `HORCRUX_RESTORE_CONF`（来自
+     fuzzer config 的 `--restore-conf`）；
+4. 调用幂等 NFS 启动脚本（`start_nfs_server.sh` 必须存在于 VM 的该路径）：
    ```bash
    EXPORT_ROOT="$(dirname "$export_top")" \
      bash /home/HorcruxSourceCode/restore/start_nfs_server.sh
    ```
-   脚本内部完成：确保 `rpc.statd`、仅在 inactive 时启动
-   `nfs-kernel-server`、`/proc/fs/nfsd/threads` 为 0 时 `rpc.nfsd 8`、
-   `exportfs -ra`，并检查 threads > 0、2049 监听、导出根目录可见；
-   **绝不执行 `systemctl restart nfs-kernel-server`**；失败则本次恢复失败；
-4. 检查 `<run_dir>/campaign/recovery_pending.json` 是否存在：
-   - **存在**：跳过手动 restore/remount，直接进入步骤 5；由 resume campaign
+   脚本内部完成：确保 `rpc.statd`（按 fallback 逐项尝试直到实际运行）、
+   仅在 inactive 时启动 `nfs-kernel-server`、`/proc/fs/nfsd/threads` 为 0
+   时 `rpc.nfsd 8`、`exportfs -ra`；校验 canonical export root 在
+   `exportfs -v` 中带 `fsid=0`、threads > 0、2049 在通配地址
+   （`0.0.0.0` / `[::]` / `*`）监听；**绝不执行
+   `systemctl restart nfs-kernel-server`**；失败则本次恢复失败；
+5. 检查 `<run_dir>/campaign/recovery_pending.json` 是否存在：
+   - **存在**：跳过手动 restore/remount，直接进入步骤 6；由 resume campaign
      自己执行 pending recovery；
    - **不存在**：按顺序执行，任何一步失败都退出非零：
      ```bash
-     bash /home/HorcruxSourceCode/restore/restore_nfs.sh
+     HORCRUX_RESTORE_CONF="$restore_conf" \
+       bash /home/HorcruxSourceCode/restore/restore_nfs.sh
      python3 /home/HorcruxSourceCode/restore/setup_nfs.py \
        --mounts "$mount_a" "$mount_b" "$mount_c" \
        --server-ips "$ip_a" "$ip_b" "$ip_c" \
@@ -716,8 +761,8 @@ sshpass -e ssh -p <port> [安全选项] root@<host> \
        --remount --check
      ```
      默认不传 `--allow-lazy-umount`；
-5. 后台启动 resume campaign（**不带** `--initial-setup`、
-   `--initial-seed-source`、`--recovery-seed-source`）：
+6. 后台启动 resume campaign（**不带** `--initial-setup`、
+   `--initial-seed-source`、`--recovery-seed-source`，并关闭恢复锁 fd）：
    ```bash
    nohup python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
      --run-dir "$run_dir" \
@@ -735,27 +780,33 @@ sshpass -e ssh -p <port> [安全选项] root@<host> \
      --hard-mount-age-sec "$hard_mount_age_sec" \
      --stall-timeout-sec "$stall_timeout_sec" \
      --fuzz-checkpoint-interval-sec "$fuzz_checkpoint_interval_sec" \
-     >> "$run_dir/campaign/watchdog-resume.log" 2>&1 \
+     9>&- >> "$run_dir/campaign/watchdog-resume.log" 2>&1 \
      < /dev/null &
    run_pid=$!
    ```
    日志使用追加（`>>`），每次启动前可写入带时间戳的分隔行，避免覆盖历史
-   恢复日志；后台进程必须关闭 stdin 并重定向 stdout/stderr；
-6. 等待 3s 后验证 `run_pid` 仍存活且不是 zombie（例如检查
-   `/proc/$run_pid/stat` 状态字段非 `Z`）：
-   - 存活：向 stdout 输出 `status=started` 和 `run_pid=<pid>`，退出 0；
-   - 已退出：向 stderr 输出 `watchdog-resume.log` 最后至少 50 行并退出非零，
-     让 host 按 §7.4 重试。
+   恢复日志；后台进程必须关闭 stdin、重定向 stdout/stderr 并关闭恢复锁 fd；
+7. 等待 3s 后验证 `run_pid`：
+   - 仍存活且 `/proc/$run_pid/stat` 状态非 `Z`/`X`：向 stdout 输出
+     `status=started` 和 `run_pid=<pid>`，退出 0；
+   - 3s 内已退出：`wait` 获取退出码；退出码 0 → 输出
+     `status=already_complete` 并退出 0（例如 pending recovery 完成时目标
+     已达到）；非 0 → 向 stderr 输出错误和 `watchdog-resume.log` 最后至少
+     50 行并退出非零，让 host 按 §7.4 重试。
 
 恢复脚本的 stdout 状态契约：
 
 ```text
 status=already_running   # 已有 runner 持有 campaign.lock
-status=already_complete  # campaign_state.json 已达到 target
+status=already_complete  # 无 pending 且有效 target 已达到，或 3s 内 runner 以 0 退出
 status=started           # 新拉起 runner，随后输出 run_pid=<pid>
 ```
 
 退出码 0 仅表示上述三种成功状态之一；其他情况非零。
+
+`status=started` 只确认 runner 在 3 秒启动窗口内保持存活；窗口之后 runner
+或 campaign 自身的退出/异常属于 Horcrux campaign 运行范围，不由 host
+watchdog 监控或重试（见 §11）。
 
 恢复调用成功后，host watchdog 回到 §7.1 的 VM 存活监控，不跟踪这次
 resume campaign 的进度或完成状态。Campaign 内部由 runner 传入
@@ -841,7 +892,7 @@ VM 内日志：
 <run_dir>/campaign/campaign.log
 <run_dir>/campaign/campaign_state.json
 <run_dir>/campaign/recovery_pending.json
-<run_dir>/manager.log
+<feedback_dir>/manager.log             # feedback_dir 未设置/同 run_dir 时即 <run_dir>/manager.log
 ```
 
 常见问题：
@@ -854,7 +905,7 @@ VM 内日志：
   qcow2；不要用宽泛的 `pgrep qemu`，watchdog 会拒绝选择或终止任何一个。
 - **VM 存活但 Horcrux 异常/退出**：watchdog 不会重启 VM 或续跑；按
   `NFS_CAMPAIGN.md` 查看 `<run_dir>/campaign/campaign.log`、
-  `campaign_state.json` 和 `manager.log`，人工处理。
+  `campaign_state.json` 和 `<feedback_dir>/manager.log`，人工处理。
 - **campaign 已完成但 watchdog 仍在运行**：正常；watchdog 不检测完成，
   人工确认结果后停止 watchdog。
 - **SSH 无法连接但 QEMU 仍在跑**：检查 VM IP/端口、bridge、sshd、root
@@ -894,6 +945,9 @@ VM 内日志：
   `--launch-vm-only` 或人工启动后再接管。
 - 崩溃恢复只在 VM dead 或恢复确认阶段发现 VM 不可用时执行；恢复入口的
   已完成/已运行检查仅用于防重复启动，不是周期性监控。
+- 恢复脚本输出 `status=started` 只确认 runner 在 3 秒启动窗口内保持存活；
+  窗口之后 runner/campaign 自身的失败/退出由 Horcrux campaign 处理，host
+  watchdog 不会继续监控或重试。
 - 一次崩溃事件最多尝试 `recovery.max_attempts` 次恢复；耗尽后 watchdog
   非零退出，不再无限重启。
 - 若 QEMU 整个 VM 冻结，最后一次 campaign_state checkpoint 之后最多 10 秒
@@ -927,7 +981,7 @@ HorcruxSourceCode/restore/init_glusterfs_volume.sh
 HorcruxSourceCode/test_vm_watchdog_core.py        # 通用引擎 + 最小 fake invocation 测试
 HorcruxSourceCode/test_nfs_vm_watchdog.py         # NFS 配置/参数/CLI 测试
 HorcruxSourceCode/test_restore_helpers.py
-  # 启动脚本与 guest recovery 脚本测试（需 POSIX bash/flock，在非 POSIX 主机跳过）
+  # 启动脚本与 guest recovery 脚本测试（需 Linux/POSIX bash、/proc、flock、realpath；其他主机跳过）
 ```
 
 `init_glusterfs_volume.sh` 只负责 GlusterFS volume 初始化，不在此 NFS

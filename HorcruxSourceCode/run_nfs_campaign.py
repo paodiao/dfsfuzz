@@ -493,7 +493,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--setup-export-top",
                         default="/mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer")
     parser.add_argument("--setup-baseline",
-                        default="/mnt/tbdisk/horcrux-nfs-baseline")
+                        default="/home/baseline/nfs")
     parser.add_argument("--setup-timeout-sec", type=float, default=540.0)
     parser.add_argument("--mount-timeout-sec", type=float, default=30.0)
     parser.add_argument("--umount-timeout-sec", type=float, default=30.0)

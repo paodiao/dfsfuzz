@@ -269,8 +269,69 @@ class ConfigTests(unittest.TestCase):
             if os.name == "posix":
                 os.chmod(exe, 0o755)
             self.assertEqual(w.resolve_qemu_executable(exe), os.path.realpath(exe))
+            self.assertEqual(
+                w.resolve_qemu_executable("./qemu-system-x86_64",
+                                          workdir=temp),
+                os.path.realpath(exe))
         with self.assertRaises(w.ConfigError):
             w.resolve_qemu_executable("/no/such/qemu")
+
+    def test_rejects_overflow_and_invalid_config_paths(self):
+        payload = _example_payload()
+        payload["probe"]["interval_sec"] = 10 ** 400
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+
+        payload = _example_payload()
+        payload["host_log_dir"] = "/tmp/logs/"
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+
+        payload = _example_payload()
+        payload["host_log_dir"] = "/tmp/../logs"
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+
+        payload = _example_payload()
+        payload["qemu"]["pid_file"] = payload["qemu"]["lock_file"]
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+
+    def test_rejects_embedded_image_and_extra_serial_modes(self):
+        payload = _example_payload()
+        argv = payload["qemu"]["launch_argv"]
+        index = argv.index("-hda")
+        argv[index] = "-drive"
+        argv[index + 1] = "file={image},format=qcow2"
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+
+        payload = _example_payload()
+        payload["qemu"]["launch_argv"].extend(["-serial", "mon:stdio"])
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+
+        payload = _example_payload()
+        payload["qemu"]["launch_argv"].extend(["-chardev", "stdio,id=foo"])
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+
+    def test_validate_recovery_invocation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            script = os.path.join(temp, "recover.sh")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/bash\n")
+            w.validate_recovery_invocation(w.RecoveryInvocation(script, ("a",)))
+            empty = os.path.join(temp, "empty.sh")
+            open(empty, "w", encoding="utf-8").close()
+            with self.assertRaises(w.ConfigError):
+                w.validate_recovery_invocation(w.RecoveryInvocation(empty, ()))
+            with self.assertRaises(w.ConfigError):
+                w.validate_recovery_invocation(w.RecoveryInvocation(
+                    "./relative.sh", ()))
+            with self.assertRaises(w.ConfigError):
+                w.validate_recovery_invocation(w.RecoveryInvocation(
+                    os.path.join(temp, "missing.sh"), ()))
 
     def test_validate_environment_requires_tools_and_root(self):
         config = _example_config()
@@ -590,6 +651,46 @@ class SshClientTests(unittest.TestCase):
         self.assertIn("timeout", detail)
         killer.assert_called_once_with(fake)
 
+    def test_timeout_preserves_partial_output(self):
+        config = _example_config()
+        fake = FakeProc(pid=99)
+        calls = []
+
+        def communicate(input=None, timeout=None):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(
+                    ["ssh"], 8.0, output=b"partial-out",
+                    stderr=b"partial-err")
+            return b"", b""
+
+        fake.communicate = communicate
+        client = w.SshClient(config, popen=lambda argv, **kw: fake)
+        with mock.patch.object(w, "_kill_process_group") as killer:
+            with self.assertRaises(w.CommandTimeout) as caught:
+                client.run(["ssh", "host", "cmd"], 8.0)
+        self.assertEqual(caught.exception.stdout, "partial-out")
+        self.assertEqual(caught.exception.stderr, "partial-err")
+        killer.assert_called_once_with(fake)
+
+    def test_stop_requested_kills_ssh_group(self):
+        config = _example_config()
+        fake = FakeProc(pid=77)
+        calls = []
+
+        def communicate(input=None, timeout=None):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise w.StopRequested("stop")
+            return b"", b""
+
+        fake.communicate = communicate
+        client = w.SshClient(config, popen=lambda argv, **kw: fake)
+        with mock.patch.object(w, "_kill_process_group") as killer:
+            with self.assertRaises(w.StopRequested):
+                client.run(["ssh", "host", "cmd"], 8.0)
+        killer.assert_called_once_with(fake)
+
     def test_parse_uptime(self):
         self.assertEqual(w.parse_uptime("1.25 2.0\n"), 1.25)
         self.assertIsNone(w.parse_uptime(""))
@@ -638,13 +739,13 @@ class StopAndBootTests(unittest.TestCase):
 
     def test_stop_missing_pid_and_term_success(self):
         wd = self._watchdog()
-        wd.pid_matches = mock.Mock(return_value=False)
+        wd.discover_qemu_pids = mock.Mock(return_value=[])
         wd._kill_pid = mock.Mock()
         self.assertTrue(wd.stop_verified_pid(5))
         wd._kill_pid.assert_not_called()
 
         wd = self._watchdog()
-        wd.pid_matches = mock.Mock(return_value=True)
+        wd.discover_qemu_pids = mock.Mock(return_value=[5])
         wd._kill_pid = mock.Mock()
         wd._wait_pid_gone = mock.Mock(return_value=True)
         self.assertTrue(wd.stop_verified_pid(5))
@@ -653,17 +754,17 @@ class StopAndBootTests(unittest.TestCase):
 
     def test_stop_term_timeout_uses_sigkill_after_revalidation(self):
         wd = self._watchdog()
-        wd.pid_matches = mock.Mock(return_value=True)
+        wd.discover_qemu_pids = mock.Mock(return_value=[5])
         wd._kill_pid = mock.Mock()
         wd._wait_pid_gone = mock.Mock(side_effect=[False, True])
         self.assertTrue(wd.stop_verified_pid(5))
         self.assertEqual([c.args for c in wd._kill_pid.call_args_list],
                          [(5, w.SIGTERM), (5, w.SIGKILL)])
-        self.assertGreaterEqual(wd.pid_matches.call_count, 2)
+        self.assertGreaterEqual(wd.discover_qemu_pids.call_count, 2)
 
     def test_stop_skips_sigkill_if_pid_replaced_or_gone(self):
         wd = self._watchdog()
-        wd.pid_matches = mock.Mock(side_effect=[True, False])
+        wd.discover_qemu_pids = mock.Mock(side_effect=[[5], []])
         wd._kill_pid = mock.Mock()
         wd._wait_pid_gone = mock.Mock(return_value=False)
         self.assertTrue(wd.stop_verified_pid(5))
@@ -671,12 +772,34 @@ class StopAndBootTests(unittest.TestCase):
 
     def test_stop_fails_if_process_never_exits(self):
         wd = self._watchdog()
-        wd.pid_matches = mock.Mock(return_value=True)
+        wd.discover_qemu_pids = mock.Mock(return_value=[5])
         wd._kill_pid = mock.Mock()
         wd._wait_pid_gone = mock.Mock(return_value=False)
         self.assertFalse(wd.stop_verified_pid(5))
         self.assertEqual([c.args for c in wd._kill_pid.call_args_list],
                          [(5, w.SIGTERM), (5, w.SIGKILL)])
+
+    def test_stop_multiple_pids_fatal_before_signal(self):
+        wd = self._watchdog()
+        wd.discover_qemu_pids = mock.Mock(return_value=[5, 6])
+        wd._kill_pid = mock.Mock()
+        with self.assertRaises(w.FatalIsolationError):
+            wd.stop_verified_pid(5)
+        wd._kill_pid.assert_not_called()
+
+    def test_launch_new_qemu_refuses_existing_or_multiple_pids(self):
+        wd = self._watchdog()
+        wd.discover_qemu_pids = mock.Mock(return_value=[9])
+        with mock.patch.object(w, "spawn_qemu") as spawn:
+            self.assertFalse(wd.launch_new_qemu())
+        spawn.assert_not_called()
+
+        wd = self._watchdog()
+        wd.discover_qemu_pids = mock.Mock(return_value=[9, 10])
+        with mock.patch.object(w, "spawn_qemu") as spawn:
+            with self.assertRaises(w.FatalIsolationError):
+                wd.launch_new_qemu()
+        spawn.assert_not_called()
 
     def test_wait_pid_gone_polls_with_clock(self):
         wd = self._watchdog()
@@ -783,6 +906,25 @@ class MonitorLoopTests(unittest.TestCase):
             wd.monitor_until_dead()
         wd.probe_ssh.assert_not_called()
 
+    def test_pid_change_resets_failures_and_refreshes_log_paths(self):
+        wd, fake_clock, logs = self._watchdog()
+        wd.current_pid = 101
+        wd.current_serial_log = "/old-serial.log"
+        wd.current_qemu_log = "/old-qemu.log"
+        wd.discover_qemu_pids = mock.Mock(
+            side_effect=[[101], [202], [202], [202]])
+        wd.probe_ssh = mock.Mock(return_value=(False, "refused"))
+        with mock.patch.object(w, "read_current_boot", return_value={
+                "qemu_pid": 202,
+                "serial_log": "/new-serial.log",
+                "qemu_log": "/new-qemu.log"}):
+            self.assertEqual(wd.monitor_until_dead(), "ssh_unreachable")
+        self.assertEqual(wd.probe_ssh.call_count, 4)
+        self.assertEqual(wd.current_pid, 202)
+        self.assertEqual(wd.current_serial_log, "/new-serial.log")
+        self.assertEqual(wd.current_qemu_log, "/new-qemu.log")
+        self.assertTrue(any("serial_log=/new-serial.log" in line for line in logs))
+
 
 class RecoveryTests(unittest.TestCase):
     def _watchdog(self):
@@ -854,13 +996,14 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(fake_clock.sleeps, [30.0])
 
     def test_recover_exhausted_stops_after_max_attempts(self):
-        wd, fake_clock, _logs = self._watchdog()
+        wd, fake_clock, logs = self._watchdog()
         wd.ensure_vm_ready_for_recovery = mock.Mock(return_value=True)
         wd.run_guest_recovery = mock.Mock(return_value=False)
         with self.assertRaises(w.RecoveryExhausted):
             wd.recover_from_dead("ssh_unreachable")
         self.assertEqual(wd.run_guest_recovery.call_count, 3)
         self.assertEqual(fake_clock.sleeps, [30.0, 30.0])
+        self.assertTrue(any("VM recovery exhausted" in line for line in logs))
 
     def test_run_guest_recovery_uses_invocation_and_handles_results(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -872,24 +1015,42 @@ class RecoveryTests(unittest.TestCase):
                 script_path=script, args=("arg-one", "arg two"))
             wd.ssh = mock.Mock()
             wd.ssh.run_recovery.return_value = w.CommandResult(
-                0, "status=started\nrun_pid=123\n", "")
+                0, "status=started\nrun_pid=123\n", "restore progress\n")
             self.assertTrue(wd.run_guest_recovery())
             call = wd.ssh.run_recovery.call_args
             self.assertEqual(call.args[0], ["arg-one", "arg two"])
             self.assertEqual(call.args[1], b"#!/bin/bash\nexit 0\n")
             self.assertEqual(call.args[2], 900.0)
             self.assertTrue(any("status=started" in line for line in logs))
+            self.assertTrue(any("restore progress" in line for line in logs))
+
+            wd.ssh.run_recovery.return_value = w.CommandResult(
+                0, "", "")
+            self.assertFalse(wd.run_guest_recovery())
+
+            wd.ssh.run_recovery.return_value = w.CommandResult(
+                0, "status=surprise\n", "")
+            self.assertFalse(wd.run_guest_recovery())
 
             wd.ssh.run_recovery.return_value = w.CommandResult(
                 1, "partial\n", "setup failed\n")
             self.assertFalse(wd.run_guest_recovery())
             self.assertTrue(any("setup failed" in line for line in logs))
 
-            wd.ssh.run_recovery.side_effect = w.CommandTimeout("slow")
+            wd.ssh.run_recovery.side_effect = w.CommandTimeout(
+                "slow", stdout="timeout-out", stderr="timeout-err")
             self.assertFalse(wd.run_guest_recovery())
+            self.assertTrue(any("timeout-out" in line for line in logs))
+            self.assertTrue(any("timeout-err" in line for line in logs))
+            wd.ssh.run_recovery.side_effect = None
 
             wd.recovery_invocation = w.RecoveryInvocation(
                 script_path=os.path.join(temp, "missing.sh"), args=())
+            self.assertFalse(wd.run_guest_recovery())
+
+            empty = os.path.join(temp, "empty.sh")
+            open(empty, "w", encoding="utf-8").close()
+            wd.recovery_invocation = w.RecoveryInvocation(empty, ())
             self.assertFalse(wd.run_guest_recovery())
 
             wd.recovery_invocation = None
@@ -1056,6 +1217,79 @@ class CliAndLaunchTests(unittest.TestCase):
                           recovery_builder=lambda _c: w.RecoveryInvocation(
                               "/tmp/x", ())),
                 w.EXIT_RECOVERY)
+
+        with mock.patch.object(w, "run_launch_vm_only",
+                               side_effect=KeyboardInterrupt()), \
+                mock.patch("sys.stderr"):
+            self.assertEqual(
+                w.run_cli(["--config", "x", "--launch-vm-only"],
+                          description="test",
+                          load_config_fn=lambda _p: config,
+                          recovery_builder=lambda _c: None),
+                w.EXIT_FATAL)
+
+    def test_run_watchdog_logs_startup_and_fatal_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = _config_with_temp_paths(_example_config(), temp)
+            missing = os.path.join(temp, "missing.sh")
+            with mock.patch.object(w, "validate_environment"), \
+                    mock.patch.object(w, "FileLock") as lock_cls:
+                with self.assertRaises(w.ConfigError):
+                    w.run_watchdog(config,
+                                   w.RecoveryInvocation(missing, ()))
+            lock_cls.assert_not_called()
+            log_path = os.path.join(config.host_log_dir, "watchdog.log")
+            with open(log_path, "r", encoding="utf-8") as handle:
+                self.assertIn("startup recovery validation failed",
+                              handle.read())
+
+        with tempfile.TemporaryDirectory() as temp:
+            config = _config_with_temp_paths(_example_config(), temp)
+            script = os.path.join(temp, "recover.sh")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/bash\nexit 0\n")
+            fake_lock = mock.MagicMock()
+            with mock.patch.object(w, "validate_environment"), \
+                    mock.patch.object(w, "FileLock",
+                                      return_value=fake_lock), \
+                    mock.patch.object(
+                        w.Watchdog, "attach_existing",
+                        side_effect=w.FatalIsolationError("multiple qemu")):
+                with self.assertRaises(w.FatalIsolationError):
+                    w.run_watchdog(config, w.RecoveryInvocation(script, ()))
+            fake_lock.acquire.assert_called_once()
+            fake_lock.release.assert_called_once()
+            log_path = os.path.join(config.host_log_dir, "watchdog.log")
+            with open(log_path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn(
+                "fatal exit: FatalIsolationError: multiple qemu", text)
+
+    def test_launch_only_interrupt_records_running_vm(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = _config_with_temp_paths(_example_config(), temp)
+            fake_lock = mock.MagicMock()
+            with mock.patch.object(w, "validate_environment"), \
+                    mock.patch.object(w, "EventLog",
+                                      return_value=lambda _m: None), \
+                    mock.patch.object(w, "FileLock", return_value=fake_lock), \
+                    mock.patch.object(w.Watchdog, "discover_qemu_pids",
+                                      return_value=[]), \
+                    mock.patch.object(w, "spawn_qemu") as spawn, \
+                    mock.patch.object(w, "record_current_boot") as record, \
+                    mock.patch.object(w.time, "sleep",
+                                      side_effect=KeyboardInterrupt()):
+                proc = FakeProc(pid=321)
+                proc.poll = mock.Mock(return_value=None)
+                spawn.return_value = w.LaunchResult(
+                    pid=321, proc=proc,
+                    serial_log=os.path.join(temp, "serial.log"),
+                    qemu_log=os.path.join(temp, "qemu.log"),
+                    argv=("qemu",), started_at=1.0)
+                with self.assertRaises(KeyboardInterrupt):
+                    w.run_launch_vm_only(config)
+            record.assert_called_once()
+            fake_lock.release.assert_called_once()
 
 
 if __name__ == "__main__":
