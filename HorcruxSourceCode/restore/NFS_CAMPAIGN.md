@@ -8,7 +8,7 @@ independent clients (1 nfsd + 1 export + 3 NFSv4 clients):
 /mnt/nfsB -> 127.0.0.3:/ (UTS nfsB)
 /mnt/nfsC -> 127.0.0.4:/ (UTS nfsC)
 server export TOP: /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer
-baseline:          /mnt/tbdisk/horcrux-nfs-baseline
+baseline:          /home/baseline/nfs
 ```
 
 Manual mount preparation and the historical 48h standalone run are in
@@ -54,28 +54,44 @@ exportfs -v
 Expected: `threads > 0`, port 2049 bound on `0.0.0.0:2049` or `*:2049`,
 and `/mnt/tbdisk/horcrux-nfs` visible with `fsid=0`.
 
-## Why 1-hour segments
+## Why 10-minute segments
 
 GlusterFS is segmented at 6 minutes because its FUSE clients have a 600s
 ASan/synctask idle-worker CHECK.  NFS clients are kernel mounts and do not
 have that failure mode.  NFS segments exist for checkpointing, cumulative
 feedback/guidance state, and bounded recovery.
 
-Timeouts follow the EIFuzz/syzkaller defaults plus a small margin for
-Horcrux's metadata waits:
+The 5.15 NFS target can also die from kernel memory-corruption or deadlock
+bugs before a 1-hour segment finishes.  The campaign only adds a segment's
+elapsed time to `total_fuzz_sec` after the segment completes, so a VM crash
+mid-segment loses that partial segment's checkpoint.  NFS therefore uses
+10-minute segments so completed work is checkpointed more often.
 
-- EIFuzz `VMRunningTime = 1h`;
+Timeouts follow the EIFuzz/syzkaller per-round defaults plus a small margin
+for Horcrux's metadata waits:
+
+- EIFuzz `VMRunningTime = 1h` (reference);
 - EIFuzz `NoOutput = 5min`, `NoOutputRunningTime = 6min`;
-- Horcrux NFS segment: `1h`;
-- segment hard watchdog: `3720s` (62min = 1h + 2min);
+- Horcrux NFS segment: `10m` (600s);
+- segment hard watchdog: `720s` (12min = 10m + 2min);
 - fuzzer single-round execution timeout: `--operation-timeout-sec 360`
   (6min = 5min + 1min);
 - no-new-round stall watchdog: `--stall-timeout-sec 420` (7min =
   6min + 1min).
 
-The 5/6/7 minute values are per-round protection; the 1-hour value is the
+The timeout ordering is intentionally:
+
+```text
+operation-timeout 360s < stall-timeout 420s < segment 600s < hard-age 720s
+```
+
+The 6/7 minute values are per-round protection; the 10-minute value is the
 normal segment length.  The segment hard watchdog only fires if the whole
-segment is stuck.
+segment is stuck.  If the VM repeatedly dies before 10 minutes, shorten
+`--segment-sec` and `--hard-mount-age-sec` together (keep hard age at
+segment + 120s), while keeping stall above operation-timeout.  A segment
+that dies before completion does not advance `total_fuzz_sec`; inspect
+`campaign_state.json` after a reboot and keep the same run-dir/feedback-dir.
 
 ## Normal segment vs recovery
 
@@ -117,7 +133,7 @@ sudo python3 /home/HorcruxSourceCode/restore/setup_nfs.py \
   --hostnames nfsA nfsB nfsC \
   --mount-opts vers=4.2,timeo=1,retrans=1,soft \
   --export-top /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer \
-  --baseline /mnt/tbdisk/horcrux-nfs-baseline \
+  --baseline /home/baseline/nfs \
   --check
 ```
 
@@ -227,10 +243,10 @@ sudo python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
   --setup-server-ips 127.0.0.2 127.0.0.3 127.0.0.4 \
   --setup-hostnames nfsA nfsB nfsC \
   --setup-export-top /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer \
-  --setup-baseline /mnt/tbdisk/horcrux-nfs-baseline \
-  --segment-sec 1h \
+  --setup-baseline /home/baseline/nfs \
+  --segment-sec 10m \
   --total-fuzz-sec 72h \
-  --hard-mount-age-sec 3720 \
+  --hard-mount-age-sec 720 \
   --stall-timeout-sec 420 \
   --initial-setup \
   --initial-seed-source /home/HorcruxSourceCode/shared
@@ -257,10 +273,10 @@ sudo python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
   --setup-server-ips 127.0.0.2 127.0.0.3 127.0.0.4 \
   --setup-hostnames nfsA nfsB nfsC \
   --setup-export-top /mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer \
-  --setup-baseline /mnt/tbdisk/horcrux-nfs-baseline \
-  --segment-sec 1h \
+  --setup-baseline /home/baseline/nfs \
+  --segment-sec 10m \
   --total-fuzz-sec 72h \
-  --hard-mount-age-sec 3720 \
+  --hard-mount-age-sec 720 \
   --stall-timeout-sec 420
 ```
 
@@ -280,7 +296,7 @@ loop:
   target/wall check
   normal prepare: health check; unhealthy -> soft remount -> if still bad, recovery
   launch fuzzer (operation-timeout 360s)
-  monitor: mountinfo/nfsd health + consistency.csv stall (420s) + hard age (3720s)
+  monitor: mountinfo/nfsd health + consistency.csv stall (420s) + hard age (720s)
   stop fuzzer
   read summary/guidance/pending/collector counters
   decide normal / soft mount failure / recovery / stop
@@ -312,7 +328,7 @@ Exit codes:
 ## Operational limits
 
 - six-minute/510s FUSE logic does **not** apply to NFS;
-- NFS segment: 1h, hard watchdog 62min, stall watchdog 7min;
+- NFS segment: 10m, hard watchdog 12min, stall watchdog 7min;
 - per-round fuzzer execution timeout: 6min;
 - setup defaults: mount/umount 30s, verify 15s, seed rsync 90s, outer
   setup watchdog 540s;
