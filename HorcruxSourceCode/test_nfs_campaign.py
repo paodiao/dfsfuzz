@@ -27,7 +27,7 @@ def _args(temp, **overrides):
         umount_timeout_sec=10.0,
         verify_timeout_sec=0.0,
         setup_mount_opts="vers=4.2,timeo=1,retrans=1,soft",
-        hard_mount_age_sec=3720.0,
+        hard_mount_age_sec=720.0,
         stall_timeout_sec=420.0,
         health_interval_sec=5.0,
         fuzz_checkpoint_interval_sec=10.0,
@@ -63,8 +63,8 @@ class NfsConfigTest(unittest.TestCase):
             "--fuzzer-config", __file__,
             "--setup-path", __file__,
         ])
-        self.assertEqual(args.segment_sec, 3600)
-        self.assertEqual(args.hard_mount_age_sec, 3720.0)
+        self.assertEqual(args.segment_sec, 600)
+        self.assertEqual(args.hard_mount_age_sec, 720.0)
         self.assertEqual(args.stall_timeout_sec, 420.0)
         self.assertEqual(args.mount_timeout_sec, 30.0)
         self.assertEqual(args.umount_timeout_sec, 30.0)
