@@ -1,7 +1,7 @@
 # Horcrux NFS host-side VM watchdog
 
-> 状态：设计/操作规格（docs-first；`scripts/horcrux_vm_watchdog.py`、
-> `scripts/horcrux_vm_guest_recover.sh` 实现尚未落地）。
+> 状态：当前设计/操作规格（`scripts/horcrux_vm_watchdog.py`、
+> `scripts/horcrux_vm_guest_recover.sh`、示例配置及配套启动脚本已落地）。
 > 最后核对：2026-12-19。
 > 相关文档：[`../HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md)、
 > [`../HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)、
@@ -86,9 +86,8 @@
 要求：
 
 - `/home/HorcruxSourceCode` 中上述 runner/restore 脚本存在并可执行；
-- `restore/start_nfs_server.sh` 是当前离线文档先行（docs-first）约定的配套
-  脚本，启用 watchdog 恢复前必须先实现并放到 VM 的该路径；它必须幂等，
-  绝不执行 `systemctl restart nfs-kernel-server`；
+- `restore/start_nfs_server.sh` 已实现并必须存在于 VM 的该路径；它必须
+  幂等，绝不执行 `systemctl restart nfs-kernel-server`；
 - `/root/nfs_campaign1.fuzzer.json`（或 watchdog 配置指定的 `fuzzer_config`）
   必须满足 `run_nfs_campaign.py` 的配置校验。特别是因为 resume 命令不带
   `--recovery-seed-source` / `--initial-seed-source`，fuzzer config 必须包含
@@ -570,8 +569,7 @@ sshpass -e ssh -p <port> [安全选项] root@<host> \
      - JSON 不可读/非法或数值非有限：输出错误并非零退出（host 按失败重试，
        不重复拉起 campaign）；
    - 只有既没有已有 runner、也未达到目标时才继续下面的恢复和 resume；
-3. 调用幂等 NFS 启动脚本（`start_nfs_server.sh` 是计划中的配套脚本，
-   必须在 VM 中存在）：
+3. 调用幂等 NFS 启动脚本（`start_nfs_server.sh` 必须存在于 VM 的该路径）：
    ```bash
    EXPORT_ROOT="$(dirname "$export_top")" \
      bash /home/HorcruxSourceCode/restore/start_nfs_server.sh
@@ -789,15 +787,26 @@ VM 内日志：
   - `horcrux_vm_watchdog.py --config <path> --launch-vm-only`：首次启动 VM。
   不要求其他子命令或参数。
 
-## 11. 实现文件约定
+## 11. 实现文件与测试
 
-落地实现时应新增/维护：
+实现文件：
 
 ```text
 scripts/horcrux_vm_watchdog.py          # host 侧单 VM watchdog
 scripts/horcrux_vm_guest_recover.sh     # 通过 SSH stdin 推送进 VM 的恢复脚本
 scripts/horcrux_vm_watchdog.example.json
+HorcruxSourceCode/restore/start_nfs_server.sh
+HorcruxSourceCode/restore/init_glusterfs_volume.sh
 ```
 
-当实现落地时，同步把本文件及 `restore/` 文档中“计划中的配套脚本”等
-docs-first 状态说明改为当前实现状态，并补充对应单元测试。
+配套测试：
+
+```text
+HorcruxSourceCode/test_vm_watchdog.py    # host watchdog 配置/状态机/SSH/启动/停止
+HorcruxSourceCode/test_restore_helpers.py
+  # 启动脚本与 guest recovery 脚本测试（需 POSIX bash/flock，在非 POSIX 主机跳过）
+```
+
+`init_glusterfs_volume.sh` 只负责 GlusterFS volume 初始化，不在此 NFS
+watchdog 的恢复路径中；GlusterFS campaign 恢复仍走
+`setup_glusterfs.py --rebootstrap`。

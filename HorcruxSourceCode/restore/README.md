@@ -30,12 +30,11 @@ restore_glusterfs.sh   # one client-side logical restore, no unmount
 restore_nfs.sh         # server-side export-directory restore, no unmount
 setup_glusterfs.py     # GlusterFS initial/remount/rebootstrap helper
 setup_nfs.py           # NFS three-client mount/remount/health helper
-start_nfs_server.sh    # planned helper: idempotent NFS server startup/export refresh
-init_glusterfs_volume.sh # planned helper: idempotent GlusterFS volume create/start
+start_nfs_server.sh    # idempotent NFS server startup/export refresh
+init_glusterfs_volume.sh # idempotent GlusterFS volume create/start
 ```
 
-The two startup helpers are docs-first planned companion scripts; their
-implementation lands in the follow-up scripts commit.  `start_nfs_server.sh`
+The two startup helpers are implemented companion scripts.  `start_nfs_server.sh`
 is for NFS boot/recovery and never restarts `nfs-kernel-server`.
 `init_glusterfs_volume.sh` only manages the GlusterFS `glusterd`/volume/brick
 lifecycle; it does not start the ucov broker or mount FUSE clients, so
@@ -52,6 +51,9 @@ GlusterFS campaign recovery still uses `setup_glusterfs.py --rebootstrap`.
 - `rsync`, coreutils (`timeout`, `sync`, `realpath`), util-linux
   (`mount`, `umount`, `unshare`, `findmnt`), procps (`pgrep`, `pkill`),
   `awk`.
+- For `start_nfs_server.sh` / `init_glusterfs_volume.sh`: `systemctl`,
+  NFS server userland (`rpc.nfsd`, `exportfs`; `ss` if available), and the
+  GlusterFS CLI/`glusterd` (plus `hostname` when `BRICK_HOST` is not set).
 - `hostname` for the single-host NFS three-client mount setup.  The
   restore script itself does not mount NFS clients; this is a one-time
   setup prerequisite.
@@ -76,7 +78,8 @@ cp restore.conf.example restore.conf
 cp restore_hmdfs_shared.conf.example restore_hmdfs_shared.conf
 # edit restore.conf / restore_hmdfs_shared.conf and fill every <FILL_...> value
 bash -n restore_common.sh restore_hmdfs.sh restore_hmdfs_shared.sh \
-  restore_glusterfs.sh restore_nfs.sh
+  restore_glusterfs.sh restore_nfs.sh start_nfs_server.sh \
+  init_glusterfs_volume.sh
 python3 -m py_compile setup_glusterfs.py
 ```
 

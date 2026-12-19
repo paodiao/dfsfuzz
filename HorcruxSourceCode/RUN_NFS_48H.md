@@ -49,7 +49,7 @@ mount 按下面的三独立 client 设置挂好；48h 前不要退回到 `127.0.
 
 - VM 刚启动或 nfsd 未运行时，先按
   [`restore/NFS_CAMPAIGN.md`](restore/NFS_CAMPAIGN.md) 的
-  “VM boot / NFS server startup” 运行计划的幂等脚本
+  “VM boot / NFS server startup” 运行幂等脚本
   `restore/start_nfs_server.sh`，或按其中的命令用幂等 start 启动
   nfsd/rpc.statd 并 `exportfs -ra`；不要 `systemctl restart nfs-kernel-server`。
 - nfsd 监听通配地址 2049：

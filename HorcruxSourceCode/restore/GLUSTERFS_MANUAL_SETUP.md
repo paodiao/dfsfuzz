@@ -130,8 +130,7 @@ run_glusterfs_campaign.py 负责“6 分钟分段 + 每段 remount + 累计 feed
 
 如果 volume 已经存在，跳过本节。
 
-推荐使用幂等初始化脚本（`init_glusterfs_volume.sh` 是当前 docs-first
-约定的配套脚本，实现会在紧接着的脚本提交中落地）：
+推荐使用幂等初始化脚本：
 
 ```bash
 sudo bash /home/HorcruxSourceCode/restore/init_glusterfs_volume.sh

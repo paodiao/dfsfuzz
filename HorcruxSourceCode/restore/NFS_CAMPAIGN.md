@@ -22,8 +22,7 @@ boot, start the NFS server services before running the campaign.  Never run
 `systemctl restart nfs-kernel-server`: on the 5.15 NFS kernel an
 unconditional restart can hit `svc_destroy`'s `BUG_ON` and panic the VM.
 
-Run the idempotent startup helper (`start_nfs_server.sh` is the planned
-companion script, landing in the follow-up scripts commit):
+Run the idempotent startup helper:
 
 ```bash
 sudo bash /home/HorcruxSourceCode/restore/start_nfs_server.sh

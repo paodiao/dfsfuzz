@@ -1,0 +1,64 @@
+{
+  "name": "nfs-vm2",
+  "host_log_dir": "/home/user/horcrux-vm-watchdog/nfs-vm2",
+  "qemu": {
+    "workdir": "/home/user/trixie/nfs_image",
+    "image": "/home/user/trixie/nfs_image/vm2/stretch_horcrux.qcow2",
+    "pid_file": "/run/horcrux-nfs-vm2.pid",
+    "lock_file": "/run/horcrux-nfs-vm2.lock",
+    "serial_log_dir": "/home/user/trixie/nfs_image/logs/nfs-vm2",
+    "launch_argv": [
+      "qemu-system-x86_64",
+      "-m", "8192",
+      "-smp", "8",
+      "-chardev", "socket,id=SOCKSYZ,server=on,wait=off,host=localhost,port=26499",
+      "-mon", "chardev=SOCKSYZ,mode=control",
+      "-display", "none",
+      "-serial", "file:{serial_log}",
+      "-name", "VM-2",
+      "-device", "virtio-rng-pci",
+      "-enable-kvm",
+      "-cpu", "host,migratable=off",
+      "-netdev", "bridge,id=hn60",
+      "-device", "virtio-net,netdev=hn60,mac=e6:c8:ff:09:76:3c",
+      "-hda", "{image}",
+      "-kernel", "bzImage",
+      "-append", "root=/dev/sda console=ttyS0 net.ifnames=0 ip=192.168.0.60:::::eth0:off nokaslr"
+    ]
+  },
+  "ssh": {
+    "host": "192.168.0.60",
+    "port": 22,
+    "user": "root",
+    "password": "<VM_ROOT_PASSWORD>",
+    "options": []
+  },
+  "campaign": {
+    "run_dir": "/mnt/tbdisk/horcrux-runs/nfs_campaign1",
+    "feedback_dir": "/mnt/tbdisk/horcrux-runs/nfs_campaign1",
+    "fuzzer_config": "/root/nfs_campaign1.fuzzer.json",
+    "mounts": ["/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC"],
+    "server_ips": ["127.0.0.2", "127.0.0.3", "127.0.0.4"],
+    "hostnames": ["nfsA", "nfsB", "nfsC"],
+    "export_top": "/mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer",
+    "baseline": "/home/baseline/nfs",
+    "top_marker": "test_dfs_fuzzer",
+    "mount_opts": "vers=4.2,timeo=1,retrans=1,soft",
+    "segment_sec": "10m",
+    "total_fuzz_sec": "72h",
+    "hard_mount_age_sec": 720,
+    "stall_timeout_sec": 420,
+    "fuzz_checkpoint_interval_sec": 10
+  },
+  "probe": {
+    "interval_sec": 60,
+    "timeout_sec": 8,
+    "failure_threshold": 3,
+    "boot_timeout_sec": 120
+  },
+  "recovery": {
+    "command_timeout_sec": 900,
+    "max_attempts": 3,
+    "retry_delay_sec": 30
+  }
+}
