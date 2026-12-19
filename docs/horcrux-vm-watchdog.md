@@ -1,7 +1,7 @@
 # Horcrux NFS host-side VM watchdog
 
-> 状态：当前设计/操作规格（`scripts/horcrux_vm_watchdog.py`、
-> `scripts/horcrux_vm_guest_recover.sh`、示例配置及配套启动脚本已落地）。
+> 状态：当前设计/操作规格（`HorcruxSourceCode/horcrux_vm_watchdog.py`、
+> `HorcruxSourceCode/horcrux_vm_guest_recover.sh`、示例配置及配套启动脚本已落地）。
 > 最后核对：2026-12-19。
 > 相关文档：[`../HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md)、
 > [`../HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)、
@@ -324,7 +324,7 @@ campaign.run_dir / feedback_dir / fuzzer_config
 文件和当前启动状态落到配置路径：
 
 ```bash
-sudo python3 /path/to/scripts/horcrux_vm_watchdog.py \
+sudo python3 /path/to/HorcruxSourceCode/horcrux_vm_watchdog.py \
   --config /etc/horcrux-vm-watchdog/nfs-vm2.json \
   --launch-vm-only
 ```
@@ -381,7 +381,7 @@ sudo python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
 在 host 的 tmux/systemd 中运行：
 
 ```bash
-sudo python3 /path/to/scripts/horcrux_vm_watchdog.py \
+sudo python3 /path/to/HorcruxSourceCode/horcrux_vm_watchdog.py \
   --config /etc/horcrux-vm-watchdog/nfs-vm2.json
 ```
 
@@ -532,12 +532,12 @@ campaign 自身的 stall / hard-timeout / recovery 机制处理，或由人工�
 
 ## 7. VM 内恢复脚本
 
-脚本文件为 `scripts/horcrux_vm_guest_recover.sh`，由 host 通过 SSH stdin
+脚本文件为 `HorcruxSourceCode/horcrux_vm_guest_recover.sh`，由 host 通过 SSH stdin
 推送执行，不依赖 VM 上仓库中的恢复编排脚本是最新版本：
 
 ```text
 sshpass -e ssh -p <port> [安全选项] root@<host> \
-  'bash -s -- <shell-quoted arguments>' < scripts/horcrux_vm_guest_recover.sh
+  'bash -s -- <shell-quoted arguments>' < HorcruxSourceCode/horcrux_vm_guest_recover.sh
 ```
 
 - 参数由 host 用等价于 `shlex.quote` 的方式逐个转义后放在远程命令中，或
@@ -792,9 +792,9 @@ VM 内日志：
 实现文件：
 
 ```text
-scripts/horcrux_vm_watchdog.py          # host 侧单 VM watchdog
-scripts/horcrux_vm_guest_recover.sh     # 通过 SSH stdin 推送进 VM 的恢复脚本
-scripts/horcrux_vm_watchdog.example.json
+HorcruxSourceCode/horcrux_vm_watchdog.py          # host 侧单 VM watchdog
+HorcruxSourceCode/horcrux_vm_guest_recover.sh     # 通过 SSH stdin 推送进 VM 的恢复脚本
+HorcruxSourceCode/horcrux_vm_watchdog.example.json
 HorcruxSourceCode/restore/start_nfs_server.sh
 HorcruxSourceCode/restore/init_glusterfs_volume.sh
 ```

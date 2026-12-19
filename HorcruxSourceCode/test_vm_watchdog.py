@@ -1,25 +1,15 @@
-import copy
 import dataclasses
-import importlib.util
 import json
 import os
-import shlex
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPT_PATH = os.path.join(REPO_ROOT, "scripts", "horcrux_vm_watchdog.py")
-EXAMPLE_PATH = os.path.join(REPO_ROOT, "scripts",
-                            "horcrux_vm_watchdog.example.json")
+import horcrux_vm_watchdog as w
 
-_spec = importlib.util.spec_from_file_location("horcrux_vm_watchdog", SCRIPT_PATH)
-w = importlib.util.module_from_spec(_spec)
-sys.modules["horcrux_vm_watchdog"] = w
-assert _spec.loader is not None
-_spec.loader.exec_module(w)
+HERE = os.path.dirname(os.path.abspath(__file__))
+EXAMPLE_PATH = os.path.join(HERE, "horcrux_vm_watchdog.example.json")
 
 
 def _example_payload():
