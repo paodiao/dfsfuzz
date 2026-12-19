@@ -1,6 +1,6 @@
 # Horcrux 单机 GlusterFS 手动准备与启动
 
-> 状态：当前 GlusterFS 单机环境准备与 standalone 调试 runbook；最后核对：2026-12-14。
+> 状态：当前 GlusterFS 单机环境准备与 standalone 调试 runbook；最后核对：2026-12-19。
 > 文档索引：[`../../docs/README.md`](../../docs/README.md)。
 > **72h 自动分段/恢复 campaign 的权威运行手册：[`GLUSTERFS_CAMPAIGN.md`](GLUSTERFS_CAMPAIGN.md)。**
 
@@ -130,24 +130,35 @@ run_glusterfs_campaign.py 负责“6 分钟分段 + 每段 remount + 累计 feed
 
 如果 volume 已经存在，跳过本节。
 
-`gluster volume create/start` 都通过 `glusterd`；先启动并确认：
+推荐使用幂等初始化脚本（`init_glusterfs_volume.sh` 是当前 docs-first
+约定的配套脚本，实现会在紧接着的脚本提交中落地）：
 
 ```bash
-sudo systemctl enable --now glusterd
-sudo systemctl status glusterd --no-pager
-
-export BRICK_HOST=$(hostname -I | awk '{print $1}')
-BRICK_ROOT=/root/horcrux-bricks
-
-sudo mkdir -p "$BRICK_ROOT"/gfs1 "$BRICK_ROOT"/gfs2 "$BRICK_ROOT"/gfs3
-
-sudo gluster volume create horcrux-test-volume replica 3 \
-  "$BRICK_HOST":"$BRICK_ROOT"/gfs1 \
-  "$BRICK_HOST":"$BRICK_ROOT"/gfs2 \
-  "$BRICK_HOST":"$BRICK_ROOT"/gfs3 force
-
-sudo gluster volume start horcrux-test-volume
+sudo bash /home/HorcruxSourceCode/restore/init_glusterfs_volume.sh
 ```
+
+脚本默认使用：
+
+```text
+VOLUME=horcrux-test-volume
+BRICK_HOST=$(hostname -I | awk '{print $1}')
+BRICK_ROOT=/root/horcrux-bricks
+```
+
+都允许用环境变量覆盖。脚本的行为：
+
+- `glusterd` 未运行时执行 `systemctl start glusterd` 并确认启动；
+- volume 不存在时创建
+  `$BRICK_ROOT/{gfs1,gfs2,gfs3}`，执行 `gluster volume create ... replica 3 ... force`
+  然后 `gluster volume start`；
+- volume 已存在时校验 `Type: Replicate` 和 3 个 brick，必要时只执行
+  `gluster volume start`；不会重建 volume、清 brick 或重置已有 volume options；
+- 最后打印 `gluster volume info/status` 摘要，校验失败返回非零。
+
+注意：`init_glusterfs_volume.sh` 只负责 `glusterd`/volume/brick 生命周期，
+**不启动 ucov broker、`libucov` 或 FUSE 挂载**。VM 重启后 GlusterFS
+campaign 的恢复仍必须走 `setup_glusterfs.py --rebootstrap`，以保证 ucov
+broker 在 glusterd 前启动。
 
 如果这里报：
 

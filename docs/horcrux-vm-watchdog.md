@@ -285,12 +285,14 @@ watchdog 通过 SSH 读取 VM 内 `campaign_state.json`：
 
 恢复步骤：
 
-1. 幂等启动 NFS 服务（绝不 `systemctl restart`）：
-   - 确保 `rpc.statd`；
-   - `systemctl is-active --quiet nfs-kernel-server || systemctl start nfs-kernel-server`；
-   - `/proc/fs/nfsd/threads` 为 0 时 `rpc.nfsd 8`；
-   - `exportfs -ra`；
-   - 检查 threads > 0、2049 监听、export `/mnt/tbdisk/horcrux-nfs` 可见。
+1. 调用幂等 NFS 启动脚本（`start_nfs_server.sh` 是计划中的配套脚本）：
+   ```bash
+   bash /home/HorcruxSourceCode/restore/start_nfs_server.sh
+   ```
+   脚本内部完成：确保 `rpc.statd`、仅在 inactive 时启动
+   `nfs-kernel-server`、`/proc/fs/nfsd/threads` 为 0 时 `rpc.nfsd 8`、
+   `exportfs -ra`，并检查 threads > 0、2049 监听、export
+   `/mnt/tbdisk/horcrux-nfs` 可见。绝不 `systemctl restart`。
 2. 检查 campaign 状态：
    - 若 `campaign_state.json` 已达到 `target_fuzz_sec`：输出 `DONE`，watchdog
      正常退出；

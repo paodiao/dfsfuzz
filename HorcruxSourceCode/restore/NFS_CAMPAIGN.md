@@ -22,25 +22,17 @@ boot, start the NFS server services before running the campaign.  Never run
 `systemctl restart nfs-kernel-server`: on the 5.15 NFS kernel an
 unconditional restart can hit `svc_destroy`'s `BUG_ON` and panic the VM.
 
+Run the idempotent startup helper (`start_nfs_server.sh` is the planned
+companion script, landing in the follow-up scripts commit):
+
 ```bash
-if ! pgrep -x rpc.statd >/dev/null 2>&1; then
-  systemctl start nfs-common 2>/dev/null || \
-  systemctl start rpc-statd 2>/dev/null || \
-  rpc.statd 2>/dev/null || \
-  /sbin/rpc.statd 2>/dev/null || \
-  /usr/sbin/rpc.statd 2>/dev/null
-fi
-
-if ! systemctl is-active --quiet nfs-kernel-server; then
-  systemctl start nfs-kernel-server
-fi
-
-if [ "$(cat /proc/fs/nfsd/threads 2>/dev/null || echo 0)" = "0" ]; then
-  rpc.nfsd 8
-fi
-
-exportfs -ra
+sudo bash /home/HorcruxSourceCode/restore/start_nfs_server.sh
 ```
+
+The helper starts `rpc.statd` if needed, starts `nfs-kernel-server` only if
+inactive, runs `rpc.nfsd 8` when `/proc/fs/nfsd/threads` is 0, runs
+`exportfs -ra`, then verifies threads, port 2049, and the export root.  It
+never restarts `nfs-kernel-server`.
 
 Check:
 

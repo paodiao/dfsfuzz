@@ -1,6 +1,6 @@
 # Horcrux restore scripts
 
-> Status: current restore-script reference. Last reviewed: 2026-12-14.
+> Status: current restore-script reference. Last reviewed: 2026-12-19.
 > GlusterFS single-host manual setup / standalone fuzzer resume:
 > [`GLUSTERFS_MANUAL_SETUP.md`](GLUSTERFS_MANUAL_SETUP.md).
 > GlusterFS 72h segmented campaign, recovery, and state runbook:
@@ -30,7 +30,16 @@ restore_glusterfs.sh   # one client-side logical restore, no unmount
 restore_nfs.sh         # server-side export-directory restore, no unmount
 setup_glusterfs.py     # GlusterFS initial/remount/rebootstrap helper
 setup_nfs.py           # NFS three-client mount/remount/health helper
+start_nfs_server.sh    # planned helper: idempotent NFS server startup/export refresh
+init_glusterfs_volume.sh # planned helper: idempotent GlusterFS volume create/start
 ```
+
+The two startup helpers are docs-first planned companion scripts; their
+implementation lands in the follow-up scripts commit.  `start_nfs_server.sh`
+is for NFS boot/recovery and never restarts `nfs-kernel-server`.
+`init_glusterfs_volume.sh` only manages the GlusterFS `glusterd`/volume/brick
+lifecycle; it does not start the ucov broker or mount FUSE clients, so
+GlusterFS campaign recovery still uses `setup_glusterfs.py --rebootstrap`.
 
 ## Requirements
 
