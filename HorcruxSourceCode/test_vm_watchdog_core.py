@@ -6,19 +6,60 @@ import tempfile
 import unittest
 from unittest import mock
 
-import horcrux_vm_watchdog as w
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-EXAMPLE_PATH = os.path.join(HERE, "horcrux_vm_watchdog.example.json")
-
+import vm_watchdog_core as w
 
 def _example_payload():
-    with open(EXAMPLE_PATH, "r", encoding="utf-8") as handle:
-        return json.load(handle)
+    return {
+        "name": "core-vm",
+        "host_log_dir": "/home/user/horcrux-vm-watchdog/core-vm",
+        "qemu": {
+            "workdir": "/home/user/trixie/nfs_image",
+            "image": "/home/user/trixie/nfs_image/vm2/stretch_horcrux.qcow2",
+            "pid_file": "/run/horcrux-core-vm.pid",
+            "lock_file": "/run/horcrux-core-vm.lock",
+            "serial_log_dir": "/home/user/trixie/nfs_image/logs/core-vm",
+            "launch_argv": [
+                "qemu-system-x86_64",
+                "-m", "8192",
+                "-smp", "8",
+                "-chardev", "socket,id=SOCKSYZ,server=on,wait=off,host=localhost,port=26499",
+                "-mon", "chardev=SOCKSYZ,mode=control",
+                "-display", "none",
+                "-serial", "file:{serial_log}",
+                "-name", "CORE-VM",
+                "-device", "virtio-rng-pci",
+                "-enable-kvm",
+                "-cpu", "host,migratable=off",
+                "-netdev", "bridge,id=hn60",
+                "-device", "virtio-net,netdev=hn60,mac=e6:c8:ff:09:76:3c",
+                "-hda", "{image}",
+                "-kernel", "bzImage",
+                "-append", "root=/dev/sda console=ttyS0 net.ifnames=0 ip=192.168.0.60:::::eth0:off nokaslr",
+            ],
+        },
+        "ssh": {
+            "host": "192.168.0.60",
+            "port": 22,
+            "user": "root",
+            "password": "secret-password",
+            "options": [],
+        },
+        "probe": {
+            "interval_sec": 60,
+            "timeout_sec": 8,
+            "failure_threshold": 3,
+            "boot_timeout_sec": 120,
+        },
+        "recovery": {
+            "command_timeout_sec": 900,
+            "max_attempts": 3,
+            "retry_delay_sec": 30,
+        },
+    }
 
 
 def _example_config():
-    return w._parse_config_payload(_example_payload())
+    return w.parse_common_config(_example_payload())[0]
 
 
 def _config_with_temp_paths(config, temp, *, name="nfs-vm2"):
@@ -76,49 +117,36 @@ class FakeProc:
 
 
 class ConfigTests(unittest.TestCase):
-    def test_example_config_parses(self):
-        config = _example_config()
-        self.assertEqual(config.name, "nfs-vm2")
-        self.assertEqual(config.qemu.lock_file, "/run/horcrux-nfs-vm2.lock")
-        self.assertEqual(config.ssh.password, "<VM_ROOT_PASSWORD>")
-        self.assertEqual(config.ssh.options, ())
-        self.assertEqual(config.probe.interval_sec, 60.0)
-        self.assertEqual(config.probe.failure_threshold, 3)
-        self.assertEqual(config.recovery.max_attempts, 3)
-        self.assertEqual(config.recovery.command_timeout_sec, 900.0)
-        self.assertEqual(config.campaign.mounts,
-                         ("/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC"))
-
     def test_ssh_password_and_options_are_optional(self):
         payload = _example_payload()
         del payload["ssh"]["password"]
         del payload["ssh"]["options"]
-        config = w._parse_config_payload(payload)
+        config = w.parse_common_config(payload)[0]
         self.assertEqual(config.ssh.password, "")
         self.assertEqual(config.ssh.options, ())
         payload["ssh"]["password"] = None
-        self.assertEqual(w._parse_config_payload(payload).ssh.password, "")
+        self.assertEqual(w.parse_common_config(payload)[0].ssh.password, "")
 
     def test_rejects_missing_and_unknown_fields(self):
         payload = _example_payload()
         del payload["recovery"]
         with self.assertRaises(w.ConfigError):
-            w._parse_config_payload(payload)
+            w.parse_common_config(payload)
 
         payload = _example_payload()
         payload["extra"] = 1
         with self.assertRaises(w.ConfigError):
-            w._parse_config_payload(payload)
+            w.parse_common_config(payload)
 
         payload = _example_payload()
         payload["qemu"]["unknown"] = True
         with self.assertRaises(w.ConfigError):
-            w._parse_config_payload(payload)
+            w.parse_common_config(payload)
 
         payload = _example_payload()
         payload["ssh"]["user"] = "ubuntu"
         with self.assertRaises(w.ConfigError):
-            w._parse_config_payload(payload)
+            w.parse_common_config(payload)
 
     def test_rejects_bad_launch_argv(self):
         cases = []
@@ -148,26 +176,7 @@ class ConfigTests(unittest.TestCase):
         for payload in cases:
             with self.subTest(payload=payload["qemu"]["launch_argv"]):
                 with self.assertRaises(w.ConfigError):
-                    w._parse_config_payload(payload)
-
-    def test_rejects_bad_campaign_fields(self):
-        fields = [
-            ("mounts", ["/a", "/a", "/c"]),
-            ("server_ips", ["127.0.0.2", "127.0.0.2", "127.0.0.4"]),
-            ("hostnames", ["nfsA", "nfsB"]),
-            ("export_top", "relative"),
-            ("baseline", "/mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer/sub"),
-            ("top_marker", "a/b"),
-            ("top_marker", "not_present"),
-            ("mount_opts", "a\nb"),
-            ("segment_sec", ""),
-        ]
-        for key, value in fields:
-            with self.subTest(key=key, value=value):
-                payload = _example_payload()
-                payload["campaign"][key] = value
-                with self.assertRaises(w.ConfigError):
-                    w._parse_config_payload(payload)
+                    w.parse_common_config(payload)
 
     def test_rejects_bad_numbers_and_types(self):
         cases = [
@@ -180,44 +189,77 @@ class ConfigTests(unittest.TestCase):
             ("probe", "timeout_sec", float("nan")),
             ("recovery", "max_attempts", 0),
             ("recovery", "retry_delay_sec", -1),
-            ("campaign", "hard_mount_age_sec", -1),
-            ("campaign", "stall_timeout_sec", True),
-            ("campaign", "fuzz_checkpoint_interval_sec", float("inf")),
         ]
         for section, key, value in cases:
             with self.subTest(section=section, key=key, value=value):
                 payload = _example_payload()
                 payload[section][key] = value
                 with self.assertRaises(w.ConfigError):
-                    w._parse_config_payload(payload)
+                    w.parse_common_config(payload)
 
         payload = _example_payload()
         payload["ssh"]["options"] = [""]
         with self.assertRaises(w.ConfigError):
-            w._parse_config_payload(payload)
+            w.parse_common_config(payload)
 
         payload = _example_payload()
         payload["name"] = "bad name"
         with self.assertRaises(w.ConfigError):
-            w._parse_config_payload(payload)
+            w.parse_common_config(payload)
 
         payload = _example_payload()
         payload["host_log_dir"] = "/tmp/a\nb"
         with self.assertRaises(w.ConfigError):
-            w._parse_config_payload(payload)
+            w.parse_common_config(payload)
+
+    def test_parse_common_config_returns_extra_fields(self):
+        payload = _example_payload()
+        payload["campaign"] = {"any": "payload"}
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+        config, extras = w.parse_common_config(
+            payload, required_extra_fields=("campaign",))
+        self.assertEqual(config.name, "core-vm")
+        self.assertEqual(extras, {"campaign": {"any": "payload"}})
+
+        payload["future_section"] = {"x": 1}
+        config, extras = w.parse_common_config(
+            payload,
+            required_extra_fields=("campaign",),
+            optional_extra_fields=("future_section",),
+        )
+        self.assertEqual(extras["future_section"], {"x": 1})
+
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(
+                payload, required_extra_fields=("campaign", "future_section"),
+                optional_extra_fields=("future_section",))
 
     def test_load_config_file_and_bad_json(self):
         with tempfile.TemporaryDirectory() as temp:
             path = os.path.join(temp, "config.json")
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(_example_payload(), handle)
-            self.assertEqual(w.load_config(path).name, "nfs-vm2")
+            loaded = w.parse_common_config(w.read_config_payload(path))[0]
+            self.assertEqual(loaded.name, "core-vm")
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write("{not json")
             with self.assertRaises(w.ConfigError):
-                w.load_config(path)
+                w.read_config_payload(path)
             with self.assertRaises(w.ConfigError):
-                w.load_config(os.path.join(temp, "missing.json"))
+                w.read_config_payload(os.path.join(temp, "missing.json"))
+
+    def test_core_source_has_no_nfs_specific_implementation(self):
+        with open(w.__file__, "r", encoding="utf-8") as handle:
+            source = handle.read()
+        for token in (
+            "nfs_vm_watchdog",
+            "nfs_vm_guest_recover",
+            "nfs_recovery_script_args",
+            "start_nfs_server.sh",
+            "run_nfs_campaign.py",
+        ):
+            self.assertNotIn(token, source)
 
     def test_resolve_qemu_executable_and_lock(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -463,7 +505,7 @@ class SshClientTests(unittest.TestCase):
         key_payload = _example_payload()
         key_payload["ssh"]["password"] = ""
         key_payload["ssh"]["options"] = ["-i", "/root/.ssh/id_ed25519"]
-        key_config = w._parse_config_payload(key_payload)
+        key_config = w.parse_common_config(key_payload)[0]
         key_argv = w.SshClient(key_config).base_argv()
         self.assertEqual(key_argv[0], "ssh")
         self.assertIn("BatchMode=yes", key_argv)
@@ -490,7 +532,7 @@ class SshClientTests(unittest.TestCase):
 
         key_payload = _example_payload()
         key_payload["ssh"]["password"] = ""
-        key_config = w._parse_config_payload(key_payload)
+        key_config = w.parse_common_config(key_payload)[0]
         with mock.patch.dict(os.environ, {"SSHPASS": "stale"}, clear=False):
             w.SshClient(key_config, popen=fake_popen).run(
                 ["ssh", "host", "true"], 5.0)
@@ -820,37 +862,20 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(wd.run_guest_recovery.call_count, 3)
         self.assertEqual(fake_clock.sleeps, [30.0, 30.0])
 
-    def test_recovery_script_args_order_and_values(self):
-        wd, _clock, _logs = self._watchdog()
-        args = wd.recovery_script_args()
-        self.assertEqual(len(args), 21)
-        self.assertEqual(args[:7], [
-            "/mnt/tbdisk/horcrux-runs/nfs_campaign1",
-            "/mnt/tbdisk/horcrux-runs/nfs_campaign1",
-            "/root/nfs_campaign1.fuzzer.json",
-            "/mnt/tbdisk/horcrux-nfs/test_dfs_fuzzer",
-            "/home/baseline/nfs",
-            "test_dfs_fuzzer",
-            "vers=4.2,timeo=1,retrans=1,soft",
-        ])
-        self.assertEqual(args[7:12], ["10m", "72h", "720", "420", "10"])
-        self.assertEqual(args[12:15], ["/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC"])
-        self.assertEqual(args[15:18], ["127.0.0.2", "127.0.0.3", "127.0.0.4"])
-        self.assertEqual(args[18:21], ["nfsA", "nfsB", "nfsC"])
-
-    def test_run_guest_recovery_reads_script_and_handles_results(self):
+    def test_run_guest_recovery_uses_invocation_and_handles_results(self):
         with tempfile.TemporaryDirectory() as temp:
             script = os.path.join(temp, "guest.sh")
             with open(script, "wb") as handle:
                 handle.write(b"#!/bin/bash\nexit 0\n")
             wd, _clock, logs = self._watchdog()
-            wd.guest_script_path = script
+            wd.recovery_invocation = w.RecoveryInvocation(
+                script_path=script, args=("arg-one", "arg two"))
             wd.ssh = mock.Mock()
             wd.ssh.run_recovery.return_value = w.CommandResult(
                 0, "status=started\nrun_pid=123\n", "")
             self.assertTrue(wd.run_guest_recovery())
             call = wd.ssh.run_recovery.call_args
-            self.assertEqual(call.args[0], wd.recovery_script_args())
+            self.assertEqual(call.args[0], ["arg-one", "arg two"])
             self.assertEqual(call.args[1], b"#!/bin/bash\nexit 0\n")
             self.assertEqual(call.args[2], 900.0)
             self.assertTrue(any("status=started" in line for line in logs))
@@ -863,7 +888,11 @@ class RecoveryTests(unittest.TestCase):
             wd.ssh.run_recovery.side_effect = w.CommandTimeout("slow")
             self.assertFalse(wd.run_guest_recovery())
 
-            wd.guest_script_path = os.path.join(temp, "missing.sh")
+            wd.recovery_invocation = w.RecoveryInvocation(
+                script_path=os.path.join(temp, "missing.sh"), args=())
+            self.assertFalse(wd.run_guest_recovery())
+
+            wd.recovery_invocation = None
             self.assertFalse(wd.run_guest_recovery())
 
     def test_run_monitor_loop_recovers_after_dead(self):
@@ -893,11 +922,6 @@ class RecoveryTests(unittest.TestCase):
 
 
 class CliAndLaunchTests(unittest.TestCase):
-    def test_main_missing_config_returns_config_error(self):
-        with mock.patch("sys.stderr"):
-            code = w.main(["--config", "/no/such/config.json"])
-        self.assertEqual(code, w.EXIT_CONFIG)
-
     def test_launch_vm_only_success_and_immediate_exit(self):
         with tempfile.TemporaryDirectory() as temp:
             config = _config_with_temp_paths(_example_config(), temp)
@@ -962,6 +986,76 @@ class CliAndLaunchTests(unittest.TestCase):
             with self.assertRaises(w.WatchdogError):
                 w.run_launch_vm_only(config)
         fake_lock.release.assert_called_once()
+
+    def test_run_cli_dispatches_launch_only_and_watch(self):
+        config = _example_config()
+        calls = []
+
+        def loader(path):
+            calls.append(("load", path))
+            return config
+
+        def no_builder(_config):
+            raise AssertionError("recovery builder must not run in launch-only")
+
+        with mock.patch.object(
+                w, "run_launch_vm_only",
+                side_effect=lambda cfg: (calls.append(("launch", cfg)) or
+                                         w.EXIT_OK)):
+            code = w.run_cli(
+                ["--config", "vm.json", "--launch-vm-only"],
+                description="test watchdog",
+                load_config_fn=loader,
+                recovery_builder=no_builder,
+            )
+        self.assertEqual(code, w.EXIT_OK)
+        self.assertEqual(calls, [("load", "vm.json"), ("launch", config)])
+
+        invocation = w.RecoveryInvocation("/tmp/guest.sh", ("a", "b"))
+        calls.clear()
+        with mock.patch.object(w, "run_watchdog",
+                               return_value=w.EXIT_OK) as runner:
+            code = w.run_cli(
+                ["--config", "vm.json"],
+                description="test watchdog",
+                load_config_fn=loader,
+                recovery_builder=lambda cfg: invocation,
+            )
+        self.assertEqual(code, w.EXIT_OK)
+        runner.assert_called_once_with(config, invocation)
+
+    def test_run_cli_maps_config_and_runtime_errors(self):
+        def bad_loader(_path):
+            raise w.ConfigError("bad config")
+
+        with mock.patch("sys.stderr"):
+            self.assertEqual(
+                w.run_cli(["--config", "x"], description="test",
+                          load_config_fn=bad_loader,
+                          recovery_builder=lambda _c: None),
+                w.EXIT_CONFIG)
+
+        config = _example_config()
+
+        def failing_builder(_config):
+            raise w.FatalIsolationError("multiple qemu")
+
+        with mock.patch("sys.stderr"):
+            self.assertEqual(
+                w.run_cli(["--config", "x"], description="test",
+                          load_config_fn=lambda _p: config,
+                          recovery_builder=failing_builder),
+                w.EXIT_FATAL)
+
+        with mock.patch.object(w, "run_watchdog",
+                               side_effect=w.RecoveryExhausted("out")), \
+                mock.patch("sys.stderr"):
+            self.assertEqual(
+                w.run_cli(["--config", "x"], description="test",
+                          load_config_fn=lambda _p: config,
+                          recovery_builder=lambda _c: w.RecoveryInvocation(
+                              "/tmp/x", ())),
+                w.EXIT_RECOVERY)
 
 
 if __name__ == "__main__":

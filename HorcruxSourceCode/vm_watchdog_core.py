@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Host-side single-VM watchdog for NFS Horcrux campaigns.
+"""Generic host-side single-VM watchdog engine for Horcrux campaigns.
 
-The watchdog is intentionally limited to VM-level crash detection and
-recovery:
+This module is DFS-agnostic.  It handles VM-level crash detection and
+recovery orchestration:
 
 * normal monitoring checks ONLY the configured QEMU process (image/cmdline
   and executable) and an SSH liveness probe;
@@ -11,7 +11,10 @@ recovery:
   one idempotent VM-internal recovery script call;
 * it never inspects Horcrux campaign progress during normal monitoring.
 
-See ``docs/horcrux-vm-watchdog.md`` for the authoritative contract.
+A DFS backend supplies its campaign-specific configuration schema and a
+``RecoveryInvocation(script_path, args)`` describing the guest recovery
+script to push over SSH.  See the NFS reference entrypoint and
+``docs/horcrux-vm-watchdog.md`` for the authoritative contract.
 """
 from __future__ import annotations
 
@@ -112,25 +115,6 @@ class SshConfig:
 
 
 @dataclass(frozen=True)
-class CampaignConfig:
-    run_dir: str
-    feedback_dir: str
-    fuzzer_config: str
-    mounts: Tuple[str, str, str]
-    server_ips: Tuple[str, str, str]
-    hostnames: Tuple[str, str, str]
-    export_top: str
-    baseline: str
-    top_marker: str
-    mount_opts: str
-    segment_sec: str
-    total_fuzz_sec: str
-    hard_mount_age_sec: float
-    stall_timeout_sec: float
-    fuzz_checkpoint_interval_sec: float
-
-
-@dataclass(frozen=True)
 class ProbeConfig:
     interval_sec: float
     timeout_sec: float
@@ -146,23 +130,30 @@ class RecoveryConfig:
 
 
 @dataclass(frozen=True)
-class WatchdogConfig:
+class VmWatchdogConfig:
     name: str
     host_log_dir: str
     qemu: QemuConfig
     ssh: SshConfig
-    campaign: CampaignConfig
     probe: ProbeConfig
     recovery: RecoveryConfig
 
 
-def _require_object(value: Any, field: str) -> Mapping[str, Any]:
+@dataclass(frozen=True)
+class RecoveryInvocation:
+    """DFS-specific guest recovery script and its positional arguments."""
+
+    script_path: str
+    args: Tuple[str, ...]
+
+
+def require_object(value: Any, field: str) -> Mapping[str, Any]:
     if not isinstance(value, dict):
         raise ConfigError("%s must be a JSON object" % field)
     return value
 
 
-def _require_exact_fields(obj: Mapping[str, Any], allowed: Sequence[str],
+def require_exact_fields(obj: Mapping[str, Any], allowed: Sequence[str],
                           required: Sequence[str], context: str) -> None:
     unknown = sorted(set(obj) - set(allowed))
     if unknown:
@@ -174,7 +165,7 @@ def _require_exact_fields(obj: Mapping[str, Any], allowed: Sequence[str],
                           (context, ", ".join(missing)))
 
 
-def _plain_string(value: Any, field: str, *, allow_empty: bool = False,
+def plain_string(value: Any, field: str, *, allow_empty: bool = False,
                   one_line: bool = True) -> str:
     if not isinstance(value, str):
         raise ConfigError("%s must be a string" % field)
@@ -187,14 +178,14 @@ def _plain_string(value: Any, field: str, *, allow_empty: bool = False,
     return value
 
 
-def _abs_path(value: Any, field: str) -> str:
-    text = _plain_string(value, field)
+def abs_path(value: Any, field: str) -> str:
+    text = plain_string(value, field)
     if not posixpath.isabs(text):
         raise ConfigError("%s must be an absolute path: %s" % (field, text))
     return text
 
 
-def _number(value: Any, field: str, *, minimum: Optional[float] = None,
+def number(value: Any, field: str, *, minimum: Optional[float] = None,
             strictly_positive: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError("%s must be a number" % field)
@@ -208,7 +199,7 @@ def _number(value: Any, field: str, *, minimum: Optional[float] = None,
     return number
 
 
-def _integer(value: Any, field: str, *, minimum: Optional[int] = None,
+def integer(value: Any, field: str, *, minimum: Optional[int] = None,
              maximum: Optional[int] = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigError("%s must be an integer" % field)
@@ -219,17 +210,17 @@ def _integer(value: Any, field: str, *, minimum: Optional[int] = None,
     return value
 
 
-def _three_distinct_strings(value: Any, field: str) -> Tuple[str, str, str]:
+def three_distinct_strings(value: Any, field: str) -> Tuple[str, str, str]:
     if not isinstance(value, list) or len(value) != 3:
         raise ConfigError("%s must be an array of exactly 3 strings" % field)
-    items = tuple(_plain_string(item, "%s[%d]" % (field, index))
+    items = tuple(plain_string(item, "%s[%d]" % (field, index))
                   for index, item in enumerate(value))
     if len(set(items)) != 3:
         raise ConfigError("%s values must be distinct" % field)
     return items  # type: ignore[return-value]
 
 
-def _path_within(parent: str, child: str) -> bool:
+def path_within(parent: str, child: str) -> bool:
     parent_norm = posixpath.normpath(parent).rstrip("/")
     child_norm = posixpath.normpath(child).rstrip("/")
     return child_norm == parent_norm or child_norm.startswith(parent_norm + "/")
@@ -274,48 +265,78 @@ def _parse_launch_argv(value: Any) -> Tuple[str, ...]:
     return argv
 
 
-def _parse_config_payload(payload: Any) -> WatchdogConfig:
-    obj = _require_object(payload, "config")
-    _require_exact_fields(
+CORE_CONFIG_FIELDS = (
+    "name",
+    "host_log_dir",
+    "qemu",
+    "ssh",
+    "probe",
+    "recovery",
+)
+
+
+def parse_common_config(
+    payload: Any,
+    *,
+    required_extra_fields: Sequence[str] = (),
+    optional_extra_fields: Sequence[str] = (),
+) -> Tuple[VmWatchdogConfig, Dict[str, Any]]:
+    """Validate and return the DFS-agnostic configuration sections.
+
+    DFS entrypoints pass their extra top-level section names (for example
+    ``required_extra_fields=("campaign",)``) and parse the returned raw
+    extra payloads with their own backend validators.
+    """
+
+    obj = require_object(payload, "config")
+    extra_required = tuple(required_extra_fields)
+    extra_optional = tuple(optional_extra_fields)
+    core_fields = set(CORE_CONFIG_FIELDS)
+    if (set(extra_required) | set(extra_optional)) & core_fields:
+        raise ConfigError("extra config fields must not conflict with core fields")
+    if set(extra_required) & set(extra_optional):
+        raise ConfigError("extra config fields must not overlap")
+    extra_allowed = extra_required + extra_optional
+    require_exact_fields(
         obj,
-        ["name", "host_log_dir", "qemu", "ssh", "campaign", "probe", "recovery"],
-        ["name", "host_log_dir", "qemu", "ssh", "campaign", "probe", "recovery"],
+        list(CORE_CONFIG_FIELDS) + list(extra_allowed),
+        list(CORE_CONFIG_FIELDS) + list(extra_required),
         "config",
     )
-    name = _plain_string(obj["name"], "name")
+    name = plain_string(obj["name"], "name")
     if not NAME_RE.match(name):
         raise ConfigError(
             "name must match ^[A-Za-z0-9][A-Za-z0-9._-]*$: %r" % name)
-    host_log_dir = _abs_path(obj["host_log_dir"], "host_log_dir")
+    host_log_dir = abs_path(obj["host_log_dir"], "host_log_dir")
 
-    qobj = _require_object(obj["qemu"], "qemu")
-    _require_exact_fields(
+    qobj = require_object(obj["qemu"], "qemu")
+    require_exact_fields(
         qobj,
         ["workdir", "image", "pid_file", "lock_file", "serial_log_dir", "launch_argv"],
         ["workdir", "image", "pid_file", "lock_file", "serial_log_dir", "launch_argv"],
         "qemu",
     )
     qemu = QemuConfig(
-        workdir=_abs_path(qobj["workdir"], "qemu.workdir"),
-        image=_abs_path(qobj["image"], "qemu.image"),
-        pid_file=_abs_path(qobj["pid_file"], "qemu.pid_file"),
-        lock_file=_abs_path(qobj["lock_file"], "qemu.lock_file"),
-        serial_log_dir=_abs_path(qobj["serial_log_dir"], "qemu.serial_log_dir"),
+        workdir=abs_path(qobj["workdir"], "qemu.workdir"),
+        image=abs_path(qobj["image"], "qemu.image"),
+        pid_file=abs_path(qobj["pid_file"], "qemu.pid_file"),
+        lock_file=abs_path(qobj["lock_file"], "qemu.lock_file"),
+        serial_log_dir=abs_path(qobj["serial_log_dir"], "qemu.serial_log_dir"),
         launch_argv=_parse_launch_argv(qobj["launch_argv"]),
     )
 
-    sobj = _require_object(obj["ssh"], "ssh")
-    _require_exact_fields(
+    sobj = require_object(obj["ssh"], "ssh")
+    require_exact_fields(
         sobj,
         ["host", "port", "user", "password", "options"],
         ["host", "port", "user"],
         "ssh",
     )
-    ssh_host = _plain_string(sobj["host"], "ssh.host")
+    ssh_host = plain_string(sobj["host"], "ssh.host")
     if re.search(r"\s", ssh_host):
         raise ConfigError("ssh.host must not contain whitespace")
-    ssh_port = _integer(sobj["port"], "ssh.port", minimum=1, maximum=65535)
-    ssh_user = _plain_string(sobj["user"], "ssh.user")
+    ssh_port = integer(sobj["port"], "ssh.port", minimum=1, maximum=65535)
+    ssh_user = plain_string(sobj["user"], "ssh.user")
     if ssh_user != "root":
         raise ConfigError("ssh.user must be 'root'")
     raw_password = sobj.get("password", "")
@@ -338,117 +359,60 @@ def _parse_config_payload(payload: Any) -> WatchdogConfig:
     ssh = SshConfig(host=ssh_host, port=ssh_port, user=ssh_user,
                     password=raw_password, options=tuple(options))
 
-    cobj = _require_object(obj["campaign"], "campaign")
-    _require_exact_fields(
-        cobj,
-        [
-            "run_dir", "feedback_dir", "fuzzer_config", "mounts", "server_ips",
-            "hostnames", "export_top", "baseline", "top_marker", "mount_opts",
-            "segment_sec", "total_fuzz_sec", "hard_mount_age_sec",
-            "stall_timeout_sec", "fuzz_checkpoint_interval_sec",
-        ],
-        [
-            "run_dir", "feedback_dir", "fuzzer_config", "mounts", "server_ips",
-            "hostnames", "export_top", "baseline", "top_marker", "mount_opts",
-            "segment_sec", "total_fuzz_sec", "hard_mount_age_sec",
-            "stall_timeout_sec", "fuzz_checkpoint_interval_sec",
-        ],
-        "campaign",
-    )
-    mounts = _three_distinct_strings(cobj["mounts"], "campaign.mounts")
-    server_ips = _three_distinct_strings(cobj["server_ips"], "campaign.server_ips")
-    hostnames = _three_distinct_strings(cobj["hostnames"], "campaign.hostnames")
-    export_top = _abs_path(cobj["export_top"], "campaign.export_top")
-    baseline = _abs_path(cobj["baseline"], "campaign.baseline")
-    if posixpath.normpath(export_top) == "/" or posixpath.normpath(baseline) == "/":
-        raise ConfigError("campaign.export_top/baseline must not be /")
-    if _path_within(export_top, baseline) or _path_within(baseline, export_top):
-        raise ConfigError(
-            "campaign.export_top and campaign.baseline must not contain each other")
-    top_marker = _plain_string(cobj["top_marker"], "campaign.top_marker")
-    if "/" in top_marker or top_marker in (".", ".."):
-        raise ConfigError("campaign.top_marker must be a single path component")
-    if top_marker not in export_top:
-        raise ConfigError("campaign.export_top must contain campaign.top_marker")
-    mount_opts = _plain_string(cobj["mount_opts"], "campaign.mount_opts")
-    segment_sec = _plain_string(cobj["segment_sec"], "campaign.segment_sec")
-    total_fuzz_sec = _plain_string(cobj["total_fuzz_sec"], "campaign.total_fuzz_sec")
-    campaign = CampaignConfig(
-        run_dir=_abs_path(cobj["run_dir"], "campaign.run_dir"),
-        feedback_dir=_abs_path(cobj["feedback_dir"], "campaign.feedback_dir"),
-        fuzzer_config=_abs_path(cobj["fuzzer_config"], "campaign.fuzzer_config"),
-        mounts=mounts,
-        server_ips=server_ips,
-        hostnames=hostnames,
-        export_top=export_top,
-        baseline=baseline,
-        top_marker=top_marker,
-        mount_opts=mount_opts,
-        segment_sec=segment_sec,
-        total_fuzz_sec=total_fuzz_sec,
-        hard_mount_age_sec=_number(cobj["hard_mount_age_sec"],
-                                   "campaign.hard_mount_age_sec", minimum=0.0),
-        stall_timeout_sec=_number(cobj["stall_timeout_sec"],
-                                  "campaign.stall_timeout_sec", minimum=0.0),
-        fuzz_checkpoint_interval_sec=_number(
-            cobj["fuzz_checkpoint_interval_sec"],
-            "campaign.fuzz_checkpoint_interval_sec", minimum=0.0),
-    )
-
-    pobj = _require_object(obj["probe"], "probe")
-    _require_exact_fields(
+    pobj = require_object(obj["probe"], "probe")
+    require_exact_fields(
         pobj,
         ["interval_sec", "timeout_sec", "failure_threshold", "boot_timeout_sec"],
         ["interval_sec", "timeout_sec", "failure_threshold", "boot_timeout_sec"],
         "probe",
     )
     probe = ProbeConfig(
-        interval_sec=_number(pobj["interval_sec"], "probe.interval_sec",
-                             strictly_positive=True),
-        timeout_sec=_number(pobj["timeout_sec"], "probe.timeout_sec",
+        interval_sec=number(pobj["interval_sec"], "probe.interval_sec",
                             strictly_positive=True),
-        failure_threshold=_integer(pobj["failure_threshold"],
-                                   "probe.failure_threshold", minimum=1),
-        boot_timeout_sec=_number(pobj["boot_timeout_sec"],
-                                 "probe.boot_timeout_sec",
-                                 strictly_positive=True),
+        timeout_sec=number(pobj["timeout_sec"], "probe.timeout_sec",
+                           strictly_positive=True),
+        failure_threshold=integer(pobj["failure_threshold"],
+                                  "probe.failure_threshold", minimum=1),
+        boot_timeout_sec=number(pobj["boot_timeout_sec"],
+                                "probe.boot_timeout_sec",
+                                strictly_positive=True),
     )
 
-    robj = _require_object(obj["recovery"], "recovery")
-    _require_exact_fields(
+    robj = require_object(obj["recovery"], "recovery")
+    require_exact_fields(
         robj,
         ["command_timeout_sec", "max_attempts", "retry_delay_sec"],
         ["command_timeout_sec", "max_attempts", "retry_delay_sec"],
         "recovery",
     )
     recovery = RecoveryConfig(
-        command_timeout_sec=_number(robj["command_timeout_sec"],
-                                    "recovery.command_timeout_sec",
-                                    strictly_positive=True),
-        max_attempts=_integer(robj["max_attempts"], "recovery.max_attempts",
-                              minimum=1),
-        retry_delay_sec=_number(robj["retry_delay_sec"],
-                                "recovery.retry_delay_sec", minimum=0.0),
+        command_timeout_sec=number(robj["command_timeout_sec"],
+                                   "recovery.command_timeout_sec",
+                                   strictly_positive=True),
+        max_attempts=integer(robj["max_attempts"], "recovery.max_attempts",
+                             minimum=1),
+        retry_delay_sec=number(robj["retry_delay_sec"],
+                               "recovery.retry_delay_sec", minimum=0.0),
     )
 
-    return WatchdogConfig(
+    extras = {field: obj[field] for field in extra_allowed if field in obj}
+    config = VmWatchdogConfig(
         name=name,
         host_log_dir=host_log_dir,
         qemu=qemu,
         ssh=ssh,
-        campaign=campaign,
         probe=probe,
         recovery=recovery,
     )
+    return config, extras
 
 
-def load_config(path: str) -> WatchdogConfig:
+def read_config_payload(path: str) -> Any:
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
+            return json.load(handle)
     except (OSError, ValueError) as exc:
         raise ConfigError("cannot read config %s: %s" % (path, exc)) from exc
-    return _parse_config_payload(payload)
 
 
 def resolve_qemu_executable(token: str) -> str:
@@ -573,7 +537,7 @@ class FileLock:
 # ---------------------------------------------------------------------------
 
 
-def validate_environment(config: WatchdogConfig, *, require_root: bool = True,
+def validate_environment(config: VmWatchdogConfig, *, require_root: bool = True,
                          require_posix: bool = True) -> None:
     if require_posix and os.name != "posix":
         raise ConfigError("watchdog requires a Linux/POSIX host")
@@ -678,7 +642,7 @@ class ProcScanner:
         return ProcRecord(pid=pid, argv=argv, exe=exe, state=state)
 
 
-def discover_qemu_pids(config: WatchdogConfig, scanner: ProcScanner,
+def discover_qemu_pids(config: VmWatchdogConfig, scanner: ProcScanner,
                        qemu_exe: str) -> List[int]:
     expected_exe = os.path.realpath(qemu_exe)
     matches: List[int] = []
@@ -719,7 +683,7 @@ def replace_launch_placeholders(argv: Sequence[str], image: str,
                  for token in argv)
 
 
-def allocate_boot_log_paths(config: WatchdogConfig,
+def allocate_boot_log_paths(config: VmWatchdogConfig,
                             now: Optional[float] = None) -> Tuple[str, str]:
     stamp = time.strftime("%Y%m%d-%H%M%S",
                           time.localtime(time.time() if now is None else now))
@@ -755,7 +719,7 @@ def format_command(argv: Sequence[str]) -> str:
     return " ".join(shlex.quote(token) for token in argv)
 
 
-def spawn_qemu(config: WatchdogConfig, log: Callable[[str], None]) -> LaunchResult:
+def spawn_qemu(config: VmWatchdogConfig, log: Callable[[str], None]) -> LaunchResult:
     serial_log, qemu_log = allocate_boot_log_paths(config)
     argv = replace_launch_placeholders(config.qemu.launch_argv,
                                        config.qemu.image, serial_log)
@@ -784,7 +748,7 @@ def spawn_qemu(config: WatchdogConfig, log: Callable[[str], None]) -> LaunchResu
                         qemu_log=qemu_log, argv=argv, started_at=time.time())
 
 
-def record_current_boot(config: WatchdogConfig, result: LaunchResult) -> None:
+def record_current_boot(config: VmWatchdogConfig, result: LaunchResult) -> None:
     write_pid_file(config, result.pid)
     atomic_write_json(os.path.join(config.host_log_dir, "current-boot.json"), {
         "qemu_pid": int(result.pid),
@@ -794,11 +758,11 @@ def record_current_boot(config: WatchdogConfig, result: LaunchResult) -> None:
     })
 
 
-def write_pid_file(config: WatchdogConfig, pid: int) -> None:
+def write_pid_file(config: VmWatchdogConfig, pid: int) -> None:
     atomic_write_text(config.qemu.pid_file, "%d\n" % int(pid))
 
 
-def read_current_boot(config: WatchdogConfig) -> Optional[Dict[str, Any]]:
+def read_current_boot(config: VmWatchdogConfig) -> Optional[Dict[str, Any]]:
     path = os.path.join(config.host_log_dir, "current-boot.json")
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -872,7 +836,7 @@ def _one_line_tail(text: str, max_chars: int = 300) -> str:
 class SshClient:
     """Runs SSH probes/recovery commands with bounded subprocess timeouts."""
 
-    def __init__(self, config: WatchdogConfig,
+    def __init__(self, config: VmWatchdogConfig,
                  log: Optional[Callable[[str], None]] = None,
                  popen: Optional[Callable[..., Any]] = None) -> None:
         self.config = config
@@ -958,27 +922,16 @@ class SshClient:
 # ---------------------------------------------------------------------------
 
 
-def _number_arg(value: Any) -> str:
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    if isinstance(value, int):
-        return str(value)
-    number = float(value)
-    if number.is_integer():
-        return str(int(number))
-    return format(number, ".15g")
-
-
 class Watchdog:
     def __init__(
         self,
-        config: WatchdogConfig,
+        config: VmWatchdogConfig,
         *,
         log: Callable[[str], None],
+        recovery_invocation: Optional[RecoveryInvocation] = None,
         proc_scanner: Optional[ProcScanner] = None,
         ssh: Optional[SshClient] = None,
         qemu_exe: Optional[str] = None,
-        guest_script_path: Optional[str] = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -986,12 +939,10 @@ class Watchdog:
     ) -> None:
         self.config = config
         self.log = log
+        self.recovery_invocation = recovery_invocation
         self.proc_scanner = proc_scanner or ProcScanner()
         self.qemu_exe = qemu_exe
         self.ssh = ssh or SshClient(config, log)
-        self.guest_script_path = guest_script_path or os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "horcrux_vm_guest_recover.sh")
         self.sleep = sleep
         self.clock = clock
         self.wall_clock = wall_clock
@@ -1202,41 +1153,20 @@ class Watchdog:
 
     # -- guest recovery ----------------------------------------------------
 
-    def recovery_script_args(self) -> List[str]:
-        c = self.config.campaign
-        return [
-            c.run_dir,
-            c.feedback_dir,
-            c.fuzzer_config,
-            c.export_top,
-            c.baseline,
-            c.top_marker,
-            c.mount_opts,
-            c.segment_sec,
-            c.total_fuzz_sec,
-            _number_arg(c.hard_mount_age_sec),
-            _number_arg(c.stall_timeout_sec),
-            _number_arg(c.fuzz_checkpoint_interval_sec),
-            c.mounts[0],
-            c.mounts[1],
-            c.mounts[2],
-            c.server_ips[0],
-            c.server_ips[1],
-            c.server_ips[2],
-            c.hostnames[0],
-            c.hostnames[1],
-            c.hostnames[2],
-        ]
-
     def run_guest_recovery(self) -> bool:
+        invocation = self.recovery_invocation
+        if invocation is None:
+            self.log("guest recovery invocation is not configured")
+            return False
+        script_path = invocation.script_path
         try:
-            with open(self.guest_script_path, "rb") as handle:
+            with open(script_path, "rb") as handle:
                 script_bytes = handle.read()
         except OSError as exc:
             self.log("guest recovery script unreadable (%s): %s" %
-                     (self.guest_script_path, exc))
+                     (script_path, exc))
             return False
-        args = self.recovery_script_args()
+        args = list(invocation.args)
         try:
             result = self.ssh.run_recovery(
                 args, script_bytes, self.config.recovery.command_timeout_sec)
@@ -1395,7 +1325,7 @@ def _restore_signal_handlers(previous: Dict[int, Any]) -> None:
             continue
 
 
-def run_launch_vm_only(config: WatchdogConfig) -> int:
+def run_launch_vm_only(config: VmWatchdogConfig) -> int:
     validate_environment(config)
     log = EventLog(os.path.join(config.host_log_dir, "watchdog.log"))
     lock = FileLock(config.qemu.lock_file)
@@ -1428,14 +1358,16 @@ def run_launch_vm_only(config: WatchdogConfig) -> int:
         lock.release()
 
 
-def run_watchdog(config: WatchdogConfig) -> int:
+def run_watchdog(config: VmWatchdogConfig,
+                 recovery_invocation: RecoveryInvocation) -> int:
     validate_environment(config)
     log = EventLog(os.path.join(config.host_log_dir, "watchdog.log"))
     lock = FileLock(config.qemu.lock_file)
     lock.acquire()
     previous_signals = _install_signal_handlers()
     try:
-        watchdog = Watchdog(config, log=log)
+        watchdog = Watchdog(config, log=log,
+                            recovery_invocation=recovery_invocation)
         watchdog.attach_existing()
         log("watchdog started name=%s pid=%d" %
             (config.name, watchdog.current_pid or -1))
@@ -1449,9 +1381,10 @@ def run_watchdog(config: WatchdogConfig) -> int:
         lock.release()
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Host-side VM crash watchdog for NFS Horcrux campaigns")
+def build_arg_parser(
+    description: str = "Host-side VM crash watchdog",
+) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--config", required=True,
                         help="path to per-VM JSON configuration")
     parser.add_argument("--launch-vm-only", action="store_true",
@@ -1459,17 +1392,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+def run_cli(
+    argv: Optional[Sequence[str]],
+    *,
+    description: str,
+    load_config_fn: Callable[[str], Any],
+    recovery_builder: Callable[[Any], RecoveryInvocation],
+) -> int:
+    args = build_arg_parser(description).parse_args(argv)
     try:
-        config = load_config(args.config)
+        config = load_config_fn(args.config)
     except ConfigError as exc:
         print("config error: %s" % exc, file=sys.stderr)
         return EXIT_CONFIG
     try:
         if args.launch_vm_only:
             return run_launch_vm_only(config)
-        return run_watchdog(config)
+        recovery_invocation = recovery_builder(config)
+        return run_watchdog(config, recovery_invocation)
     except ConfigError as exc:
         print("config error: %s" % exc, file=sys.stderr)
         return EXIT_CONFIG
@@ -1487,7 +1427,3 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_FATAL
     except KeyboardInterrupt:
         return EXIT_OK
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

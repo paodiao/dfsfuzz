@@ -1,7 +1,8 @@
-# Horcrux NFS host-side VM watchdog
+# Horcrux host-side VM watchdog：通用引擎与 NFS 参考实现
 
-> 状态：当前设计/操作规格（`HorcruxSourceCode/horcrux_vm_watchdog.py`、
-> `HorcruxSourceCode/horcrux_vm_guest_recover.sh`、示例配置及配套启动脚本已落地）。
+> 状态：当前设计/操作规格（通用引擎 `HorcruxSourceCode/vm_watchdog_core.py`、
+> NFS backend/CLI `HorcruxSourceCode/nfs_vm_watchdog.py`、
+> `HorcruxSourceCode/nfs_vm_guest_recover.sh`、示例配置及配套启动脚本已落地）。
 > 最后核对：2026-12-19。
 > 相关文档：[`../HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md)、
 > [`../HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)、
@@ -13,7 +14,8 @@
 ## 1. 目标与边界
 
 本工具运行在 **Ubuntu host**，一台 VM 对应一份配置和一个 watchdog 进程。
-它只负责 **VM 级崩溃看护**，适用于单机 NFSv4.2 一导出、三客户端拓扑。
+它只负责 **VM 级崩溃看护**；本文档以单机 NFSv4.2 一导出、三客户端拓扑作为
+参考实现（§5-§8），通用引擎边界和新 DFS 扩展方法见 §2。
 
 它负责：
 
@@ -45,9 +47,125 @@
 每台 VM 一份独立配置文件、一个独立 watchdog 进程；每台 VM 的检测、终止、
 重启、恢复动作只作用于本配置声明的资源和路径。
 
-## 2. 前置条件
+## 2. 通用引擎与 DFS backend 边界（新 DFS 实现指南）
 
-### 2.1 Host 侧
+### 2.1 文件职责
+
+```text
+HorcruxSourceCode/vm_watchdog_core.py             # 通用 VM watchdog 引擎，不含 DFS 专用字段/命令
+HorcruxSourceCode/nfs_vm_watchdog.py              # NFS backend + CLI（当前参考实现）
+HorcruxSourceCode/nfs_vm_guest_recover.sh         # NFS guest 恢复脚本（SSH stdin 推送）
+HorcruxSourceCode/nfs_vm_watchdog.example.json    # NFS 示例配置
+```
+
+| 层 | 负责内容 |
+|---|---|
+| 通用引擎 `vm_watchdog_core.py` | 通用配置字段（`name/host_log_dir/qemu/ssh/probe/recovery`）及校验 helper、文件锁、事件日志、原子写入、`current-boot.json`、`/proc` QEMU 匹配、QEMU 停止/启动/日志、SSH 探测/执行/超时、boot 等待、VM dead 判定、恢复尝试/退避/上限状态机、CLI 调度 |
+| DFS backend（如 `nfs_vm_watchdog.py`） | 解析 DFS 专有配置段（NFS 为 `campaign`）、校验 DFS 字段、构造恢复脚本路径和位置参数（`RecoveryInvocation`）、实现 DFS CLI entrypoint |
+| DFS guest 脚本（如 `nfs_vm_guest_recover.sh`） | 在 VM 内执行幂等/已完成保护、DFS 服务启动、pending 恢复分支、restore/remount、resume campaign 启动与存活校验 |
+
+通用引擎不得出现 DFS 专用配置字段或命令（例如 `run_nfs_campaign.py`、
+`start_nfs_server.sh`、`nfs_vm_guest_recover.sh`、`nfs_recovery_script_args`）；
+这些只能存在于对应 DFS backend / guest 脚本 / 文档中。
+
+### 2.2 通用引擎接口
+
+```python
+@dataclass(frozen=True)
+class VmWatchdogConfig:
+    name: str
+    host_log_dir: str
+    qemu: QemuConfig
+    ssh: SshConfig
+    probe: ProbeConfig
+    recovery: RecoveryConfig
+
+@dataclass(frozen=True)
+class RecoveryInvocation:
+    script_path: str
+    args: Tuple[str, ...]
+
+parse_common_config(payload, *,
+                    required_extra_fields=(),
+                    optional_extra_fields=()) -> (VmWatchdogConfig, dict[str, Any])
+run_launch_vm_only(config) -> int
+run_watchdog(config, recovery_invocation) -> int
+run_cli(argv, *, description, load_config_fn, recovery_builder) -> int
+```
+
+- `parse_common_config` 只校验通用顶层字段；DFS 专有顶层字段通过
+  `required_extra_fields` / `optional_extra_fields` 声明，原样返回给 backend 解析；
+- 通用校验 helper（`require_object`、`require_exact_fields`、
+  `plain_string`、`abs_path`、`number`、`integer`、
+  `three_distinct_strings`、`path_within`）由所有 DFS backend 复用；
+- `Watchdog` 的恢复调用只接受 `RecoveryInvocation`：
+  - `script_path`：host 侧待推送的 guest 脚本；
+  - `args`：backend 按自己的顺序构造的位置参数元组；
+- 不同 DFS 共享完全相同的 PID 匹配、SSH 探测、`SIGTERM`→`SIGKILL` 定向停止、
+  QEMU 启动、boot 等待、恢复重试和日志/锁逻辑。
+
+### 2.3 NFS 参考 backend
+
+`nfs_vm_watchdog.py` 提供：
+
+```text
+NfsWatchdogConfig(VmWatchdogConfig) + campaign: NfsCampaignConfig
+parse_nfs_config_payload(payload) -> NfsWatchdogConfig
+load_nfs_config(path) -> NfsWatchdogConfig
+nfs_recovery_script_args(config) -> list[str]       # 21 个参数，顺序与 NFS guest 脚本一致
+build_nfs_recovery_invocation(config, script_dir=None) -> RecoveryInvocation
+main(argv=None) -> int
+```
+
+- NFS 配置 JSON 结构与改造前完全兼容；`campaign` 字段/校验规则不变；
+- `build_nfs_recovery_invocation` 默认从 `nfs_vm_watchdog.py` 同目录加载
+  `nfs_vm_guest_recover.sh`；
+- `main()` 通过 `core.run_cli` 复用 `--config` / `--launch-vm-only`、异常和
+  退出码处理。
+
+### 2.4 新 DFS watchdog 实现清单
+
+以后实现 GlusterFS/HMDFS 等 DFS watchdog 时，按下面边界新增内容，不改
+`vm_watchdog_core.py`：
+
+1. **实现 `<dfs>_vm_watchdog.py`**
+   - 定义 `<Dfs>CampaignConfig` 和 `<Dfs>WatchdogConfig(VmWatchdogConfig)`；
+   - 调用 `parse_common_config(payload, required_extra_fields=("<dfs section>",))` 解析
+     通用字段，再校验 DFS 专有段；
+   - 定义 `build_<dfs>_recovery_invocation(config)`，返回
+     `RecoveryInvocation(script_path="<dfs>_vm_guest_recover.sh", args=...)`；
+   - `main(argv=None)` 调用 `core.run_cli(...)`。
+
+2. **实现 `<dfs>_vm_guest_recover.sh`**
+   - 由 host 通过 SSH stdin 推送；host 用 shell 安全转义传递 backend 定义的位置参数；
+   - 必须保持与 NFS guest 脚本相同的总体顺序约束：
+     1. 恢复入口幂等/已完成保护（如 DFS 有自己的 campaign 锁/状态文件）；
+     2. DFS 服务启动（幂等、绝不无条件 restart 服务/内核）；
+     3. 按 pending 状态决定是否手动 restore/remount；
+     4. 后台启动 resume campaign，日志追加、关闭 stdin、校验进程存活；
+   - 输出 `status=...`/`run_pid=...` 契约和退出码语义与 NFS 一致；
+   - **不得照搬 NFS 专用动作**：例如 GlusterFS 恢复仍必须走
+     `setup_glusterfs.py --rebootstrap`，以保证 ucov broker 先于 glusterd
+     启动；不能调用 `start_nfs_server.sh` 或只调用 `init_glusterfs_volume.sh`
+     代替完整恢复。
+
+3. **新增配置示例、文档和测试**
+   - 新增 `<dfs>_vm_watchdog.example.json`；
+   - 为 DFS 的 campaign 配置字段、恢复参数顺序、guest 脚本路径、CLI 增加
+     backend 测试；
+   - guest 恢复脚本增加 POSIX shell 行为测试（锁/pending/restart 失败分支）；
+   - 通用引擎测试不需要因新增 DFS 修改；可用最小 `RecoveryInvocation`
+     fake 验证通用引擎无 DFS 依赖。
+
+4. **保持通用层边界**
+   - 通用字段（`name/host_log_dir/qemu/ssh/probe/recovery`）和 CLI 参数不变；
+   - 新 DFS 若需要额外顶层配置段，用 `required_extra_fields` 或
+     `optional_extra_fields` 声明，不在 core 中硬编码字段名；
+   - 新 DFS 的恢复逻辑差异只放在自己的 backend 和 guest 脚本中。
+
+## 3. 前置条件
+
+### 3.1 Host 侧
 
 - Ubuntu host，root 权限运行（QEMU 需要 KVM/bridge/tap 权限）；
 - Python 3（只用标准库和 Linux `/proc`、`fcntl.flock`）；
@@ -70,7 +188,7 @@
   `root@<VM_IP>` 可以登录（密码或 key），避免凭据错误在监控期间被误判为
   VM 不可达而触发重启。
 
-### 2.2 VM 内固定路径与前提
+### 3.2 VM 内固定路径与前提
 
 以下路径为 VM 内约定固定路径，不在配置中覆盖：
 
@@ -134,7 +252,7 @@
   panic/deadlock 日志抓不到；
 - host 上为 serial/QEMU 日志预留足够磁盘空间；watchdog 不自动轮转/清理日志。
 
-## 3. QEMU 启动模板
+## 4. QEMU 启动模板
 
 使用 `-serial file:{serial_log}` 代替 `-serial stdio`，这样 watchdog 脱离
 终端启动 VM 时也能把串口日志落到每个 VM 自己的日志目录：
@@ -184,7 +302,10 @@ qemu-system-x86_64
 - monitor socket 端口、QEMU name、netdev id、MAC、IP、image 路径每台 VM
   必须唯一。
 
-## 4. 单 VM 配置示例与字段约束
+## 5. NFS 单 VM 配置示例与字段约束
+
+以下为 NFS 参考 backend 的配置字段；通用字段由 §2.2 的
+`parse_common_config` 校验，`campaign` 由 `nfs_vm_watchdog.py` 校验。
 
 配置 JSON 文件建议 `chmod 600`。密码通过 `SSHPASS` 环境变量传给
 `sshpass -e`，不写入 watchdog 日志。除 `ssh.password`、`ssh.options`
@@ -257,7 +378,7 @@ qemu-system-x86_64
 }
 ```
 
-### 4.1 字段校验规则
+### 5.1 字段校验规则
 
 - 所有路径字段必须是非空绝对路径，不含 NUL/换行；目录类字段
   （`host_log_dir`、`serial_log_dir`）和父目录在执行前自动创建为 root 可写；
@@ -266,13 +387,13 @@ qemu-system-x86_64
 - `qemu.image`：绝对路径且必须是已存在普通文件；每台 VM 唯一；
 - `qemu.pid_file`、`qemu.lock_file`：绝对路径；所在父目录自动创建；
 - `qemu.launch_argv`：非空字符串数组；第一个元素是可解析的 QEMU 可执行
-  文件；必须满足 §3 的占位符/`-serial file:`/禁止 `-snapshot` 规则；
+  文件；必须满足 §4 的占位符/`-serial file:`/禁止 `-snapshot` 规则；
 - `ssh.host`：非空字符串；`ssh.port`：1..65535 的整数；`ssh.user`
   必须为 `"root"`；
 - `ssh.password`：可选字符串；非空时启用 `sshpass -e`，缺失、`null` 或
   空字符串时使用 SSH key/agent（不调用 `sshpass`）；
 - `ssh.options`：可选字符串数组，作为额外 SSH 参数追加；watchdog 始终
-  内置安全选项见 §8；
+  内置安全选项见 §9；
 - `campaign.run_dir`、`campaign.feedback_dir`、`campaign.fuzzer_config`：
   绝对路径；`feedback_dir` 可以与 `run_dir` 相同；
 - `campaign.mounts`、`server_ips`、`hostnames`：各恰好 3 个非空字符串，
@@ -293,7 +414,7 @@ qemu-system-x86_64
   `start_nfs_server.sh` + restore + remount 的最坏正常耗时，可按环境调大；
 - 所有数字字段拒绝布尔值；所有字符串字段拒绝 NUL。
 
-### 4.2 多台 VM
+### 5.2 多台 VM
 
 复制配置时至少修改：
 
@@ -316,15 +437,15 @@ campaign.run_dir / feedback_dir / fuzzer_config
 期间的 Horcrux 状态检查。跨 VM 的端口/MAC/IP/name 唯一性由操作者保证；
 单进程只验证本配置，不扫描或修改其他 VM 配置。
 
-## 5. 使用流程
+## 6. 使用流程（NFS 参考实现）
 
-### 5.1 首次启动 VM 并启动初始 campaign
+### 6.1 首次启动 VM 并启动初始 campaign
 
 用统一模板启动 VM（`--launch-vm-only`），确保 serial log、QEMU 日志、pid
 文件和当前启动状态落到配置路径：
 
 ```bash
-sudo python3 /path/to/HorcruxSourceCode/horcrux_vm_watchdog.py \
+sudo python3 /path/to/HorcruxSourceCode/nfs_vm_watchdog.py \
   --config /etc/horcrux-vm-watchdog/nfs-vm2.json \
   --launch-vm-only
 ```
@@ -376,12 +497,12 @@ sudo python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
 后，再接入 watchdog。首次使用 `--launch-vm-only` 也是后续各轮重启所用的
 同一模板，因此第一轮启动的 panic 日志同样会保存。
 
-### 5.2 启动 host watchdog（正常监控）
+### 6.2 启动 host watchdog（正常监控）
 
 在 host 的 tmux/systemd 中运行：
 
 ```bash
-sudo python3 /path/to/HorcruxSourceCode/horcrux_vm_watchdog.py \
+sudo python3 /path/to/HorcruxSourceCode/nfs_vm_watchdog.py \
   --config /etc/horcrux-vm-watchdog/nfs-vm2.json
 ```
 
@@ -397,10 +518,10 @@ sudo python3 /path/to/HorcruxSourceCode/horcrux_vm_watchdog.py \
    记录本轮 `serial_log`/`qemu_log` 路径；不一致或文件缺失时记录
    `serial_log=unknown`、`qemu_log=unknown`（不猜测、不覆盖旧日志），
    后续重启会写入新状态；
-5. 立即执行首轮探测，之后按 §6.1 循环监控，直到收到 `SIGINT`/`SIGTERM`、
+5. 立即执行首轮探测，之后按 §7.1 循环监控，直到收到 `SIGINT`/`SIGTERM`、
    致命配置/隔离错误，或一次崩溃恢复超过 `recovery.max_attempts`。
 
-### 5.3 正常完成与停止
+### 6.3 正常完成与停止
 
 watchdog 不检测 campaign 是否完成，也不会因 campaign 达到
 `total_fuzz_sec` 自动退出。只要 VM 存活（QEMU PID 匹配且 SSH 探测成功），
@@ -410,9 +531,9 @@ campaign 正常结束后，由人工按 `NFS_CAMPAIGN.md` 核对结果并停止
 watchdog（`SIGINT`/`SIGTERM`）。停止 watchdog 只释放锁并退出，不向 QEMU
 或 VM 发送信号；正在运行的 VM/campaign 保持不变。
 
-## 6. 检测、停止、重启与恢复尝试
+## 7. 检测、停止、重启与恢复尝试
 
-### 6.1 正常监控循环
+### 7.1 正常监控循环
 
 每 `probe.interval_sec`（默认 60s，不必做到秒级）；首轮在接管后立即执行：
 
@@ -431,7 +552,7 @@ watchdog（`SIGINT`/`SIGTERM`）。停止 watchdog 只释放锁并退出，不�
    sshpass -e ssh -p <port> [安全选项] root@<host> 'cat /proc/uptime'
    ```
    - `ssh.password` 非空时用 `sshpass -e` + 子进程环境 `SSHPASS`；为空时不用
-     `sshpass`，直接 `ssh`（内置 `BatchMode=yes`，见 §8）；
+     `sshpass`，直接 `ssh`（内置 `BatchMode=yes`，见 §9）；
    - host 侧 `subprocess` 总超时 `probe.timeout_sec`；超时必须杀掉该子进程
      及其进程组，不能遗留 ssh/sshpass；
    - 非零退出、超时或启动失败都算一次探测失败；连续失败计数加 1；
@@ -448,9 +569,9 @@ watchdog（`SIGINT`/`SIGTERM`）。停止 watchdog 只释放锁并退出，不�
 | QEMU PID 匹配 | SSH 探测 | 判定与动作 |
 |---|---|---|
 | 恰好 1 个且 cmdline 核验通过 | 成功 | VM 存活，无动作；不检查 campaign 进程或状态 |
-| 0 个 | 任意 | VM dead，进入 §6.4 恢复流程 |
+| 0 个 | 任意 | VM dead，进入 §7.4 恢复流程 |
 | 多个 | 任意 | 致命隔离错误，非零退出，不发信号 |
-| 恰好 1 个且核验通过 | 连续失败达到阈值 | VM dead，进入 §6.4 恢复流程 |
+| 恰好 1 个且核验通过 | 连续失败达到阈值 | VM dead，进入 §7.4 恢复流程 |
 
 VM 存活期间 Horcrux 的异常（例如 `run_nfs_campaign.py` 退出、用户态卡死、
 轮次无进展）不属于 host watchdog 职责；即使 campaign 进程缺失或卡住，
@@ -465,7 +586,7 @@ campaign 自身的 stall / hard-timeout / recovery 机制处理，或由人工�
 - 探测间隔只影响 VM 死亡发现与恢复延迟，不影响 VM 内 fuzz 时间累计；
   campaign 自身健康检查仍为 5s，fuzz checkpoint 仍为 10s。
 
-### 6.2 定向停止 VM
+### 7.2 定向停止 VM
 
 当需要终止一个仍存在的匹配 QEMU 时：
 
@@ -484,43 +605,43 @@ campaign 自身的 stall / hard-timeout / recovery 机制处理，或由人工�
 
 绝不使用 `pkill`、按进程名模糊匹配或向非本配置核验过的 PID 发信号。
 
-### 6.3 启动新 QEMU 并等待 SSH
+### 7.3 启动新 QEMU 并等待 SSH
 
-1. 按 §3 生成新的 serial/QEMU 日志路径，替换 `{image}`、`{serial_log}`；
+1. 按 §4 生成新的 serial/QEMU 日志路径，替换 `{image}`、`{serial_log}`；
 2. 直接 `Popen(argv, cwd=qemu.workdir, stdin=DEVNULL, stdout=qemu_log_fd,
    stderr=STDOUT, start_new_session=True)`，不经过 shell；
 3. 写入 `qemu.pid_file` 和 `current-boot.json`（原子写；即使 QEMU 稍后
    立即退出，也保留路径供排障）；
 4. 等待 SSH 就绪，总超时 `probe.boot_timeout_sec`（默认 120s），每 2s
-   执行一次与 §6.1 相同的 SSH 探测（连接失败立即继续，不计入监控循环的
+   执行一次与 §7.1 相同的 SSH 探测（连接失败立即继续，不计入监控循环的
    连续失败计数）：
    - 若新 QEMU 进程提前退出：立即判本次启动失败，记录 QEMU 日志尾部；
-   - 到总超时仍未 SSH 就绪：判本次启动失败，并按 §6.2 终止这个新 QEMU
+   - 到总超时仍未 SSH 就绪：判本次启动失败，并按 §7.2 终止这个新 QEMU
      并确认退出；
-   - SSH 成功：进入 §7 的 VM 内恢复调用。
+   - SSH 成功：进入 §8 的 VM 内恢复调用。
 
-### 6.4 恢复尝试状态机
+### 7.4 恢复尝试状态机
 
 检测到 VM dead 后，对该次崩溃事件执行最多 `recovery.max_attempts` 次
 恢复尝试（默认 3），每次尝试之间等待 `recovery.retry_delay_sec`（默认
-30s）；成功一次后计数清零并回到 §6.1 监控。第 `max_attempts` 次仍失败时，
+30s）；成功一次后计数清零并回到 §7.1 监控。第 `max_attempts` 次仍失败时，
 记录错误非零退出，保留全部日志交给人工处理。
 
 每次尝试的流程：
 
 1. 尝试计数加 1，然后**确认本次要恢复的 VM 状态**：
    - 扫描匹配 PID：多个 → 致命错误退出，不发信号；
-   - 0 个 → 走 §6.3 启动新 VM 并等待 SSH；
+   - 0 个 → 走 §7.3 启动新 VM 并等待 SSH；
    - 1 个 → 做一次 SSH 探测：
      - 成功 → VM 当前健康，直接跳到步骤 3（不重启 VM）；
-     - 失败 → 按 §6.2 定向终止并确认退出，再走 §6.3 启动新 VM 并等待 SSH；
+     - 失败 → 按 §7.2 定向终止并确认退出，再走 §7.3 启动新 VM 并等待 SSH；
 2. 步骤 1 成功后进入步骤 3；若步骤 1 的停止、启动或等待 SSH 失败，
    记录失败原因并跳到步骤 4；
-3. **调用 VM 内恢复脚本**（见 §7）：
+3. **调用 VM 内恢复脚本**（见 §8）：
    - 通过 SSH 执行，总超时 `recovery.command_timeout_sec`（默认 900s），
      超时杀掉 ssh/sshpass 进程组；
    - 退出码 0 → 恢复调用成功；尝试计数和 SSH 连续失败计数一并清零，
-     记录日志并返回 §6.1 监控；
+     记录日志并返回 §7.1 监控；
    - 退出码非 0 或超时 → 本次尝试失败，记录捕获到的恢复输出尾部；
      **不要杀掉已健康的 VM**；进入下一步；
 4. 本次尝试失败：
@@ -530,20 +651,20 @@ campaign 自身的 stall / hard-timeout / recovery 机制处理，或由人工�
      检查 QEMU PID/SSH：VM 仍健康则只重试 VM 内恢复脚本；VM 已死则先
      停止残留 QEMU（如有）再重新启动。
 
-## 7. VM 内恢复脚本
+## 8. VM 内恢复脚本（NFS 参考实现）
 
-脚本文件为 `HorcruxSourceCode/horcrux_vm_guest_recover.sh`，由 host 通过 SSH stdin
+NFS guest 恢复脚本文件为 `HorcruxSourceCode/nfs_vm_guest_recover.sh`，由 host 通过 SSH stdin
 推送执行，不依赖 VM 上仓库中的恢复编排脚本是最新版本：
 
 ```text
 sshpass -e ssh -p <port> [安全选项] root@<host> \
-  'bash -s -- <shell-quoted arguments>' < HorcruxSourceCode/horcrux_vm_guest_recover.sh
+  'bash -s -- <shell-quoted arguments>' < HorcruxSourceCode/nfs_vm_guest_recover.sh
 ```
 
 - 参数由 host 用等价于 `shlex.quote` 的方式逐个转义后放在远程命令中，或
   通过 stdin/环境之外的等价安全方式传递；不得把未转义配置值拼进远程 shell
   命令，也不得把 SSH 密码放进命令行；
-- 只有 §6.4 判定 VM dead 并重启/确认健康后才执行；VM 正常存活期间不执行；
+- 只有 §7.4 判定 VM dead 并重启/确认健康后才执行；VM 正常存活期间不执行；
 - host 捕获脚本 stdout/stderr（可能包含 `start_nfs_server.sh`、
   `restore_nfs.sh`、`setup_nfs.py` 输出）并写入 `watchdog.log`；失败时至少
   记录输出尾部；
@@ -624,7 +745,7 @@ sshpass -e ssh -p <port> [安全选项] root@<host> \
    `/proc/$run_pid/stat` 状态字段非 `Z`）：
    - 存活：向 stdout 输出 `status=started` 和 `run_pid=<pid>`，退出 0；
    - 已退出：向 stderr 输出 `watchdog-resume.log` 最后至少 50 行并退出非零，
-     让 host 按 §6.4 重试。
+     让 host 按 §7.4 重试。
 
 恢复脚本的 stdout 状态契约：
 
@@ -636,13 +757,13 @@ status=started           # 新拉起 runner，随后输出 run_pid=<pid>
 
 退出码 0 仅表示上述三种成功状态之一；其他情况非零。
 
-恢复调用成功后，host watchdog 回到 §6.1 的 VM 存活监控，不跟踪这次
+恢复调用成功后，host watchdog 回到 §7.1 的 VM 存活监控，不跟踪这次
 resume campaign 的进度或完成状态。Campaign 内部由 runner 传入
 `--resume-feedback` 恢复累计 coverage/DAG/guidance；
 `campaign_state.json` 中已 checkpoint 的 `total_fuzz_sec` 保留，未 checkpoint
 的部分最多损失最后一个 `fuzz_checkpoint_interval_sec`（默认 10s）。
 
-## 8. 多 VM 隔离与安全规则
+## 9. 多 VM 隔离与安全规则
 
 每台 VM 独立配置、独立 watchdog 进程、独立 host 日志目录，并满足：
 
@@ -676,9 +797,9 @@ SSH 认证与安全：
 - 配置文件建议 `chmod 600`；host 侧所有 SSH/恢复子进程超时必须杀掉整个
   子进程组；
 - 认证失败/主机密钥问题在探测中会表现为 SSH 失败，达到阈值后会触发 VM
-  重启；启动 watchdog 前先按 §2.1 手工验证 SSH，凭据问题应在接入前发现。
+  重启；启动 watchdog 前先按 §3.1 手工验证 SSH，凭据问题应在接入前发现。
 
-## 9. 日志与排障
+## 10. 日志与排障
 
 Host 日志布局：
 
@@ -754,10 +875,10 @@ VM 内日志：
   `--initial-seed-source`，否则旧 run-dir 会被拒绝。
 - **锁冲突**：同一 VM 已有 watchdog 或 `--launch-vm-only` 持有
   `qemu.lock_file` 时，第二个实例拒绝启动。
-- **恢复尝试耗尽**：watchdog 非零退出并保留日志；修复原因后重新按 §5.2
+- **恢复尝试耗尽**：watchdog 非零退出并保留日志；修复原因后重新按 §6.2
   启动接管（或必要时 `--launch-vm-only`）。
 
-## 10. 已知边界
+## 11. 已知边界
 
 - SSH 探测无法区分 kernel panic/deadlock 与单纯网络故障；靠连续失败阈值
   （默认 3 次）降低误判，极端网络故障仍可能触发重启。
@@ -783,18 +904,19 @@ VM 内日志：
 - 首次用旧 `-serial stdio` 启动的 VM 没有 host 端 serial 文件；后续统一
   使用本文模板。
 - CLI 只有：
-  - `horcrux_vm_watchdog.py --config <path>`：正常监控；
-  - `horcrux_vm_watchdog.py --config <path> --launch-vm-only`：首次启动 VM。
+  - `nfs_vm_watchdog.py --config <path>`：正常监控；
+  - `nfs_vm_watchdog.py --config <path> --launch-vm-only`：首次启动 VM。
   不要求其他子命令或参数。
 
-## 11. 实现文件与测试
+## 12. 实现文件与测试
 
 实现文件：
 
 ```text
-HorcruxSourceCode/horcrux_vm_watchdog.py          # host 侧单 VM watchdog
-HorcruxSourceCode/horcrux_vm_guest_recover.sh     # 通过 SSH stdin 推送进 VM 的恢复脚本
-HorcruxSourceCode/horcrux_vm_watchdog.example.json
+HorcruxSourceCode/vm_watchdog_core.py             # 通用引擎（不包含 NFS 字段/命令）
+HorcruxSourceCode/nfs_vm_watchdog.py              # NFS backend/CLI
+HorcruxSourceCode/nfs_vm_guest_recover.sh         # NFS guest 恢复脚本（SSH stdin 推送）
+HorcruxSourceCode/nfs_vm_watchdog.example.json    # NFS 示例配置
 HorcruxSourceCode/restore/start_nfs_server.sh
 HorcruxSourceCode/restore/init_glusterfs_volume.sh
 ```
@@ -802,7 +924,8 @@ HorcruxSourceCode/restore/init_glusterfs_volume.sh
 配套测试：
 
 ```text
-HorcruxSourceCode/test_vm_watchdog.py    # host watchdog 配置/状态机/SSH/启动/停止
+HorcruxSourceCode/test_vm_watchdog_core.py        # 通用引擎 + 最小 fake invocation 测试
+HorcruxSourceCode/test_nfs_vm_watchdog.py         # NFS 配置/参数/CLI 测试
 HorcruxSourceCode/test_restore_helpers.py
   # 启动脚本与 guest recovery 脚本测试（需 POSIX bash/flock，在非 POSIX 主机跳过）
 ```

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pushed over SSH stdin by horcrux_vm_watchdog.py after a VM crash recovery
+# Pushed over SSH stdin by nfs_vm_watchdog.py after a VM crash recovery
 # restart.  It is idempotent and never runs during normal VM monitoring.
 #
 # Arguments (21 positional args, all required):

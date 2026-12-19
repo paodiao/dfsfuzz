@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RESTORE_DIR = os.path.join(HERE, "restore")
 START_NFS = os.path.join(RESTORE_DIR, "start_nfs_server.sh")
 INIT_GLUSTER = os.path.join(RESTORE_DIR, "init_glusterfs_volume.sh")
-GUEST_RECOVER = os.path.join(HERE, "horcrux_vm_guest_recover.sh")
+GUEST_RECOVER = os.path.join(HERE, "nfs_vm_guest_recover.sh")
 BASH = shutil.which("bash")
 REAL_CAT = shutil.which("cat") or "/bin/cat"
 
