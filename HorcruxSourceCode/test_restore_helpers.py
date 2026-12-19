@@ -54,7 +54,8 @@ class ShellTestBase(unittest.TestCase):
         for key in list(env):
             if key.startswith("HORCRUX_") or key in (
                 "NFSD_THREADS", "EXPORT_ROOT", "VOLUME", "BRICK_ROOT",
-                "BRICK_HOST", "FAKE_SLEEP_SEC",
+                "BRICK_HOST", "FAKE_SLEEP_SEC", "NFS_SERVER",
+                "NFS_EXPORT_TOP", "NFS_BASELINE", "TOP_GUARD_MARKER",
             ):
                 env.pop(key, None)
         env["PATH"] = self.bin + os.pathsep + env.get("PATH", "")
@@ -563,18 +564,20 @@ exec %s "$@"
 
     def _write_restore_conf(self, path, *, server="local",
                             export_top=None, baseline=None,
-                            marker="test_dfs_fuzzer"):
-        content = (
-            'NFS_SERVER="%s"\n'
-            'NFS_EXPORT_TOP="%s"\n'
-            'NFS_BASELINE="%s"\n'
-            'TOP_GUARD_MARKER="%s"\n'
-        ) % (
-            server,
-            self.export_top if export_top is None else export_top,
-            self.baseline if baseline is None else baseline,
-            marker,
+                            marker="test_dfs_fuzzer", omit=()):
+        values = (
+            ("NFS_SERVER", server),
+            ("NFS_EXPORT_TOP",
+             self.export_top if export_top is None else export_top),
+            ("NFS_BASELINE",
+             self.baseline if baseline is None else baseline),
+            ("TOP_GUARD_MARKER", marker),
         )
+        content = ""
+        for key, value in values:
+            if key in omit:
+                continue
+            content += '%s="%s"\n' % (key, value)
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
 
@@ -990,6 +993,32 @@ if os.path.exists(os.path.join(os.environ["STATE"], "fail_setup")):
                 self.assertIn("restore config", result.stderr)
                 self.assertEqual(self.read_state("start_nfs.log"), "")
         self._write_restore_conf(self.restore_conf)
+
+    def test_restore_conf_requires_explicit_fields(self):
+        for field in ("NFS_SERVER", "NFS_EXPORT_TOP", "NFS_BASELINE",
+                      "TOP_GUARD_MARKER"):
+            with self.subTest(field=field):
+                self._write_restore_conf(self.restore_conf, omit=(field,))
+                result = self._run_recover()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing required %s" % field, result.stderr)
+                self.assertIn("restore config", result.stderr)
+                self.assertEqual(self.read_state("start_nfs.log"), "")
+                self.assertEqual(self.read_state("restore.log"), "")
+        self._write_restore_conf(self.restore_conf)
+
+    def test_restore_conf_does_not_accept_env_substitution(self):
+        self._write_restore_conf(self.restore_conf, omit=("NFS_SERVER",))
+        result = self._run_recover(env_extra={
+            "NFS_SERVER": "local",
+            "NFS_EXPORT_TOP": self.export_top,
+            "NFS_BASELINE": self.baseline,
+            "TOP_GUARD_MARKER": "test_dfs_fuzzer",
+        })
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing required NFS_SERVER", result.stderr)
+        self.assertEqual(self.read_state("start_nfs.log"), "")
+        self.assertEqual(self.read_state("restore.log"), "")
 
     def test_custom_restore_conf_from_fuzzer_config_is_used(self):
         custom = os.path.join(self.root, "custom-restore.conf")

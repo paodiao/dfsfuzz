@@ -316,6 +316,11 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(w.ConfigError):
             w.parse_common_config(payload)
 
+        payload = _example_payload()
+        payload["qemu"]["launch_argv"].extend(["-chardev=stdio,id=foo"])
+        with self.assertRaises(w.ConfigError):
+            w.parse_common_config(payload)
+
     def test_validate_recovery_invocation(self):
         with tempfile.TemporaryDirectory() as temp:
             script = os.path.join(temp, "recover.sh")
@@ -1264,6 +1269,34 @@ class CliAndLaunchTests(unittest.TestCase):
                 text = handle.read()
             self.assertIn(
                 "fatal exit: FatalIsolationError: multiple qemu", text)
+
+    def test_run_watchdog_logs_startup_lock_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = _config_with_temp_paths(_example_config(), temp)
+            script = os.path.join(temp, "recover.sh")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/bash\nexit 0\n")
+            with mock.patch.object(w, "validate_environment"), \
+                    mock.patch.object(w, "FileLock") as lock_cls:
+                lock_cls.return_value.acquire.side_effect = OSError("disk full")
+                with self.assertRaises(OSError):
+                    w.run_watchdog(config, w.RecoveryInvocation(script, ()))
+            log_path = os.path.join(config.host_log_dir, "watchdog.log")
+            with open(log_path, "r", encoding="utf-8") as handle:
+                self.assertIn("startup lock failed: disk full", handle.read())
+
+    def test_launch_only_logs_startup_lock_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = _config_with_temp_paths(_example_config(), temp)
+            with mock.patch.object(w, "validate_environment"), \
+                    mock.patch.object(w, "FileLock") as lock_cls:
+                lock_cls.return_value.acquire.side_effect = OSError("disk full")
+                with self.assertRaises(OSError):
+                    w.run_launch_vm_only(config)
+                lock_cls.return_value.release.assert_not_called()
+            log_path = os.path.join(config.host_log_dir, "watchdog.log")
+            with open(log_path, "r", encoding="utf-8") as handle:
+                self.assertIn("startup lock failed: disk full", handle.read())
 
     def test_launch_only_interrupt_records_running_vm(self):
         with tempfile.TemporaryDirectory() as temp:

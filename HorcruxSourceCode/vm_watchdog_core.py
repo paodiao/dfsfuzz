@@ -285,6 +285,9 @@ def _parse_launch_argv(value: Any) -> Tuple[str, ...]:
         if token == "-chardev" and index + 1 < len(argv) and \
                 argv[index + 1].split(",", 1)[0].strip() == "stdio":
             raise ConfigError("qemu.launch_argv must not use a stdio chardev")
+        if token.startswith("-chardev=") and \
+                token.split("=", 1)[1].split(",", 1)[0].strip() == "stdio":
+            raise ConfigError("qemu.launch_argv must not use a stdio chardev")
     return argv
 
 
@@ -1453,7 +1456,11 @@ def run_launch_vm_only(config: VmWatchdogConfig) -> int:
     validate_environment(config)
     log = EventLog(os.path.join(config.host_log_dir, "watchdog.log"))
     lock = FileLock(config.qemu.lock_file)
-    lock.acquire()
+    try:
+        lock.acquire()
+    except (WatchdogError, OSError) as exc:
+        log("startup lock failed: %s" % exc)
+        raise
     try:
         watchdog = Watchdog(config, log=log)
         pids = watchdog.discover_qemu_pids()
@@ -1505,7 +1512,7 @@ def run_watchdog(config: VmWatchdogConfig,
     lock = FileLock(config.qemu.lock_file)
     try:
         lock.acquire()
-    except WatchdogError as exc:
+    except (WatchdogError, OSError) as exc:
         log("startup lock failed: %s" % exc)
         raise
     previous_signals = _install_signal_handlers()

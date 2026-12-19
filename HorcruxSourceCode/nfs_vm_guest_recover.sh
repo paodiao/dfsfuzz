@@ -254,11 +254,22 @@ fi
 [[ -n "$restore_conf" ]] || die "cannot determine restore config path"
 [[ -f "$restore_conf" ]] || die "restore config not found: $restore_conf"
 
-# 5. Verify restore.conf belongs to this watchdog's NFS topology before any
-#    destructive restore/remount.
-conf_dump="$(bash -c 'set -euo pipefail; source "$1"; printf "%s\t%s\t%s\t%s" "${NFS_SERVER:-}" "${NFS_EXPORT_TOP:-}" "${NFS_BASELINE:-}" "${TOP_GUARD_MARKER:-}"' \
-  _ "$restore_conf" 9>&-)" || die "cannot load restore config: $restore_conf"
-IFS=$'\t' read -r conf_server conf_export conf_baseline conf_marker <<< "$conf_dump"
+# 5. Verify restore.conf explicitly defines this watchdog's NFS topology
+#    before any destructive restore/remount.  Inherited environment values
+#    and restore_nfs.sh defaults must not fill in missing keys.
+conf_dump="$(bash -c '
+set -euo pipefail
+unset NFS_SERVER NFS_EXPORT_TOP NFS_BASELINE TOP_GUARD_MARKER
+source "$1"
+for key in NFS_SERVER NFS_EXPORT_TOP NFS_BASELINE TOP_GUARD_MARKER; do
+  if [[ ! -v "$key" ]]; then
+    printf "restore config missing required %s: %s\n" "$key" "$1" >&2
+    exit 2
+  fi
+done
+printf "%s\x1f%s\x1f%s\x1f%s" "${NFS_SERVER:-}" "${NFS_EXPORT_TOP:-}" "${NFS_BASELINE:-}" "${TOP_GUARD_MARKER:-}"
+' _ "$restore_conf" 9>&-)" || die "cannot load restore config: $restore_conf"
+IFS=$'\x1f' read -r conf_server conf_export conf_baseline conf_marker <<< "$conf_dump"
 [[ "$conf_server" == "local" ]] || \
   die "restore config NFS_SERVER must be 'local' (got '${conf_server}')"
 canon_export_top="$(realpath -e -- "$export_top" 2>/dev/null || true)"

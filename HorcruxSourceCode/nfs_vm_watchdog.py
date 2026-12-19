@@ -19,8 +19,6 @@ import posixpath
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple
 
-from config import parse_duration
-
 import vm_watchdog_core as core
 
 
@@ -77,13 +75,24 @@ def _three_distinct_paths(value: Any, field: str) -> Tuple[str, str, str]:
     return items  # type: ignore[return-value]
 
 
-def _duration_field(value: Any, field: str, *, allow_zero: bool = False) -> int:
-    text = core.plain_string(value, field)
+def _parse_duration_seconds(text: str, field: str) -> int:
     try:
-        seconds = parse_duration(text)
+        from config import parse_duration
+    except ImportError as exc:
+        raise core.ConfigError(
+            "%s: cannot import config.parse_duration; keep "
+            "HorcruxSourceCode/config.py alongside nfs_vm_watchdog.py: %s" %
+            (field, exc)) from exc
+    try:
+        return parse_duration(text)
     except (argparse.ArgumentTypeError, OverflowError, ValueError,
             TypeError) as exc:
         raise core.ConfigError("%s: %s" % (field, exc)) from exc
+
+
+def _duration_field(value: Any, field: str, *, allow_zero: bool = False) -> int:
+    text = core.plain_string(value, field)
+    seconds = _parse_duration_seconds(text, field)
     if seconds < 0:
         raise core.ConfigError("%s must be >= 0" % field)
     if seconds == 0 and not allow_zero:

@@ -453,6 +453,16 @@ def _monitor_nfs_fuzzer(proc: subprocess.Popen,
             time.sleep(max(0.0, min(interval, remaining)))
 
 
+def _duration_arg(value: str, *, allow_zero: bool = False) -> int:
+    try:
+        return common._duration(value, allow_zero=allow_zero)
+    except argparse.ArgumentTypeError:
+        raise
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise argparse.ArgumentTypeError(
+            "invalid duration: %r" % value) from exc
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", required=True)
@@ -461,12 +471,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         metavar=("A", "B", "C"))
     parser.add_argument("--top-marker", default="test_dfs_fuzzer")
     parser.add_argument("--fuzzer-config", required=True)
-    parser.add_argument("--segment-sec", type=common._duration,
+    parser.add_argument("--segment-sec", type=_duration_arg,
                         default=DEFAULT_SEGMENT_SEC)
     parser.add_argument("--total-sec", type=lambda value:
-                        common._duration(value, allow_zero=True), default=0)
+                        _duration_arg(value, allow_zero=True), default=0)
     parser.add_argument("--total-fuzz-sec", type=lambda value:
-                        common._duration(value, allow_zero=True), default=None,
+                        _duration_arg(value, allow_zero=True), default=None,
                         help="cumulative fuzzing budget; omitted keeps state; "
                              "0 clears it")
     parser.add_argument("--hard-mount-age-sec", type=float,

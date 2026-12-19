@@ -1,8 +1,10 @@
+import io
 import json
 import os
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr
 from types import SimpleNamespace
 from unittest import mock
 
@@ -79,14 +81,29 @@ class NfsConfigTest(unittest.TestCase):
     def test_parse_rejects_bad_checkpoint_interval(self):
         for value in ("-1", "nan", "inf"):
             with self.subTest(value=value):
-                with self.assertRaises(SystemExit):
-                    campaign._parse_args([
-                        "--run-dir", os.getcwd(),
-                        "--mounts", "/a", "/b", "/c",
-                        "--fuzzer-config", __file__,
-                        "--setup-path", __file__,
-                        "--fuzz-checkpoint-interval-sec", value,
-                    ])
+                with io.StringIO() as stderr, redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        campaign._parse_args([
+                            "--run-dir", os.getcwd(),
+                            "--mounts", "/a", "/b", "/c",
+                            "--fuzzer-config", __file__,
+                            "--setup-path", __file__,
+                            "--fuzz-checkpoint-interval-sec", value,
+                        ])
+
+    def test_parse_rejects_overflowing_durations(self):
+        for option in ("--segment-sec", "--total-sec", "--total-fuzz-sec"):
+            for value in ("1e400h", "infh", "nan"):
+                with self.subTest(option=option, value=value):
+                    with io.StringIO() as stderr, redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            campaign._parse_args([
+                                "--run-dir", os.getcwd(),
+                                "--mounts", "/a", "/b", "/c",
+                                "--fuzzer-config", __file__,
+                                "--setup-path", __file__,
+                                option, value,
+                            ])
 
 
 class NfsRecoveryTest(unittest.TestCase):

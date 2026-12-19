@@ -54,6 +54,7 @@
 ```text
 HorcruxSourceCode/vm_watchdog_core.py             # 通用 VM watchdog 引擎，不含 DFS 专用字段/命令
 HorcruxSourceCode/nfs_vm_watchdog.py              # NFS backend + CLI（当前参考实现）
+HorcruxSourceCode/config.py                       # 共用时长解析依赖（config.parse_duration）
 HorcruxSourceCode/nfs_vm_guest_recover.sh         # NFS guest 恢复脚本（SSH stdin 推送）
 HorcruxSourceCode/nfs_vm_watchdog.example.json    # NFS 示例配置
 ```
@@ -175,6 +176,9 @@ main(argv=None) -> int
 
 - Ubuntu host，root 权限运行（QEMU 需要 KVM/bridge/tap 权限）；
 - Python 3（只用标准库和 Linux `/proc`、`fcntl.flock`）；
+- host 端 `HorcruxSourceCode/config.py` 必须与 `nfs_vm_watchdog.py` 同目录：
+  watchdog 在解析时长字段时延迟导入 `config.parse_duration`；缺失会报配置错误
+  （`HorcruxSourceCode` 完整仓库路径直接运行 watchdog 即可满足）；
 - 启动时检查所需工具：
   - 配置中 QEMU 可执行文件可解析并可执行；
   - `ssh` 可用；
@@ -200,6 +204,7 @@ main(argv=None) -> int
 
 ```text
 /home/HorcruxSourceCode/run_nfs_campaign.py
+/home/HorcruxSourceCode/config.py                # runner / NFS backend 共用 parse_duration
 /home/HorcruxSourceCode/dfsFuzzer.py              # 由 fuzzer config 引用
 /home/HorcruxSourceCode/restore/start_nfs_server.sh  # 配套脚本，见下
 /home/HorcruxSourceCode/restore/restore_nfs.sh
@@ -209,7 +214,10 @@ main(argv=None) -> int
 
 要求：
 
-- `/home/HorcruxSourceCode` 中上述 runner/restore 脚本存在并可执行；
+- `/home/HorcruxSourceCode` 中上述 runner/restore/配置文件存在；guest
+  preflight 会导入 `run_nfs_campaign.py` 及其依赖（`config.py`、
+  `campaign_common.py`、`restore/setup_nfs.py`），因此 VM 内应是完整仓库，
+  而不是只复制几个脚本；
 - `restore/start_nfs_server.sh` 已实现并必须存在于 VM 的该路径；它必须
   幂等，绝不执行 `systemctl restart nfs-kernel-server`；
 - `/root/nfs_campaign1.fuzzer.json`（或 watchdog 配置指定的 `fuzzer_config`）
@@ -248,7 +256,10 @@ main(argv=None) -> int
   即 `NFS_EXPORT_TOP` = `campaign.export_top`，`NFS_BASELINE` =
   `campaign.baseline`，`TOP_GUARD_MARKER` = `campaign.top_marker`；
   `campaign.export_top` 的父目录即 NFS 服务器导出根目录（恢复脚本按此传入
-  `EXPORT_ROOT`）；
+  `EXPORT_ROOT`）。四个键必须全部在 `restore.conf` 中**显式定义且非空**：
+  guest watchdog 恢复会先清空继承的 `NFS_SERVER`/`NFS_EXPORT_TOP`/
+  `NFS_BASELINE`/`TOP_GUARD_MARKER` 环境变量，再检查四个键均由文件定义；
+  不依赖 `restore_nfs.sh` 的默认值，也不接受环境变量替代；
 - NFS 首次环境已按 `NFS_CAMPAIGN.md` 准备；
 - `sshd` 已运行，允许 root 登录；使用密码认证时允许 root 密码认证，
   使用 key 认证时 host 已有对应私钥/agent；
@@ -294,7 +305,8 @@ qemu-system-x86_64
   ```
 - `launch_argv` 中 `{image}` 必须是独立的 argv 元素且恰好出现一次；
   `{serial_log}` 必须用于唯一的 `-serial file:{serial_log}` 参数（禁止额外
-  `-serial`/`-serial=...`、`-serial stdio`、`mon:stdio`、stdio chardev），
+  `-serial`/`-serial=...`、`-serial stdio`、`mon:stdio`、stdio chardev（含
+  `-chardev=stdio,...`）），
   并禁止 `-snapshot`；`launch_argv[0]` 为绝对路径或相对路径时相对
   `qemu.workdir` 解析（裸命令名经 `PATH` 解析），与启动时 `cwd=workdir` 一致；
 - 启动新 QEMU 前再次扫描 `/proc`：若已有任何匹配 PID 则拒绝启动（多个直接
@@ -404,7 +416,8 @@ qemu-system-x86_64
 - `qemu.image`：规范化绝对路径且必须是已存在普通文件；每台 VM 唯一；
 - `qemu.pid_file`、`qemu.lock_file`：规范化绝对路径且必须互不相同；所在父目录自动创建；
 - `qemu.launch_argv`：非空字符串数组；第一个元素是可解析的 QEMU 可执行
-  文件；必须满足 §4 的占位符/唯一 `-serial file:`/禁止 `-snapshot`/stdio 规则；
+  文件；必须满足 §4 的占位符/唯一 `-serial file:`/禁止 `-snapshot`/stdio 规则
+  （stdio 规则覆盖 `-chardev stdio,...` 与 `-chardev=stdio,...`）；
 - `ssh.host`：非空字符串；`ssh.port`：1..65535 的整数；`ssh.user`
   必须为 `"root"`；
 - `ssh.password`：可选字符串；非空时启用 `sshpass -e`，缺失、`null` 或
@@ -726,10 +739,12 @@ sshpass -e ssh -p <port> [安全选项] root@<host> \
      `_load_fuzzer_config` 校验最终参数和 fuzzer config；fuzzer config 必须
      含非空 `--restore-cmd`；
    - 从 fuzzer config 解析 `--restore-conf`（缺省
-     `<repo>/restore/restore.conf`），source 校验其值：
-     `NFS_SERVER=local`、`NFS_EXPORT_TOP` 与 `export_top` 指向同一目录、
-     `NFS_BASELINE` 与 `baseline` 指向同一目录、`TOP_GUARD_MARKER` 等于
-     `top_marker`；不一致则在任何破坏性操作前失败；
+     `<repo>/restore/restore.conf`）；清空继承的 `NFS_SERVER`/
+     `NFS_EXPORT_TOP`/`NFS_BASELINE`/`TOP_GUARD_MARKER` 后，要求四个键均由
+     `restore.conf` 显式定义（缺失或空值即失败，不依赖 `restore_nfs.sh`
+     默认值），再校验：`NFS_SERVER=local`、`NFS_EXPORT_TOP` 与 `export_top`
+     指向同一目录、`NFS_BASELINE` 与 `baseline` 指向同一目录、
+     `TOP_GUARD_MARKER` 等于 `top_marker`；不一致则在任何破坏性操作前失败；
    - 直接 restore 使用与 runner 相同的 `HORCRUX_RESTORE_CONF`（来自
      fuzzer config 的 `--restore-conf`）；
 4. 调用幂等 NFS 启动脚本（`start_nfs_server.sh` 必须存在于 VM 的该路径）：
@@ -969,6 +984,7 @@ VM 内日志：
 ```text
 HorcruxSourceCode/vm_watchdog_core.py             # 通用引擎（不包含 NFS 字段/命令）
 HorcruxSourceCode/nfs_vm_watchdog.py              # NFS backend/CLI
+HorcruxSourceCode/config.py                       # host/VM 共用 parse_duration 依赖
 HorcruxSourceCode/nfs_vm_guest_recover.sh         # NFS guest 恢复脚本（SSH stdin 推送）
 HorcruxSourceCode/nfs_vm_watchdog.example.json    # NFS 示例配置
 HorcruxSourceCode/restore/start_nfs_server.sh

@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from unittest import mock
 
 import nfs_vm_watchdog as nfs
 import vm_watchdog_core as core
@@ -121,6 +122,13 @@ class NfsConfigTests(unittest.TestCase):
         config = nfs.parse_nfs_config_payload(payload)
         self.assertEqual(config.campaign.total_fuzz_sec, "0")
         self.assertEqual(config.campaign.hard_mount_age_sec, 0.0)
+
+    def test_duration_import_failure_is_config_error(self):
+        with mock.patch("builtins.__import__",
+                        side_effect=ImportError("missing config")):
+            with self.assertRaises(core.ConfigError) as caught:
+                nfs._duration_field("10m", "campaign.segment_sec")
+        self.assertIn("config.py", str(caught.exception))
 
     def test_load_nfs_config_file_and_bad_json(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -22,6 +22,13 @@ Current baseline is `/home/baseline/nfs`; `run_nfs_campaign.py`'s
 watchdog guest recovery script validates these values before starting NFS or
 running restore/remount.
 
+All four keys above (`NFS_SERVER`, `NFS_EXPORT_TOP`, `NFS_BASELINE`,
+`TOP_GUARD_MARKER`) must be explicitly present and non-empty in
+`restore.conf`.  The guest recovery validation clears inherited environment
+variables with those names and requires each key to be defined by the file;
+it does not rely on `restore_nfs.sh` defaults or accept environment-variable
+substitution.
+
 Manual mount preparation and the historical 48h standalone run are in
 [`../RUN_NFS_48H.md`](../RUN_NFS_48H.md).  The GlusterFS segmented campaign is
 in [`GLUSTERFS_CAMPAIGN.md`](GLUSTERFS_CAMPAIGN.md).
