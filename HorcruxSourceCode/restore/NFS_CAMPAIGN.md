@@ -89,9 +89,16 @@ The 6/7 minute values are per-round protection; the 10-minute value is the
 normal segment length.  The segment hard watchdog only fires if the whole
 segment is stuck.  If the VM repeatedly dies before 10 minutes, shorten
 `--segment-sec` and `--hard-mount-age-sec` together (keep hard age at
-segment + 120s), while keeping stall above operation-timeout.  A segment
-that dies before completion does not advance `total_fuzz_sec`; inspect
-`campaign_state.json` after a reboot and keep the same run-dir/feedback-dir.
+segment + 120s), while keeping stall above operation-timeout.
+
+While a segment is running, the campaign monitor writes a provisional
+`total_fuzz_sec` checkpoint every `--fuzz-checkpoint-interval-sec` (default
+`10s`; `0` disables) using the fuzzer's `fuzzer_started.json` `started_at`
+timestamp.  A VM crash therefore loses at most the last checkpoint interval,
+not the entire segment.  A normal segment completion reconciles the state
+with the fuzzer summary elapsed time without double-counting.  After a
+reboot, inspect `campaign_state.json`, restore/remount if needed, and resume
+with the same run-dir/feedback-dir; the checkpointed total continues.
 
 ## Normal segment vs recovery
 
@@ -248,6 +255,7 @@ sudo python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
   --total-fuzz-sec 72h \
   --hard-mount-age-sec 720 \
   --stall-timeout-sec 420 \
+  --fuzz-checkpoint-interval-sec 10 \
   --initial-setup \
   --initial-seed-source /home/HorcruxSourceCode/shared
 ```
@@ -277,7 +285,8 @@ sudo python3 /home/HorcruxSourceCode/run_nfs_campaign.py \
   --segment-sec 10m \
   --total-fuzz-sec 72h \
   --hard-mount-age-sec 720 \
-  --stall-timeout-sec 420
+  --stall-timeout-sec 420 \
+  --fuzz-checkpoint-interval-sec 10
 ```
 
 If `campaign/recovery_pending.json` exists, recovery runs before the target
@@ -296,7 +305,7 @@ loop:
   target/wall check
   normal prepare: health check; unhealthy -> soft remount -> if still bad, recovery
   launch fuzzer (operation-timeout 360s)
-  monitor: mountinfo/nfsd health + consistency.csv stall (420s) + hard age (720s)
+  monitor: mountinfo/nfsd health + consistency.csv stall (420s) + hard age (720s) + checkpoint state every 10s
   stop fuzzer
   read summary/guidance/pending/collector counters
   decide normal / soft mount failure / recovery / stop
@@ -330,6 +339,8 @@ Exit codes:
 - six-minute/510s FUSE logic does **not** apply to NFS;
 - NFS segment: 10m, hard watchdog 12min, stall watchdog 7min;
 - per-round fuzzer execution timeout: 6min;
+- provisional `total_fuzz_sec` checkpoint: every 10s
+  (`--fuzz-checkpoint-interval-sec 0` disables);
 - setup defaults: mount/umount 30s, verify 15s, seed rsync 90s, outer
   setup watchdog 540s;
 - normal segments do not remount clients;

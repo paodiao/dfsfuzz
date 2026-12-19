@@ -3,8 +3,8 @@
 
 Unlike GlusterFS, NFSv4 clients are kernel mounts and do not have the 600s
 FUSE/ASan idle-worker problem.  A segment is therefore a checkpoint/recovery
-unit, not a mount-generation workaround.  Normal 1-hour segments reuse the
-existing clients; only mount failures or recovery remount them.
+unit, not a mount-generation workaround.  Normal segments reuse the existing
+clients; only mount failures or recovery remount them.
 
 The runner deliberately uses ``restore_nfs.sh`` for server-side tree restore
 and ``restore/setup_nfs.py`` for client health/remount.  It never restarts
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -43,6 +44,7 @@ RESERVED_FUZZER_OPTIONS = {
 DEFAULT_SEGMENT_SEC = 3600
 DEFAULT_HARD_AGE_SEC = 3720.0
 DEFAULT_STALL_SEC = 420.0
+DEFAULT_FUZZ_CHECKPOINT_INTERVAL_SEC = 10.0
 
 
 def _load_fuzzer_config(path: str) -> dict:
@@ -311,23 +313,81 @@ def _file_signature(path: str):
         return None
 
 
+def _read_fuzzer_started_at(run_dir: str) -> float | None:
+    path = common._started_marker_path(run_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("started_at")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _fsync_directory(path: str) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _write_fuzz_checkpoint(args: argparse.Namespace, state: dict,
+                           base_total: float, base_invocation: float,
+                           elapsed: float) -> None:
+    elapsed = max(0.0, float(elapsed))
+    if not math.isfinite(elapsed):
+        raise ValueError("non-finite checkpoint elapsed")
+    hard_age = float(args.hard_mount_age_sec or 0.0)
+    if hard_age > 0:
+        elapsed = min(elapsed, hard_age)
+    state["total_fuzz_sec"] = base_total + elapsed
+    state["last_invocation_fuzz_sec"] = base_invocation + elapsed
+    state["last_segment_elapsed_sec"] = elapsed
+    common._write_campaign_state(args.run_dir, state)
+    _fsync_directory(common._campaign_dir(args.run_dir))
+
+
 def _monitor_nfs_fuzzer(proc: subprocess.Popen,
                         args: argparse.Namespace,
-                        mount_start: float) -> str:
-    """Watch a 1h NFS segment without blocking on the NFS mount.
+                        mount_start: float, *,
+                        state: dict | None = None,
+                        base_total: float = 0.0,
+                        base_invocation: float = 0.0) -> str:
+    """Watch an NFS segment without blocking on the NFS mount.
 
     Three timeouts are layered:
       - operation timeout inside the fuzzer (single round client execution);
       - stall watchdog on consistency.csv (oracle/restore/startup hang);
       - segment hard age (last-resort segment watchdog).
+
+    When ``state`` is given, progress is checkpointed periodically while the
+    fuzzer is running so a VM crash only loses the last checkpoint interval.
     """
     deadline = (mount_start + args.hard_mount_age_sec
                 if args.hard_mount_age_sec > 0 else None)
     interval = max(0.2, float(args.health_interval_sec))
     progress_path = os.path.join(args.run_dir, "consistency.csv")
+    checkpoint_interval = float(
+        getattr(args, "fuzz_checkpoint_interval_sec", 0.0) or 0.0)
+    checkpointing = state is not None and checkpoint_interval > 0
     started = False
     last_progress = None
     last_signature = None
+    started_at = None
+    next_checkpoint = None
+    checkpoint_warned = False
     while True:
         if proc.poll() is not None:
             return "exited"
@@ -339,10 +399,18 @@ def _monitor_nfs_fuzzer(proc: subprocess.Popen,
                 started = True
                 last_progress = now
                 last_signature = _file_signature(progress_path)
+                if checkpointing:
+                    started_at = _read_fuzzer_started_at(args.run_dir)
+                    if started_at is not None:
+                        next_checkpoint = now + checkpoint_interval
             elif args.stall_timeout_sec > 0 and \
                     now - mount_start >= args.stall_timeout_sec:
                 return "stalled"
         else:
+            if checkpointing and started_at is None:
+                started_at = _read_fuzzer_started_at(args.run_dir)
+                if started_at is not None:
+                    next_checkpoint = now + checkpoint_interval
             signature = _file_signature(progress_path)
             if signature != last_signature:
                 last_signature = signature
@@ -358,6 +426,17 @@ def _monitor_nfs_fuzzer(proc: subprocess.Popen,
             return "hard_timeout"
         if not healthy:
             return "unhealthy"
+        if checkpointing and started_at is not None and \
+                next_checkpoint is not None and now >= next_checkpoint:
+            try:
+                _write_fuzz_checkpoint(
+                    args, state, base_total, base_invocation,
+                    time.time() - started_at)
+            except Exception as exc:
+                if not checkpoint_warned:
+                    checkpoint_warned = True
+                    log("warning: fuzz checkpoint write failed: %s" % exc)
+            next_checkpoint = now + checkpoint_interval
         remaining = (deadline - now) if deadline is not None else interval
         if remaining <= common.HEALTH_PROBE_RESERVE_SEC:
             time.sleep(max(0.0, min(interval, remaining)))
@@ -388,6 +467,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         default=DEFAULT_STALL_SEC,
                         help="no new consistency.csv round; 0 disables")
     parser.add_argument("--health-interval-sec", type=float, default=5.0)
+    parser.add_argument(
+        "--fuzz-checkpoint-interval-sec", type=float,
+        default=DEFAULT_FUZZ_CHECKPOINT_INTERVAL_SEC,
+        help="checkpoint provisional total_fuzz_sec while fuzzing; "
+             "0 disables")
     parser.add_argument("--setup-path", default="")
     parser.add_argument("--setup-server-ips", nargs=3,
                         default=list(nfs_setup.DEFAULT_SERVER_IPS),
@@ -448,6 +532,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--stall-timeout-sec must be >= 0")
     if args.health_interval_sec <= 0:
         parser.error("--health-interval-sec must be positive")
+    if not math.isfinite(args.fuzz_checkpoint_interval_sec) or \
+            args.fuzz_checkpoint_interval_sec < 0:
+        parser.error("--fuzz-checkpoint-interval-sec must be finite and >= 0")
     if args.max_remount_failures < 0:
         parser.error("--max-remount-failures must be >= 0")
     if args.max_recovery_failures < 0:
@@ -678,6 +765,10 @@ def main(argv: list[str] | None = None) -> int:
                 campaign_dir, "segment-%06d.fuzzer.log" % segment)
             proc = None
             outcome = ""
+            base_total_fuzz_sec = float(
+                state.get("total_fuzz_sec", 0) or 0)
+            base_invocation_fuzz_sec = float(
+                state.get("last_invocation_fuzz_sec", 0) or 0)
             try:
                 with open(segment_log, "ab", buffering=0) as log_handle:
                     log_handle.write(("\n+ %s\n" % " ".join(
@@ -685,7 +776,10 @@ def main(argv: list[str] | None = None) -> int:
                     proc = subprocess.Popen(
                         command, stdout=log_handle, stderr=subprocess.STDOUT,
                         stdin=subprocess.DEVNULL, start_new_session=True)
-                outcome = _monitor_nfs_fuzzer(proc, args, mount_start)
+                outcome = _monitor_nfs_fuzzer(
+                    proc, args, mount_start, state=state,
+                    base_total=base_total_fuzz_sec,
+                    base_invocation=base_invocation_fuzz_sec)
             finally:
                 if proc is not None:
                     mount_age = time.monotonic() - mount_start
@@ -721,11 +815,17 @@ def main(argv: list[str] | None = None) -> int:
                 wall_sec=time.time() - mount_wall_start,
                 segment_sec=args.segment_sec,
                 hard_age_sec=args.hard_mount_age_sec or args.segment_sec)
+            try:
+                checkpoint_elapsed = max(
+                    0.0, float(state.get("last_segment_elapsed_sec", 0) or 0))
+            except (TypeError, ValueError):
+                checkpoint_elapsed = 0.0
             elapsed = elapsed_raw if startup_allowed else 0.0
-            state["total_fuzz_sec"] = float(
-                state.get("total_fuzz_sec", 0) or 0) + elapsed
-            state["last_invocation_fuzz_sec"] = float(
-                state.get("last_invocation_fuzz_sec", 0) or 0) + elapsed
+            if startup_allowed:
+                elapsed = max(elapsed, checkpoint_elapsed)
+            state["total_fuzz_sec"] = base_total_fuzz_sec + elapsed
+            state["last_invocation_fuzz_sec"] = (
+                base_invocation_fuzz_sec + elapsed)
             state["last_segment_elapsed_sec"] = elapsed
             state["last_segment_stopped_at"] = time.time()
             target = float(state.get("target_fuzz_sec", 0) or 0)
@@ -749,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
                 outcome=outcome, returncode=proc.returncode,
                 segment_sec=args.segment_sec)
             common._update_progress_baselines(state, summary)
+            common._write_campaign_state(args.run_dir, state)
             collector_failures = _collector_failures(summary)
             record = {
                 "segment": segment,

@@ -341,9 +341,10 @@ EIFuzz-original library is rejected without changing the running setup.
 ## NFS
 
 For the 72h segmented campaign (10m segments, 12min hard watchdog, 6min
-round execution timeout, 7min stall watchdog, recovery remount,
-state/pending) see [`NFS_CAMPAIGN.md`](NFS_CAMPAIGN.md).  The standalone 48h
-run is documented in [`../RUN_NFS_48H.md`](../RUN_NFS_48H.md).
+round execution timeout, 7min stall watchdog, 10s state checkpoint,
+recovery remount, state/pending) see [`NFS_CAMPAIGN.md`](NFS_CAMPAIGN.md).
+The standalone 48h run is documented in
+[`../RUN_NFS_48H.md`](../RUN_NFS_48H.md).
 
 `restore_nfs.sh` restores the **server-side export directory**:
 

@@ -30,6 +30,7 @@ def _args(temp, **overrides):
         hard_mount_age_sec=3720.0,
         stall_timeout_sec=420.0,
         health_interval_sec=5.0,
+        fuzz_checkpoint_interval_sec=10.0,
         allow_lazy_umount=False,
     )
     values.update(overrides)
@@ -71,6 +72,19 @@ class NfsConfigTest(unittest.TestCase):
         self.assertEqual(args.setup_timeout_sec, 540.0)
         self.assertEqual(args.setup_mount_opts,
                          "vers=4.2,timeo=1,retrans=1,soft")
+        self.assertEqual(args.fuzz_checkpoint_interval_sec, 10.0)
+
+    def test_parse_rejects_bad_checkpoint_interval(self):
+        for value in ("-1", "nan", "inf"):
+            with self.subTest(value=value):
+                with self.assertRaises(SystemExit):
+                    campaign._parse_args([
+                        "--run-dir", os.getcwd(),
+                        "--mounts", "/a", "/b", "/c",
+                        "--fuzzer-config", __file__,
+                        "--setup-path", __file__,
+                        "--fuzz-checkpoint-interval-sec", value,
+                    ])
 
 
 class NfsRecoveryTest(unittest.TestCase):
@@ -303,6 +317,94 @@ class NfsMainTest(unittest.TestCase):
             self.assertEqual(state["consecutive_mount_failures"], 0)
             self.assertEqual(state["total_fuzz_sec"], 1.0)
 
+    def test_main_reconciles_checkpoint_without_double_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            state["total_fuzz_sec"] = 50.0
+            campaign.common._write_campaign_state(temp, state)
+            args = campaign._parse_args([
+                "--run-dir", temp,
+                "--mounts", "/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC",
+                "--fuzzer-config", __file__,
+                "--setup-path", __file__,
+                "--total-fuzz-sec", "52",
+                "--allow-missing-guidance",
+            ])
+            args.initial_setup = False
+            proc = mock.Mock()
+            proc.poll.return_value = 0
+            proc.pid = 123
+            proc.returncode = 0
+            summary = {
+                "startup_ok": True, "startup_allowed": True,
+                "stop_reason": "duration", "elapsed_sec": 1.0,
+                "bugs": 0, "trace_ready_failures": 0,
+                "server_cov_ready_failures": 0,
+            }
+            seen = []
+
+            def fake_monitor(parsed_proc, parsed_args, mount_start, *,
+                             state, base_total, base_invocation):
+                seen.append((base_total, base_invocation))
+                state["total_fuzz_sec"] = base_total + 2.0
+                state["last_invocation_fuzz_sec"] = base_invocation + 2.0
+                state["last_segment_elapsed_sec"] = 2.0
+                return "exited"
+
+            with mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(os, "geteuid", create=True,
+                                      return_value=0), \
+                    mock.patch.object(campaign, "_parse_args",
+                                      return_value=args), \
+                    mock.patch.object(
+                        campaign.common, "_install_signal_handlers",
+                        return_value={}), \
+                    mock.patch.object(
+                        campaign.common, "_restore_signal_handlers"), \
+                    mock.patch.object(
+                        campaign, "_load_fuzzer_config",
+                        return_value={
+                            "fuzzer": "/tmp/dfsFuzzer.py", "args": [],
+                            "restore_cmd": "bash restore_nfs.sh",
+                            "restore_conf": "", "restore_timeout": 600.0,
+                            "dfs_type": "nfs", "top_marker": None,
+                            "server_cov_bin": "/tmp/cov",
+                            "trace_bin": "/tmp/trace",
+                        }), \
+                    mock.patch.object(
+                        campaign, "_check_nfs", return_value=(True, [])), \
+                    mock.patch.object(
+                        campaign, "_fast_health", return_value=(True, [])), \
+                    mock.patch.object(
+                        campaign, "_monitor_nfs_fuzzer",
+                        side_effect=fake_monitor), \
+                    mock.patch.object(
+                        campaign.common, "_fuzzer_command",
+                        return_value=["fuzzer"]), \
+                    mock.patch.object(
+                        campaign.subprocess, "Popen",
+                        return_value=proc), \
+                    mock.patch.object(
+                        campaign.common, "_stop_fuzzer"), \
+                    mock.patch.object(
+                        campaign.common, "_fuzzer_started",
+                        return_value=True), \
+                    mock.patch.object(
+                        campaign.common, "_read_summary",
+                        side_effect=[{}, summary]), \
+                    mock.patch.object(
+                        campaign.common, "_feedback_bug_count",
+                        return_value=None), \
+                    mock.patch.object(
+                        campaign.common, "_read_guidance",
+                        return_value=None):
+                self.assertEqual(campaign.main([]), 0)
+            self.assertEqual(seen, [(50.0, 0.0)])
+            state = campaign.common._load_campaign_state(temp)
+            self.assertEqual(state["total_fuzz_sec"], 52.0)
+            self.assertEqual(state["last_invocation_fuzz_sec"], 2.0)
+            self.assertEqual(state["last_segment_elapsed_sec"], 2.0)
+
 
 class NfsMonitorTest(unittest.TestCase):
     def _proc(self):
@@ -320,6 +422,148 @@ class NfsMonitorTest(unittest.TestCase):
                                   return_value=(True, [])):
             result = campaign._monitor_nfs_fuzzer(proc, args, 90.0)
         self.assertEqual(result, "hard_timeout")
+
+    def test_checkpoint_helper_updates_and_persists_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = _args(temp)
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            state["target_fuzz_sec"] = 100.0
+            with mock.patch.object(campaign, "_fsync_directory") as sync:
+                campaign._write_fuzz_checkpoint(
+                    args, state, 50.0, 5.0, 12.5)
+            sync.assert_called_once_with(
+                campaign.common._campaign_dir(temp))
+            self.assertEqual(state["total_fuzz_sec"], 62.5)
+            self.assertEqual(state["last_invocation_fuzz_sec"], 17.5)
+            self.assertEqual(state["last_segment_elapsed_sec"], 12.5)
+            self.assertEqual(state["remaining_fuzz_sec"], 37.5)
+            saved = campaign.common._load_campaign_state(temp)
+            self.assertEqual(saved["total_fuzz_sec"], 62.5)
+
+    def test_monitor_checkpoints_after_interval(self):
+        with tempfile.TemporaryDirectory() as temp:
+            started_at = 1000.0
+            with open(os.path.join(temp, "fuzzer_started.json"), "w",
+                      encoding="utf-8") as handle:
+                json.dump({"pid": 123, "started_at": started_at}, handle)
+            proc = self._proc()
+            polls = iter([None, None, None, None, 0])
+            proc.poll.side_effect = lambda: next(polls, 0)
+            args = _args(temp, hard_mount_age_sec=100.0,
+                         stall_timeout_sec=420.0,
+                         fuzz_checkpoint_interval_sec=10.0)
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            state["target_fuzz_sec"] = 100.0
+            clock = [0.0]
+
+            def fake_sleep(seconds):
+                clock[0] += 15.0
+
+            with mock.patch.object(
+                    campaign.time, "monotonic",
+                    side_effect=lambda: clock[0]), \
+                    mock.patch.object(
+                        campaign.time, "time",
+                        return_value=started_at + 15.0), \
+                    mock.patch.object(
+                        campaign.time, "sleep", side_effect=fake_sleep), \
+                    mock.patch.object(
+                        campaign.common, "_fuzzer_started",
+                        return_value=True), \
+                    mock.patch.object(
+                        campaign, "_file_signature",
+                        return_value=(1, 1)), \
+                    mock.patch.object(
+                        campaign, "_fast_health",
+                        return_value=(True, [])), \
+                    mock.patch.object(campaign, "_fsync_directory"):
+                result = campaign._monitor_nfs_fuzzer(
+                    proc, args, 0.0, state=state,
+                    base_total=0.0, base_invocation=0.0)
+            self.assertEqual(result, "exited")
+            self.assertEqual(state["total_fuzz_sec"], 15.0)
+            self.assertEqual(state["last_invocation_fuzz_sec"], 15.0)
+            self.assertEqual(state["last_segment_elapsed_sec"], 15.0)
+            self.assertEqual(state["last_segment_stopped_at"], 0.0)
+            saved = campaign.common._load_campaign_state(temp)
+            self.assertEqual(saved["total_fuzz_sec"], 15.0)
+
+    def test_monitor_does_not_checkpoint_before_started(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = self._proc()
+            polls = iter([None, None, 0])
+            proc.poll.side_effect = lambda: next(polls, 0)
+            args = _args(temp, hard_mount_age_sec=100.0,
+                         stall_timeout_sec=420.0)
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            clock = [0.0]
+
+            def fake_sleep(seconds):
+                clock[0] += 15.0
+
+            with mock.patch.object(
+                    campaign.time, "monotonic",
+                    side_effect=lambda: clock[0]), \
+                    mock.patch.object(
+                        campaign.time, "sleep", side_effect=fake_sleep), \
+                    mock.patch.object(
+                        campaign.common, "_fuzzer_started",
+                        return_value=False), \
+                    mock.patch.object(
+                        campaign, "_fast_health",
+                        return_value=(True, [])):
+                result = campaign._monitor_nfs_fuzzer(
+                    proc, args, 0.0, state=state)
+            self.assertEqual(result, "exited")
+            self.assertEqual(state["total_fuzz_sec"], 0.0)
+            self.assertFalse(os.path.exists(
+                campaign.common._state_path(temp)))
+
+    def test_monitor_checkpoint_failure_does_not_stop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            started_at = 1000.0
+            with open(os.path.join(temp, "fuzzer_started.json"), "w",
+                      encoding="utf-8") as handle:
+                json.dump({"pid": 123, "started_at": started_at}, handle)
+            proc = self._proc()
+            polls = iter([None, None, None, None, 0])
+            proc.poll.side_effect = lambda: next(polls, 0)
+            args = _args(temp, hard_mount_age_sec=100.0,
+                         fuzz_checkpoint_interval_sec=10.0)
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            clock = [0.0]
+
+            def fake_sleep(seconds):
+                clock[0] += 15.0
+
+            with mock.patch.object(
+                    campaign.time, "monotonic",
+                    side_effect=lambda: clock[0]), \
+                    mock.patch.object(
+                        campaign.time, "time",
+                        return_value=started_at + 15.0), \
+                    mock.patch.object(
+                        campaign.time, "sleep", side_effect=fake_sleep), \
+                    mock.patch.object(
+                        campaign.common, "_fuzzer_started",
+                        return_value=True), \
+                    mock.patch.object(
+                        campaign, "_file_signature",
+                        return_value=(1, 1)), \
+                    mock.patch.object(
+                        campaign, "_fast_health",
+                        return_value=(True, [])), \
+                    mock.patch.object(
+                        campaign, "_write_fuzz_checkpoint",
+                        side_effect=OSError("disk full")) as checkpoint, \
+                    mock.patch.object(campaign, "log") as log_mock:
+                result = campaign._monitor_nfs_fuzzer(
+                    proc, args, 0.0, state=state)
+            self.assertEqual(result, "exited")
+            checkpoint.assert_called()
+            self.assertTrue(any(
+                "checkpoint write failed" in str(call.args[0])
+                for call in log_mock.call_args_list))
 
     def test_stall_when_no_new_round(self):
         proc = self._proc()
