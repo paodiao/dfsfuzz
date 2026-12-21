@@ -342,18 +342,36 @@ Recovery triggers:
 - hard segment timeout (`--recover-on-timeout`, default on);
 - normal remount failure / post-recovery unhealthy;
 - repeated `unhealthy` or `stop_reason == "oracle_errors"` mount failures
-  (`--mount-failure-escalate-after`, default 2).
+  (`--mount-failure-escalate-after`, default 2);
+- fuzzer startup consistency refusal (`startup_allowed=false`); a dirty
+  baseline with `startup_ok=false` and `startup_allowed=true` continues
+  normally and is **not** a refusal.
 
 Normal `unhealthy`/`oracle_errors` uses a soft client remount first; repeated
 failures or remount failure escalate to full recovery.  There is no ASan
 classifier for NFS; `--recover-on-asan` is not an NFS campaign option.
+
+A startup consistency refusal copies `startup_diff.txt`,
+`startup_diffs.json`, `summary.json`, and the segment fuzzer log to
+`<run-dir>/campaign/recovery/startup-<segment>/`; the copies and their
+SHA-256 hashes are listed in `startup_evidence` in the segment record.  Copy
+errors are recorded but do not block recovery.  The refusal summary's
+`bugs=0` never lowers the cumulative bug baseline.  The first refusal writes
+pending `startup_inconsistent` and recovers with the existing NFS recovery
+(restore export + `setup_nfs.py --remount` + health check; nfsd is never
+restarted).  If the next startup is refused after a completed recovery it
+increments `consecutive_failures`/`consecutive_streak`, writes pending
+`recovery_startup`, and stops with status 6 once a recovery limit is reached.
+Existing collector-failure, disabled-new-bug, guidance, and disabled
+stall/timeout decisions keep their priority.
 
 Exit codes:
 
 - `0`: target or per-invocation wall limit reached;
 - `2`: config/state/I/O/setup/health/precondition failure;
 - `3`: new bug with `--no-recover-on-bug` (and no `--continue-on-bug`);
-- `5`: fuzzer startup refused;
+- `5`: retired; startup consistency refusal now schedules recovery instead of
+  stopping with this code;
 - `6`: recovery limits, collector failure, fatal guidance error, fuzzer
   failure, or disabled stall/timeout recovery;
 - `130`: SIGINT/SIGTERM/SIGHUP.

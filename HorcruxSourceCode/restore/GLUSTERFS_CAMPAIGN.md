@@ -206,8 +206,12 @@ Each loop iteration:
      recovery first, then stop 6);
    - timeout-disabled check (`--no-recover-on-timeout` stops 6 only if no
      recovery reason is present);
-   - fuzzer failures and abnormal stop reasons when no recovery reason is
-     present (retry after a recovery, or stop 5/6);
+   - fuzzer startup consistency refusal (`startup_allowed=false`) when no
+     recovery reason is present: preserve evidence and write pending
+     `startup_inconsistent` (or `recovery_startup` after a recovery);
+     recovery counters/limits apply;
+   - other fuzzer failures and abnormal stop reasons when no recovery reason
+     is present (retry after a recovery, or stop 6);
    - enabled recovery reasons: real ASan > new bug > hard timeout (write
      pending recovery);
    - known ASan (record and normal remount; never stop/escalate by itself);
@@ -234,7 +238,10 @@ Recovery triggers:
 - hard mount-age timeout (`--recover-on-timeout`, default on);
 - normal remount failure;
 - repeated mount failures: `unhealthy` or fuzzer `stop_reason ==
-  "oracle_errors"` (`--mount-failure-escalate-after`, default 2).
+  "oracle_errors"` (`--mount-failure-escalate-after`, default 2);
+- fuzzer startup consistency refusal (`startup_allowed=false`); a dirty
+  baseline with `startup_ok=false` and `startup_allowed=true` continues
+  normally and is **not** a refusal.
 
 A single **monitor-detected** `unhealthy`/`oracle_errors` segment takes the
 cheap path first: a normal `--remount` (which still validates glusterd,
@@ -288,7 +295,9 @@ Recovery limits:
 ```
 
 - `failures`: recovery command, seed/restore, or the next fuzzer startup
-  failed.  A successful recovery alone does **not** reset this counter; it
+  failed.  A first startup consistency refusal that triggers a recovery does
+  not increment this counter; a refusal after a completed recovery does.
+  A successful recovery alone does **not** reset this counter; it
   is reset once the next fuzzer actually starts fuzzing: either
   `fuzzer_started.json` exists (written after the startup check and
   guidance/CSV initialization) or a final summary proves
@@ -308,9 +317,18 @@ Recovery limits:
 A real ASan report is copied to
 `<run-dir>/campaign/recovery/asan-<segment>/` before the server is
 rebootstrapped.  The copies and their SHA-256 hashes are also listed in the
-segment record.  If a segment has a recovery trigger (real ASan, new bug,
-hard timeout) and also a fatal guidance fault, the campaign performs that
-recovery before stopping with status 6 so the server/tree is left clean.
+segment record.  A startup consistency refusal copies `startup_diff.txt`,
+`startup_diffs.json`, `summary.json`, and the segment fuzzer log to
+`<run-dir>/campaign/recovery/startup-<segment>/`; the copies and hashes are
+listed in `startup_evidence` in the segment record.  Copy errors are recorded
+but do not block recovery.  If a segment has a recovery trigger (real ASan,
+new bug, hard timeout) and also a fatal guidance fault, the campaign performs
+that recovery before stopping with status 6 so the server/tree is left clean.
+The first startup refusal writes pending `startup_inconsistent` and recovers
+with `--rebootstrap` plus tree restore; if the next startup is refused again
+after a completed recovery it increments `failures`/`streak`, writes pending
+`recovery_startup`, and stops with status 6 once a recovery limit is reached.
+The refusal summary's `bugs=0` never lowers the cumulative bug baseline.
 
 If the fuzzer is killed before it can write `summary.json`, the campaign
 treats the summary as missing and counts the wall time since remount, capped
@@ -341,6 +359,10 @@ The default is `--recover-on-bug`, `--recover-on-asan`, and
 
 When the monitor outcome is `exited`:
 
+- A startup consistency refusal (`startup_allowed=false`) is handled before
+  abnormal-exit classification: it writes pending `startup_inconsistent` (or
+  `recovery_startup` after a recovery) and preserves startup evidence instead
+  of stopping with exit code 5.
 - `summary.stop_reason == "oracle_errors"` is treated as a mount failure
   (`oracle_errors` layered path).
 - `stop_reason` in `interrupted`, `initial`, or `max_iterations`, or
@@ -348,8 +370,7 @@ When the monitor outcome is `exited`:
   is not a known-ASan exit and not an oracle-errors mount failure, is a
   `fuzzer_failure`.
 - A `fuzzer_failure` after a recovery increments `failures`/`streak` and
-  schedules `recovery_startup`; otherwise it exits 5 (if fuzzer startup was
-  not allowed) or 6.
+  schedules `recovery_startup`; otherwise it exits 6.
 
 ## Campaign state and resume
 
@@ -401,9 +422,11 @@ that still finds differences is not fatal: `summary.json` keeps
 `startup_dirty_continued=true`; the fuzzer continues with
 `baseline_dirty=true` so the normal baseline confirmation/restore logic can
 handle it.  The campaign uses `startup_allowed`, not `startup_ok`, to decide
-whether fuzzing may continue.  A dead mount is handled by the mount-failure
-path above; repeated oracle exceptions are reported as
-`stop_reason="oracle_errors"` and handled the same way.
+whether fuzzing may continue.  If `startup_allowed=false` (startup
+consistency refused), the campaign preserves startup evidence and schedules
+recovery with `--rebootstrap` plus tree restore instead of stopping.  A dead
+mount is handled by the mount-failure path above; repeated oracle exceptions
+are reported as `stop_reason="oracle_errors"` and handled the same way.
 
 Do not set `--initial-tree horcrux` in a campaign: it pre-processes the tree
 and is not compatible with resuming the existing tree.
@@ -470,8 +493,8 @@ recovered.
   resume without guidance when not allowed.
 - `3`: new bug with `--no-recover-on-bug` (and not `--continue-on-bug`).
 - `4`: real ASan with `--no-recover-on-asan`.
-- `5`: fuzzer startup consistency check refused (`startup_allowed=false`)
-  outside a recovery retry.
+- `5`: retired; startup consistency refusal now schedules recovery instead of
+  stopping with this code.
 - `6`: recovery failure/streak limit, fatal guidance missing/regressed,
   fuzzer failure, hard timeout with `--no-recover-on-timeout`, or recovery
   retry limit.

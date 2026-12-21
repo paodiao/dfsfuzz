@@ -822,9 +822,13 @@ def main(argv: list[str] | None = None) -> int:
             feedback_bugs = common._feedback_bug_count(feedback_root)
             if feedback_bugs is not None:
                 bugs = max(bugs, feedback_bugs)
-            new_bug = bugs > prior_bugs
             startup_ok = summary.get("startup_ok", True)
             startup_allowed = common._startup_allowed(summary)
+            # A refused startup summary reports bugs=0 because fuzzing never
+            # began; do not let it lower the cumulative bug baseline.
+            if not startup_allowed:
+                bugs = max(bugs, prior_bugs)
+            new_bug = bugs > prior_bugs
             started = (common._fuzzer_started(args.run_dir) or
                        (not summary_missing and startup_allowed))
             if started and not summary.get("guidance_save_error"):
@@ -895,6 +899,16 @@ def main(argv: list[str] | None = None) -> int:
                 "collector_failures": collector_failures,
                 "stall_timeout_sec": args.stall_timeout_sec,
             }
+            if not startup_allowed:
+                try:
+                    record["startup_evidence"] = (
+                        common._preserve_startup_evidence(
+                            args.run_dir, segment))
+                except OSError as exc:
+                    record["startup_evidence"] = {
+                        "segment": segment, "files": [],
+                        "error": str(exc), "saved_at": time.time(),
+                    }
 
             if collector_failures and not args.ignore_collector_failures:
                 record["action"] = "stop"
@@ -967,7 +981,6 @@ def main(argv: list[str] | None = None) -> int:
             unexpected_stop = common._unexpected_stop_reason(
                 outcome, summary, new_bug)
             fuzzer_failed = (
-                not startup_allowed or
                 bool(summary.get("guidance_save_error")) or
                 bool(unexpected_stop) or
                 (outcome == "exited" and proc.returncode not in (0, None)
@@ -976,6 +989,36 @@ def main(argv: list[str] | None = None) -> int:
             )
             mount_failure_kind = common._mount_failure_kind(
                 outcome, summary)
+
+            if not startup_allowed and not recovery_reason:
+                record["recovery_reason"] = "startup_inconsistent"
+                record["action"] = "recovery"
+                common._write_segment_record(args, record)
+                log("NFS fuzzer startup consistency check refused "
+                    "(startup_allowed=false); scheduling recovery")
+                if recovered:
+                    state["consecutive_failures"] = int(
+                        state.get("consecutive_failures", 0) or 0) + 1
+                state["consecutive_streak"] = 0 if progress else int(
+                    state.get("consecutive_streak", 0) or 0) + 1
+                pending_reason = ("recovery_startup" if recovered
+                                  else "startup_inconsistent")
+                common._write_pending(args.run_dir, pending_reason,
+                                      segment=segment)
+                prior_bugs = bugs
+                previous_guidance = guidance
+                common._write_campaign_state(args.run_dir, state)
+                failures = int(
+                    state.get("consecutive_failures", 0) or 0)
+                streak = int(state.get("consecutive_streak", 0) or 0)
+                if (args.max_recovery_failures > 0 and
+                        failures >= args.max_recovery_failures) or \
+                        (args.max_recovery_streak > 0 and
+                         streak >= args.max_recovery_streak):
+                    log("NFS recovery retry limit reached after startup "
+                        "inconsistency; stopping")
+                    return 6
+                continue
 
             if fuzzer_failed and not recovery_reason:
                 record["recovery_reason"] = "fuzzer_failure"
@@ -1005,7 +1048,7 @@ def main(argv: list[str] | None = None) -> int:
                             "failure; stopping")
                         return 6
                     continue
-                return 5 if not startup_allowed else 6
+                return 6
 
             if recovery_reason:
                 record["recovery_reason"] = recovery_reason

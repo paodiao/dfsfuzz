@@ -69,12 +69,13 @@
 | `<feedback-root>/feedback_state.jsonl` | 崩溃后继续累计 coverage/DAG 的状态 |
 | `<run-dir>/guidance_state.json` | 分段/恢复后继续使用的 guidance 权重、period、RNG 状态 |
 | `<run-dir>/campaign/campaign_state.json` | campaign 累计时间、剩余预算、segment 编号、恢复计数、progress baseline |
-| `<run-dir>/campaign/recovery_pending.json` | 待执行的 recovery 标记（bug/ASan/timeout/unhealthy/remount failure 等） |
+| `<run-dir>/campaign/recovery_pending.json` | 待执行的 recovery 标记（bug/ASan/timeout/unhealthy/remount failure/startup_inconsistent 等） |
 | `<run-dir>/campaign/campaign.jsonl` | 每段 campaign 记录（outcome/recovery reason/action/summary 摘要） |
 | `<run-dir>/campaign/campaign.log` | campaign 日志（与 campaign.jsonl 同步的事件日志） |
 | `<run-dir>/campaign/segment-NNNNNN.fuzzer.log` | 每段 fuzzer 的 stdout/stderr |
 | `<run-dir>/fuzzer_started.json` | fuzzer 通过 startup check 并进入主循环后的启动标记 |
 | `<run-dir>/campaign/recovery/asan-<segment>/` | real ASan 崩溃前的 daemon 日志副本与 SHA-256 记录 |
+| `<run-dir>/campaign/recovery/startup-<segment>/` | startup consistency 拒绝时的 diff/summary/segment 日志副本与 SHA-256 记录 |
 
 推荐目录布局：
 
@@ -780,7 +781,8 @@ done
 - 段内非阻塞健康检查（`UCOV_SPEC_FIFO` + `/proc/self/mountinfo`）和 510s hard deadline；
 - 每段记录 `campaign/campaign.jsonl`、更新 `campaign/campaign_state.json`；
 - 段末读取 summary / ASan 日志 / guidance，按 bug、real ASan、hard timeout、
-  `unhealthy`/`oracle_errors`、remount failure 等触发 recovery；
+  `unhealthy`/`oracle_errors`、remount failure、startup consistency 拒绝
+  （`startup_allowed=false`）等触发 recovery；
 - recovery 路径：写 `campaign/recovery_pending.json` -> `setup_glusterfs.py --rebootstrap`
   -> 恢复初始树 -> same run-dir `--resume-feedback`；
 - known 600s fiber ASan 只记录并 normal remount，不作为停止依据；完整决策和 flags 见
@@ -1269,6 +1271,7 @@ restore_glusterfs.sh
 | `failed to stop existing FUSE clients` / `force_stop_fuse_clients` 超时 | old FUSE client 可能不可杀或处于 D 状态 | 检查 `/proc/<pid>/stat` 状态；D 状态超时只能按 recovery failure 停止并保留现场，通常需要 VM reboot |
 | campaign 第一段就 `unhealthy` 后直接 recovery | setup 完成后的 `_mounts_healthy` 失败（不是段内 soft-remount 分支） | 看 `campaign/segment-*.fuzzer.log` 和 setup 日志；确认 FUSE FIFO/SHMS、broker、mountinfo 正常 |
 | known ASan 被记录但继续，real ASan 触发 recovery | known 600s fiber CHECK 是 infra；real ASan 是 finding | 看 `campaign/campaign.jsonl` 的 `asan`、`recovery/asan-*` 副本和 daemon log；不要仅凭 known 手动停 campaign |
+| startup consistency 被拒绝后自动 recovery/重试 | `startup_allowed=false` 不再直接退出 5；首次写 `startup_inconsistent`，恢复后仍失败写 `recovery_startup` | 看 `campaign/recovery/startup-*`、`startup_diff.txt`、`campaign/campaign.jsonl`、`campaign/campaign_state.json`；达到恢复上限时保留 pending 和现场 |
 
 如果同时看到：
 

@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -184,7 +185,8 @@ class NfsRecoveryTest(unittest.TestCase):
 
 
 class NfsMainTest(unittest.TestCase):
-    def test_main_runs_one_segment_without_remount(self):
+    @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
+    def test_main_runs_one_segment_without_remount(self, _resume_ready):
         with tempfile.TemporaryDirectory() as temp:
             args = campaign._parse_args([
                 "--run-dir", temp,
@@ -258,7 +260,9 @@ class NfsMainTest(unittest.TestCase):
             self.assertEqual(state["next_segment"], 2)
             self.assertEqual(state["total_recoveries"], 0)
 
-    def test_main_soft_remounts_after_previous_mount_failure(self):
+    @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
+    def test_main_soft_remounts_after_previous_mount_failure(
+            self, _resume_ready):
         with tempfile.TemporaryDirectory() as temp:
             state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
             state["consecutive_mount_failures"] = 1
@@ -336,7 +340,9 @@ class NfsMainTest(unittest.TestCase):
             self.assertEqual(state["consecutive_mount_failures"], 0)
             self.assertEqual(state["total_fuzz_sec"], 1.0)
 
-    def test_main_reconciles_checkpoint_without_double_count(self):
+    @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
+    def test_main_reconciles_checkpoint_without_double_count(
+            self, _resume_ready):
         with tempfile.TemporaryDirectory() as temp:
             state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
             state["total_fuzz_sec"] = 50.0
@@ -423,6 +429,308 @@ class NfsMainTest(unittest.TestCase):
             self.assertEqual(state["total_fuzz_sec"], 52.0)
             self.assertEqual(state["last_invocation_fuzz_sec"], 2.0)
             self.assertEqual(state["last_segment_elapsed_sec"], 2.0)
+
+
+class NfsStartupRecoveryTest(unittest.TestCase):
+    def _args(self, temp, total_fuzz_sec=1, **overrides):
+        args = campaign._parse_args([
+            "--run-dir", temp,
+            "--mounts", "/mnt/nfsA", "/mnt/nfsB", "/mnt/nfsC",
+            "--fuzzer-config", __file__,
+            "--setup-path", __file__,
+            "--total-fuzz-sec", str(total_fuzz_sec),
+            "--allow-missing-guidance",
+        ])
+        args.initial_setup = False
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def _run_main(self, args, summaries, outcomes, *, recovery=None):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.pid = 123
+        proc.returncode = None
+        lock = mock.Mock()
+        remaining = iter(outcomes)
+
+        def fake_monitor(*_unused_args, **_unused_kwargs):
+            outcome, returncode = next(remaining)
+            proc.returncode = returncode
+            return outcome
+
+        if recovery is None:
+            recovery = mock.Mock(return_value=True)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(campaign.os, "name", "posix"))
+            stack.enter_context(
+                mock.patch.object(campaign.os, "geteuid", create=True,
+                                  return_value=0))
+            stack.enter_context(
+                mock.patch.object(campaign, "_parse_args",
+                                  return_value=args))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_install_signal_handlers",
+                    return_value={}))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_restore_signal_handlers"))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_acquire_lock",
+                    return_value=lock))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign, "_load_fuzzer_config",
+                    return_value={
+                        "fuzzer": "/tmp/dfsFuzzer.py", "args": [],
+                        "restore_cmd": "bash restore_nfs.sh",
+                        "restore_conf": "", "restore_timeout": 600.0,
+                        "dfs_type": "nfs", "top_marker": None,
+                        "server_cov_bin": "/tmp/cov",
+                        "trace_bin": "/tmp/trace",
+                    }))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign, "_recovery_source_available",
+                    return_value=True))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign, "_check_nfs", return_value=(True, [])))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign, "_fast_health", return_value=(True, [])))
+            remount = stack.enter_context(
+                mock.patch.object(campaign, "_remount_nfs"))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_resume_ready",
+                    return_value=False))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_read_summary",
+                    side_effect=summaries))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_feedback_bug_count",
+                    return_value=None))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_read_guidance",
+                    return_value=None))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_fuzzer_command",
+                    return_value=["fuzzer"]))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.subprocess, "Popen",
+                    return_value=proc))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign, "_monitor_nfs_fuzzer",
+                    side_effect=fake_monitor))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_stop_fuzzer"))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign.common, "_fuzzer_started",
+                    return_value=False))
+            recover_mock = stack.enter_context(
+                mock.patch.object(
+                    campaign, "_perform_recovery",
+                    side_effect=recovery))
+            result = campaign.main([])
+        return result, recover_mock, remount
+
+    @staticmethod
+    def _records(run_dir):
+        records = []
+        path = os.path.join(run_dir, "campaign", "campaign.jsonl")
+        if not os.path.exists(path):
+            return records
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                records.append(json.loads(line))
+        return records
+
+    def test_startup_inconsistency_schedules_recovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp)
+            os.makedirs(
+                campaign.common._campaign_dir(temp), exist_ok=True)
+            with open(os.path.join(temp, "startup_diff.txt"), "w",
+                      encoding="utf-8") as handle:
+                handle.write("stale export\n")
+            calls = []
+
+            def fake_recovery(parsed, state, _cfg, reason, segment):
+                calls.append((reason, segment))
+                campaign.common._clear_pending(parsed.run_dir)
+                state["total_recoveries"] = int(
+                    state.get("total_recoveries", 0) or 0) + 1
+                return True
+
+            failed = {
+                "startup_ok": False, "startup_allowed": False,
+                "bugs": 0, "elapsed_sec": 10.0,
+                "trace_ready_failures": 0,
+                "server_cov_ready_failures": 0,
+            }
+            normal = {
+                "startup_ok": True, "startup_allowed": True,
+                "stop_reason": "duration", "elapsed_sec": 1.0,
+                "bugs": 4, "trace_ready_failures": 0,
+                "server_cov_ready_failures": 0,
+            }
+            result, recover, remount = self._run_main(
+                args,
+                [{"bugs": 4}, failed, normal],
+                [("exited", 2), ("exited", 0)],
+                recovery=fake_recovery)
+            self.assertEqual(result, 0)
+            recover.assert_called_once()
+            self.assertEqual(calls, [("startup_inconsistent", 1)])
+            remount.assert_not_called()
+
+            records = self._records(temp)
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[0]["action"], "recovery")
+            self.assertEqual(records[0]["recovery_reason"],
+                             "startup_inconsistent")
+            self.assertFalse(records[0]["used_recovery"])
+            self.assertEqual(records[0]["bugs"], 4)
+            self.assertIn("startup_evidence", records[0])
+            self.assertTrue(any(
+                os.path.basename(entry.get("copy", "")) ==
+                "startup_diff.txt"
+                for entry in records[0]["startup_evidence"]["files"]))
+            self.assertEqual(records[1]["action"], "normal_segment")
+            self.assertTrue(records[1]["used_recovery"])
+            self.assertEqual(records[1]["bugs"], 4)
+            self.assertFalse(os.path.exists(
+                campaign.common._pending_path(temp)))
+            state = campaign.common._load_campaign_state(temp)
+            self.assertEqual(state["total_recoveries"], 1)
+            self.assertEqual(state["consecutive_failures"], 0)
+            self.assertEqual(state["consecutive_streak"], 0)
+
+    def test_dirty_startup_does_not_trigger_recovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp)
+            summary = {
+                "startup_ok": False, "startup_allowed": True,
+                "startup_dirty_continued": True,
+                "stop_reason": "duration", "elapsed_sec": 1.0,
+                "bugs": 0, "trace_ready_failures": 0,
+                "server_cov_ready_failures": 0,
+            }
+            recovery = mock.Mock(
+                side_effect=AssertionError("unexpected recovery"))
+            result, recover, _remount = self._run_main(
+                args, [{}, summary], [("exited", 0)],
+                recovery=recovery)
+            self.assertEqual(result, 0)
+            recover.assert_not_called()
+            records = self._records(temp)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["action"], "normal_segment")
+            self.assertNotIn("startup_evidence", records[0])
+            self.assertFalse(os.path.exists(
+                campaign.common._pending_path(temp)))
+
+    def test_startup_failure_after_recovery_counts_until_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(
+                temp, total_fuzz_sec=0, max_recovery_failures=3)
+            campaign.common._write_pending(
+                temp, "startup_inconsistent", segment=1)
+            calls = []
+
+            def fake_recovery(parsed, _state, _cfg, reason, _segment):
+                calls.append(reason)
+                campaign.common._clear_pending(parsed.run_dir)
+                return True
+
+            failed = {
+                "startup_ok": False, "startup_allowed": False,
+                "bugs": 0, "elapsed_sec": 10.0,
+                "trace_ready_failures": 0,
+                "server_cov_ready_failures": 0,
+            }
+            result, _recover, _remount = self._run_main(
+                args, [failed, failed, failed, failed],
+                [("exited", 2), ("exited", 2), ("exited", 2)],
+                recovery=fake_recovery)
+            self.assertEqual(result, 6)
+            self.assertEqual(calls, [
+                "startup_inconsistent", "recovery_startup",
+                "recovery_startup"])
+            records = self._records(temp)
+            self.assertEqual(len(records), 3)
+            for record in records:
+                self.assertEqual(record["action"], "recovery")
+                self.assertEqual(record["recovery_reason"],
+                                 "startup_inconsistent")
+                self.assertTrue(record["used_recovery"])
+            state = campaign.common._load_campaign_state(temp)
+            self.assertEqual(state["consecutive_failures"], 3)
+            self.assertEqual(state["consecutive_streak"], 3)
+            pending = campaign.common._read_pending(temp)
+            self.assertIsNotNone(pending)
+            self.assertEqual(pending["reason"], "recovery_startup")
+
+    def test_collector_failure_keeps_priority_over_startup_recovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp)
+            failed = {
+                "startup_ok": False, "startup_allowed": False,
+                "bugs": 0, "elapsed_sec": 10.0,
+                "trace_ready_failures": 1,
+                "server_cov_ready_failures": 0,
+            }
+            recovery = mock.Mock(
+                side_effect=AssertionError("unexpected recovery"))
+            result, recover, _remount = self._run_main(
+                args, [{}, failed], [("exited", 2)],
+                recovery=recovery)
+            self.assertEqual(result, 6)
+            recover.assert_not_called()
+            records = self._records(temp)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["action"], "stop")
+            self.assertEqual(records[0]["recovery_reason"],
+                             "collector_failure")
+            self.assertIn("startup_evidence", records[0])
+            self.assertFalse(os.path.exists(
+                campaign.common._pending_path(temp)))
+
+    def test_other_fuzzer_failure_stops_with_status_6(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = self._args(temp)
+            summary = {
+                "startup_ok": True, "startup_allowed": True,
+                "stop_reason": "interrupted", "elapsed_sec": 0.5,
+                "bugs": 0, "trace_ready_failures": 0,
+                "server_cov_ready_failures": 0,
+            }
+            recovery = mock.Mock(
+                side_effect=AssertionError("unexpected recovery"))
+            result, recover, _remount = self._run_main(
+                args, [{}, summary], [("exited", 2)],
+                recovery=recovery)
+            self.assertEqual(result, 6)
+            recover.assert_not_called()
+            records = self._records(temp)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["action"], "stop")
+            self.assertEqual(records[0]["recovery_reason"],
+                             "fuzzer_failure")
+            self.assertFalse(os.path.exists(
+                campaign.common._pending_path(temp)))
 
 
 class NfsMonitorTest(unittest.TestCase):

@@ -945,6 +945,42 @@ def _preserve_asan_logs(run_dir: str, segment: int,
     return {"segment": segment, "logs": entries, "saved_at": time.time()}
 
 
+def _preserve_startup_evidence(run_dir: str, segment: int) -> dict:
+    """Copy startup consistency artifacts before a recovery rebootstrap."""
+    campaign_dir = _campaign_dir(run_dir)
+    sources = [
+        os.path.join(run_dir, "startup_diff.txt"),
+        os.path.join(run_dir, "startup_diffs.json"),
+        os.path.join(run_dir, "summary.json"),
+        os.path.join(campaign_dir, "segment-%06d.fuzzer.log" % segment),
+    ]
+    out_dir = os.path.join(campaign_dir, "recovery",
+                           "startup-%06d" % segment)
+    entries = []
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        return {"segment": segment, "files": entries,
+                "error": str(exc), "saved_at": time.time()}
+    for source in sources:
+        if not os.path.isfile(source):
+            continue
+        target = os.path.join(out_dir, os.path.basename(source))
+        try:
+            shutil.copy2(source, target)
+            with open(target, "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()
+            entries.append({
+                "source": source,
+                "copy": target,
+                "size": os.path.getsize(target),
+                "sha256": digest,
+            })
+        except OSError as exc:
+            entries.append({"source": source, "error": str(exc)})
+    return {"segment": segment, "files": entries, "saved_at": time.time()}
+
+
 def _run_setup(args: argparse.Namespace, *, rebootstrap: bool,
                initial: bool = False, seed_source: str = "",
                reset_ucov: bool = False) -> None:
@@ -1543,9 +1579,13 @@ def main(argv: list[str] | None = None) -> int:
             feedback_bugs = _feedback_bug_count(feedback_root)
             if feedback_bugs is not None:
                 bugs = max(bugs, feedback_bugs)
-            new_bug = bugs > prior_bugs
             startup_ok = summary.get("startup_ok", True)
             startup_allowed = _startup_allowed(summary)
+            # A refused startup summary reports bugs=0 because fuzzing never
+            # began; do not let it lower the cumulative bug baseline.
+            if not startup_allowed:
+                bugs = max(bugs, prior_bugs)
+            new_bug = bugs > prior_bugs
             # A recovery is successful once its fuzzer actually starts.  The
             # marker is written after the startup consistency check; if it
             # was lost, a final summary with startup_allowed is also proof.
@@ -1617,6 +1657,15 @@ def main(argv: list[str] | None = None) -> int:
                 except OSError as exc:
                     record["asan_logs"] = {
                         "segment": segment, "logs": [],
+                        "error": str(exc), "saved_at": time.time(),
+                    }
+            if not startup_allowed:
+                try:
+                    record["startup_evidence"] = _preserve_startup_evidence(
+                        args.run_dir, segment)
+                except OSError as exc:
+                    record["startup_evidence"] = {
+                        "segment": segment, "files": [],
                         "error": str(exc), "saved_at": time.time(),
                     }
 
@@ -1693,13 +1742,41 @@ def main(argv: list[str] | None = None) -> int:
             unexpected_stop = _unexpected_stop_reason(
                 outcome, summary, new_bug)
             fuzzer_failed = (
-                not startup_allowed or
                 bool(summary.get("guidance_save_error")) or
                 bool(unexpected_stop) or
                 (outcome == "exited" and proc.returncode not in (0, None)
                  and startup_allowed and not known_asan_exit and
                  not mount_failure_kind)
             )
+
+            if not startup_allowed and not recovery_reason:
+                record["recovery_reason"] = "startup_inconsistent"
+                record["action"] = "recovery"
+                _write_segment_record(args, record)
+                log("fuzzer startup consistency check refused "
+                    "(startup_allowed=false); scheduling recovery")
+                if recovered:
+                    state["consecutive_failures"] = int(
+                        state.get("consecutive_failures", 0) or 0) + 1
+                state["consecutive_streak"] = 0 if progress else int(
+                    state.get("consecutive_streak", 0) or 0) + 1
+                pending_reason = ("recovery_startup" if recovered
+                                  else "startup_inconsistent")
+                _write_pending(args.run_dir, pending_reason,
+                               segment=segment)
+                prior_bugs = bugs
+                previous_guidance = guidance
+                _write_campaign_state(args.run_dir, state)
+                failures = int(state.get("consecutive_failures", 0) or 0)
+                streak = int(state.get("consecutive_streak", 0) or 0)
+                if (args.max_recovery_failures > 0 and
+                        failures >= args.max_recovery_failures) or \
+                        (args.max_recovery_streak > 0 and
+                         streak >= args.max_recovery_streak):
+                    log("recovery retry limit reached after startup "
+                        "inconsistency; stopping")
+                    return 6
+                continue
 
             if fuzzer_failed and not recovery_reason:
                 record["recovery_reason"] = "fuzzer_failure"
@@ -1729,7 +1806,7 @@ def main(argv: list[str] | None = None) -> int:
                             "failure; stopping")
                         return 6
                     continue
-                return 5 if not startup_allowed else 6
+                return 6
 
             if recovery_reason:
                 record["recovery_reason"] = recovery_reason

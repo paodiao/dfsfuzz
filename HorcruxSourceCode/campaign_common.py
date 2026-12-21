@@ -62,6 +62,7 @@ _read_guidance = _base._read_guidance
 _initial_run_state_exists = _base._initial_run_state_exists
 _stop_fuzzer = _base._stop_fuzzer
 _run_fuzzer_restore = _base._run_fuzzer_restore
+_preserve_startup_evidence = _base._preserve_startup_evidence
 _guidance_record = _base._guidance_record
 _write_segment_record = _base._write_segment_record
 _install_signal_handlers = _base._install_signal_handlers
