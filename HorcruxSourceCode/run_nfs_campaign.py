@@ -22,6 +22,7 @@ import sys
 import time
 
 import campaign_common as common
+from feedback import servercov
 from restore import setup_nfs as nfs_setup
 
 CampaignError = common.CampaignError
@@ -39,6 +40,7 @@ RESERVED_FUZZER_OPTIONS = {
     "--skip-initial-check": 0,
     "--stop-on-bug": 0,
     "--stop-marker": 1,
+    "--server-cov-socket": 1,
 }
 
 DEFAULT_SEGMENT_SEC = 600
@@ -293,6 +295,50 @@ def _needs_soft_remount(state: dict) -> bool:
         return int(state.get("consecutive_mount_failures", 0) or 0) > 0
     except (TypeError, ValueError):
         return False
+
+
+def _server_cov_daemon_paths(args: argparse.Namespace) -> tuple[str, str, str, str]:
+    campaign_dir = common._campaign_dir(args.run_dir)
+    os.makedirs(campaign_dir, exist_ok=True)
+    socket_path = os.path.join(campaign_dir, "server_cov.sock")
+    if len(os.fsencode(socket_path)) >= 104:
+        socket_path = servercov._fit_socket_path(socket_path)
+    ready_path = os.path.join(campaign_dir, "server_cov.ready")
+    pid_path = os.path.join(campaign_dir, "server_cov.pid")
+    log_path = os.path.join(campaign_dir, "server_cov.daemon.log")
+    return socket_path, ready_path, pid_path, log_path
+
+
+def _start_server_cov_daemon(args: argparse.Namespace,
+                             fuzzer_config: dict) -> dict:
+    binary = str(fuzzer_config.get("server_cov_bin") or "")
+    (socket_path, ready_path, pid_path,
+     log_path) = _server_cov_daemon_paths(args)
+    proc, detail = servercov.launch_campaign_daemon(
+        binary, socket_path, ready_path, pid_path=pid_path,
+        log_path=log_path)
+    log("NFS server coverage daemon started: pid=%s handles=%s socket=%s" %
+        (getattr(proc, "pid", "?"), detail.get("enabled_handles"),
+         socket_path))
+    return {
+        "proc": proc,
+        "socket_path": socket_path,
+        "ready_path": ready_path,
+        "pid_path": pid_path,
+    }
+
+
+def _stop_server_cov_daemon(daemon: dict | None) -> None:
+    if not daemon:
+        return
+    stopped = servercov.stop_campaign_daemon(
+        daemon.get("proc"),
+        str(daemon.get("socket_path") or ""),
+        ready_path=str(daemon.get("ready_path") or ""),
+        pid_path=str(daemon.get("pid_path") or ""),
+    )
+    if stopped is False:
+        raise RuntimeError("NFS server coverage daemon did not stop cleanly")
 
 
 def _collector_failures(summary: dict) -> int:
@@ -625,6 +671,7 @@ def main(argv: list[str] | None = None) -> int:
         log("cannot acquire campaign lock: %s" % exc)
         return 2
     state = None
+    server_cov_daemon = None
     previous_signals = common._install_signal_handlers()
     try:
         state = common._load_campaign_state(args.run_dir)
@@ -650,6 +697,12 @@ def main(argv: list[str] | None = None) -> int:
             log("recovery requires --recovery-seed-source, "
                 "--initial-seed-source, or a fuzzer --restore-cmd")
             return 2
+        try:
+            server_cov_daemon = _start_server_cov_daemon(
+                args, fuzzer_config)
+        except Exception as exc:
+            log("NFS server coverage daemon start failed: %s" % exc)
+            return 6
 
         pending = common._read_pending(args.run_dir)
         if args.initial_setup:
@@ -778,6 +831,9 @@ def main(argv: list[str] | None = None) -> int:
                 feedback_dir=args.feedback_dir, resume=resume,
                 recover_on_bug=args.recover_on_bug,
                 stop_marker=common._pending_path(args.run_dir))
+            command.extend([
+                "--server-cov-socket", server_cov_daemon["socket_path"],
+            ])
             campaign_dir = common._campaign_dir(args.run_dir)
             os.makedirs(campaign_dir, exist_ok=True)
             segment_log = os.path.join(
@@ -1149,6 +1205,12 @@ def main(argv: list[str] | None = None) -> int:
         log("interrupted")
         return 130
     finally:
+        if server_cov_daemon is not None:
+            try:
+                _stop_server_cov_daemon(server_cov_daemon)
+            except Exception as exc:
+                log("warning: stopping NFS server coverage daemon failed: %s"
+                    % exc)
         if state is not None:
             state["last_stopped_at"] = time.time()
             try:

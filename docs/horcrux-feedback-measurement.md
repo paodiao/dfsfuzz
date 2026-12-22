@@ -71,11 +71,11 @@
 | GlusterFS ucov 插桩 + `libucov.so` preload | 文件系统环境 | 已就绪 |
 | mounts / TOP / restore | 文件系统环境 | 已就绪 |
 | Python `feedback/` + Go `dag_baseline` | Horcrux 代码 | 已实现（Python tests；Go cross-build/vet；Linux `go test` pending） |
-| `horcrux-trace` BPF loader/daemon | Horcrux 代码 | 已实现（HMDFS/NFS/GFS；ready/stats；native rebuild/smoke pending） |
-| `horcrux-cov-server` | Horcrux 代码 | 已实现（native build/smoke pending） |
-| Python ucov shm/FIFO 对端 | Horcrux 代码 | 已实现（bootstrap/pool/reuse；Linux smoke pending） |
-| server/client 覆盖归类 | Horcrux 代码 | 已实现（per-sample merge；Python tests） |
-| Linux 端到端 smoke | 验证 | 待执行 |
+| `horcrux-trace` BPF loader/daemon | Horcrux 代码 | 已实现（HMDFS/NFS/GFS；ready/stats；target VM rebuild/smoke pending） |
+| `horcrux-cov-server` | Horcrux 代码 | 已实现（100 owner threads + campaign socket daemon；target VM rebuild/smoke pending） |
+| Python ucov shm/FIFO 对端 | Horcrux 代码 | 已实现（bootstrap/pool/reuse；GFS VM 实测正常） |
+| server/client 覆盖归类 | Horcrux 代码 | 已实现（per-sample merge；GlusterFS client ucov-only；Python tests） |
+| Linux 端到端 smoke | 验证 | NFS/GFS 运行中 VM 观测已完成；修复后新 collector 待 VM 重建验收 |
 
 说明：
 
@@ -85,13 +85,14 @@
 - HMDFS/NFS 可能是 built-in，也可能是 module；KCOV 采集逻辑相同，
   只是符号化分别使用 `vmlinux` 或模块；
 - `horcrux-trace`、`horcrux-cov-server`、Python ucov 对端均已有 Horcrux
-  实现；native 重新构建和 Linux 端到端 smoke 仍待执行。
+  实现；本次修改后仍需在目标 VM 重建 native collector 并执行新的
+  NFS 100-handle/跨 segment smoke。
 
 ## 2. 现有反馈来源
 
 | 反馈 | EIFuzz / 改版 Monarch | HorcruxSourceCode 当前 |
 |---|---|---|
-| 分支覆盖 | KCOV（内核 client/server）+ ucov（GlusterFS 用户态） | client KCOV + ucov reader/native collector 已落；Linux smoke pending |
+| 分支覆盖 | KCOV（NFS/HMDFS 内核）+ ucov（GlusterFS 用户态） | NFS/HMDFS client KCOV + GlusterFS client ucov-only + server collector 已落 |
 | DAG | BPF trace event → `prog/dag.go` → pair bits/coverage board | Go `dag_baseline` + `horcrux-trace` 已落；Linux smoke pending |
 | 时序引导 | — | `confirm_period` 高水位 → command-map 权重 |
 
@@ -1121,18 +1122,45 @@ collector 使用同样的 `max_pcs = area_size - 1` 边界。
 ### 10.2 NFS server remote KCOV
 
 实现：`HorcruxSourceCode/native/cov/horcrux-cov-server`，只使用
-kcov ioctl/mmap，不依赖 libbpf；可 `gcc -static` 构建。内核侧的
-`nfssvc.c` remote hooks 已经就绪；用户态 collector 已实现，Linux
-build/smoke pending。
+kcov ioctl/mmap，不依赖 libbpf；`native/Makefile` 的 `cov` target 带
+`-pthread`。内核侧的 `nfssvc.c` remote hooks 已经就绪。
 
 `struct kcov_remote_arg` 必须是 24 字节（`handles[0]`），
 `KCOV_REMOTE_ENABLE` 为 `0x40186366`；写成 `handles[1]` 会变成 32 字节
 `0x40206366`，内核返回 `ENOTTY`。collector 里有 static assert 固定这两点。
 
+**每个 handle 一个 owner 线程（关键约束）**：Linux KCOV 要求同一 task
+同一时刻只能启用一个 remote kcov（`t->kcov != NULL` 返回 `EBUSY`），
+`KCOV_DISABLE` 也必须由 enable 它的同一线程调用。因此 100 个 handle
+`0x30..0x93` 分别由 100 个 pthread 各自 `KCOV_REMOTE_ENABLE`/`KCOV_DISABLE`，
+不能在一个线程里循环 enable 100 个 fd。`ready` 只有 `ready:true,
+protocol:1, enabled_handles:100` 才有效，partial enable 是失败而不是 warning。
+
+模式与生命周期：
+
 ```text
-轮开始：KCOV_REMOTE_ENABLE + 清零
-轮末：KCOV_DISABLE + collect
+单次/调试：horcrux-cov-server --out <server.kcov.jsonl> [--ready <file>]
+常驻：    horcrux-cov-server --daemon --socket <path> --ready <file>
+             [--pid-file <file>]
 ```
+
+- 常驻 daemon 由 `run_nfs_campaign.py` 在第一个 segment 之前启动，跨所有
+  segment/fuzzer 重启/recovery 保持运行，直到 campaign 退出才 `STOP`；
+  fuzzer 通过 `--server-cov-socket` 连接，每轮发送 `RESET`，`end_exec`
+  发送 `COLLECT <round_id> <out_path>` 后由 daemon 原子写
+  `server.kcov.jsonl` 并清零，期间不关闭/重建 KCOV fd；这样 8 个 nfsd
+  线程在 oracle 结束后进入 `svc_recv()` 时始终处于已注册 handle 的状态。
+- socket 行协议：`RESET`、`COLLECT <round_id> <path>`（第二个空格后的
+  整行剩余部分作为路径，支持空格）、`STOP`；一个连接 EOF 只断开客户端，
+  daemon 继续 accept。连接断开/信号/父进程死亡时 owner 线程先
+  `KCOV_DISABLE`，再移除 socket/pid 文件。
+- 独立运行 `dfsFuzzer.py` 时由 `FeedbackSession` 拥有一个 session 级
+  daemon（在 startup check 之前启动，close 时停止）；它没有 campaign 级
+  跨 segment 生命周期，首次预热可能仍漏极少量开头 RPC，不能和 campaign
+  模式混为一谈。
+- 本轮 `COLLECT` 输出 100 行（无数据时 `pcs:[]`），保留 raw PCs、真实
+  `round_id`；不在 C 侧做 dedup，`srv_pcs` 语义不变。`RESET` 是两遍清零
+  的 best-effort 窗口边界，不是与内核 `kcov_move_area` 的原子同步。
 
 注意：
 
@@ -1141,9 +1169,12 @@ build/smoke pending。
 - 100 个 handle 只覆盖前 100 个 nfsd 线程；
 - KCOV buffer 满时 `count` 饱和，`CoverageSample.truncated=true`；
 - `nfsd_kcov_idx` 单调递增，重启后可能耗尽；
-- collector enable 完 handle 后才写 `round_dir/server_cov.ready`
-  （JSON 带 `enabled_handles`）；Python 未等到 ready 时不能把
-  `srv_new/srv_total=0` 当成真实零覆盖；
+- collector enable 完 100 个 handle 后才写 `round_dir/server_cov.ready`
+  （JSON 带 `enabled_handles:100`、`protocol:1`）；Python 未等到 ready
+  或 `enabled_handles != 100` 时不能把 `srv_new/srv_total=0` 当成真实零覆盖；
+- 2026-12-22 实测旧单线程 collector 只启用了 1 个 handle（`0x30`），
+  其余 7 个 nfsd 线程完全未采集；旧 NFS run-dir 不可作为修复后的基线
+  续跑，必须使用新 run-dir；
 - NFS tracer 退出前汇总 per-CPU `nfs_drop_count`，写
   `trace.stats.json`；读取失败时写 `available:false` 和错误原因，Python
   记 diag，不能把读取失败当成真的零 drop；tracer 已 ready 但 stats 文件
@@ -1181,6 +1212,11 @@ Client 侧：
    thread-local 覆盖并入；
 6. child 在 `finally` 读取 area、写 `clientN.ucov.jsonl`、detach。
 
+GlusterFS 口径说明：client 只计上述 userspace ucov，不把 client 子进程
+自己的内核 KCOV 混入对应 EIFuzz/Monarch 的 `in_userspace=1` 口径；
+NFS/HMDFS 仍保留 client KCOV。旧 GFS run-dir 的 `feedback_state.jsonl`
+不能在新口径下续跑。
+
 Server 侧：
 
 - bootstrap 创建 210 个 unspec area；
@@ -1207,7 +1243,9 @@ coverage.csv:
 iteration, cli_new, cli_total, srv_new, srv_total, cli_pcs, srv_pcs
 ```
 
-- `cli_*`：child task 的内核覆盖；
+- `cli_*`：NFS/HMDFS 为 child task 的内核 KCOV；GlusterFS 为 userspace
+  ucov（`in_userspace=1` 口径，client 子进程不启用 KCOV，session 忽略
+  任何 `*.kcov.jsonl`）；
 - `srv_*`：NFS remote KCOV / GlusterFS ucov server；
 - HMDFS 没有独立 server 流时 `srv_*` 为空，使用 `cli/combined`；
 - 报告注明 `c`、`s` 或 `cs` 口径，不能混用；
@@ -1221,24 +1259,25 @@ begin_round:
   drain 上一轮残留
   GlusterFS ucov client/server area zero（只清零，不重建）
   启动 trace collector，等 round_dir/trace.ready
-  启动 NFS server collector，等 server_cov.ready
-  collector 未 ready：记 diag，本轮 feedback 不提交
+  NFS campaign daemon（跨 segment 常驻）RESET，等 round_dir/server_cov.ready
+  collector 未 ready 或 enabled_handles != 100：记 diag，本轮 feedback 不提交
   记录 round_id / client pid / comm
 
 child:
   prctl(horcrux-cli)
   OpRecord + CallRecorder
-  KCOV_ENABLE（child 自己执行，parent 不能代做）
+  NFS/HMDFS：KCOV_ENABLE（child 自己执行，parent 不能代做）
+  GlusterFS：不启用 KCOV，只用 UcovClient（userspace ucov）
   os.* 操作
-  KCOV_DISABLE（finally）
-  写临时 calls/kcov 数据（finalize 才提交）
+  NFS/HMDFS：KCOV_DISABLE（finally）
+  写临时 calls/kcov 或 ucov 数据（finalize 才提交）
 
 end_exec:
   join children
   sleep(trace_drain_ms)                 # 默认 100ms，只等 workload 尾部
   检查 trace/server collector 是否已提前退出  # 退出则本轮 unavailable
   停止/排空 trace
-  NFS remote cover disable + collect   # 先放临时区，不提交
+  NFS daemon COLLECT（读 raw PCs、清零、写临时文件） # 不停止 daemon
   GlusterFS ucov collect               # 先放临时区，不提交
   GlusterFS ucov client area reset
 

@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -26,8 +27,10 @@ from feedback.tracer import TraceDaemon
 from feedback.ucov import (AREA_BYTES, CLIENT_AREAS, MAX_PCS, SERVER_AREAS,
                            UcovClient, UcovServer, load_pool)
 from config import parse_args
-from dfsFuzzer import (_client_index_from_tid, _load_consistency_signatures,
-                       _open_run_csv, _resume_progress, _run_processes)
+from commands import Ano
+from dfsFuzzer import (Execute_Program, _client_index_from_tid,
+                       _load_consistency_signatures, _open_run_csv,
+                       _resume_progress, _run_processes)
 from oracle_generic import FileMeta, snapshot
 from unittest import mock
 
@@ -559,13 +562,24 @@ class _FakeDaemon:
         self.ready_detail = {}
         self.starts = 0
         self.stops = 0
+        self.ends = 0
+        self.closes = 0
+        self.rounds = []
 
     def start(self, round_dir):
         self.starts += 1
         return True
 
+    def end_round(self, round_dir, round_id=0, collect=True):
+        self.ends += 1
+        self.rounds.append((round_id, collect))
+        return True
+
     def check_alive(self):
         return None
+
+    def close(self, timeout=5.0):
+        self.closes += 1
 
     def stop(self, timeout=5.0):
         self.stops += 1
@@ -580,6 +594,13 @@ class _RaisingDaemon(_FakeDaemon):
 class _NotReadyDaemon(_FakeDaemon):
     def start(self, round_dir):
         self.starts += 1
+        return False
+
+
+class _FailEndDaemon(_FakeDaemon):
+    def end_round(self, round_dir, round_id=0, collect=True):
+        self.ends += 1
+        self.rounds.append((round_id, collect))
         return False
 
 
@@ -677,23 +698,205 @@ class TraceDaemonReadyTest(unittest.TestCase):
         self.assertTrue(any("timeout" in d for d in diag))
 
 
+class _FakeSocket:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.sent = []
+        self.closed = False
+        self.timeout = None
+
+    def settimeout(self, value):
+        self.timeout = value
+
+    def sendall(self, data):
+        self.sent.append(bytes(data))
+
+    def recv(self, size):
+        if not self.responses:
+            return b""
+        item = self.responses.pop(0)
+        if isinstance(item, str):
+            item = item.encode("utf-8")
+        return bytes(item)
+
+    def close(self):
+        self.closed = True
+
+
 class ServerCovReadyTest(unittest.TestCase):
     def test_default_ready_timeout(self):
         daemon = ServerCovDaemon("")
         self.assertEqual(daemon.ready_timeout, 10.0)
 
-    def _run(self, detail, timeout=5.0):
+    def _shared(self, responses, round_dir):
+        sock = _FakeSocket(responses)
+        with mock.patch("feedback.servercov._connect_unix",
+                        return_value=sock):
+            daemon = ServerCovDaemon(
+                "", "/tmp/test-server-cov.sock", owned=False)
+            ok = daemon.start(round_dir)
+        return ok, daemon, sock
+
+    def test_shared_reset_writes_round_ready_file(self):
+        response = json.dumps({
+            "ok": True, "cmd": "reset", "protocol": 1,
+            "enabled_handles": 100}) + "\n"
         with tempfile.TemporaryDirectory() as round_dir:
-            class FakePopen:
-                def __init__(self, args, **kwargs):
-                    self.returncode = None
-                    if detail is not None and "--ready" in args:
-                        with open(args[args.index("--ready") + 1], "w",
-                                  encoding="utf-8") as handle:
-                            json.dump(detail, handle)
+            ok, daemon, sock = self._shared([response], round_dir)
+            self.assertTrue(ok)
+            self.assertEqual(daemon.diag, [])
+            self.assertEqual(sock.sent, [b"RESET\n"])
+            with open(os.path.join(round_dir, "server_cov.ready"),
+                      encoding="utf-8") as handle:
+                detail = json.load(handle)
+            self.assertEqual(detail["enabled_handles"], 100)
+            self.assertEqual(detail["protocol"], 1)
+            daemon.close()
+            self.assertEqual(sock.closed, True)
+            self.assertFalse(any(b"STOP" in item for item in sock.sent))
+
+    def test_partial_handles_is_unavailable(self):
+        response = json.dumps({
+            "ok": True, "cmd": "reset", "protocol": 1,
+            "enabled_handles": 1}) + "\n"
+        with tempfile.TemporaryDirectory() as round_dir:
+            ok, daemon, _sock = self._shared([response], round_dir)
+            self.assertFalse(ok)
+            self.assertTrue(any("partial handles: 1" in d
+                                for d in daemon.diag))
+
+    def test_protocol_mismatch_is_unavailable(self):
+        response = json.dumps({
+            "ok": True, "cmd": "reset", "protocol": 99,
+            "enabled_handles": 100}) + "\n"
+        with tempfile.TemporaryDirectory() as round_dir:
+            ok, daemon, _sock = self._shared([response], round_dir)
+            self.assertFalse(ok)
+            self.assertTrue(any("protocol mismatch" in d
+                                for d in daemon.diag))
+
+    def test_ready_file_validation_requires_all_handles(self):
+        from feedback import servercov
+        self.assertEqual(
+            servercov._valid_ready_detail({
+                "ready": True, "enabled_handles": 100, "protocol": 1}),
+            (True, 100))
+        self.assertEqual(
+            servercov._valid_ready_detail({
+                "ready": True, "enabled_handles": 1, "protocol": 1}),
+            (False, 1))
+        self.assertEqual(
+            servercov._valid_ready_detail({
+                "ready": True, "enabled_handles": 100}),
+            (False, 100))
+
+    def test_end_round_collect_accepts_path_with_spaces(self):
+        reset = json.dumps({
+            "ok": True, "cmd": "reset", "protocol": 1,
+            "enabled_handles": 100}) + "\n"
+        response = json.dumps({
+            "ok": True, "cmd": "collect", "protocol": 1,
+            "round_id": 7, "handles": 100}) + "\n"
+        with tempfile.TemporaryDirectory() as round_dir:
+            spaced = os.path.join(round_dir, "round with space")
+            os.makedirs(spaced)
+            out_path = os.path.join(spaced, "server.kcov.jsonl")
+            with open(out_path, "w", encoding="utf-8") as handle:
+                handle.write('{"pcs":[]}\n')
+            sock = _FakeSocket([reset, response])
+            with mock.patch("feedback.servercov._connect_unix",
+                            return_value=sock):
+                daemon = ServerCovDaemon(
+                    "", "/tmp/test-server-cov.sock", owned=False)
+                self.assertTrue(daemon.start(spaced))
+                self.assertTrue(daemon.end_round(spaced, 7, collect=True))
+            expected = ("COLLECT 7 %s\n" % out_path).encode("utf-8")
+            self.assertEqual(sock.sent[1], expected)
+
+    def test_end_round_reset_uses_reset_command(self):
+        response = json.dumps({
+            "ok": True, "cmd": "reset", "protocol": 1,
+            "enabled_handles": 100}) + "\n"
+        with tempfile.TemporaryDirectory() as round_dir:
+            sock = _FakeSocket([response, response])
+            with mock.patch("feedback.servercov._connect_unix",
+                            return_value=sock):
+                daemon = ServerCovDaemon(
+                    "", "/tmp/test-server-cov.sock", owned=False)
+                self.assertTrue(daemon.start(round_dir))
+                self.assertTrue(
+                    daemon.end_round(round_dir, 8, collect=False))
+            self.assertEqual(sock.sent[1], b"RESET\n")
+
+    def test_end_round_collect_failure_closes_socket(self):
+        start = json.dumps({
+            "ok": True, "cmd": "reset", "protocol": 1,
+            "enabled_handles": 100}) + "\n"
+        fail = json.dumps({
+            "ok": False, "cmd": "collect", "protocol": 1,
+            "error": "write failed"}) + "\n"
+        with tempfile.TemporaryDirectory() as round_dir:
+            sock = _FakeSocket([start, fail])
+            with mock.patch("feedback.servercov._connect_unix",
+                            return_value=sock):
+                daemon = ServerCovDaemon(
+                    "", "/tmp/test-server-cov.sock", owned=False)
+                self.assertTrue(daemon.start(round_dir))
+                self.assertFalse(daemon.end_round(round_dir, 1))
+            self.assertTrue(sock.closed)
+            self.assertTrue(any("write failed" in d for d in daemon.diag))
+
+    def test_ready_file_old_binary_reports_rebuild(self):
+        from feedback import servercov
+
+        class FakeProc:
+            returncode = 2
+
+            def poll(self):
+                return 2
+
+        with tempfile.TemporaryDirectory() as work_dir:
+            ready = os.path.join(work_dir, "server_cov.ready")
+            ok, _detail, error = servercov._wait_ready_file(
+                ready, FakeProc(), 0.05)
+            self.assertFalse(ok)
+            self.assertIn("rebuild", error)
+
+    def test_ready_file_rejects_partial_handles(self):
+        from feedback import servercov
+
+        class FakeProc:
+            returncode = None
+
+            def poll(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as work_dir:
+            ready = os.path.join(work_dir, "server_cov.ready")
+            with open(ready, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "ready": True, "enabled_handles": 1,
+                    "protocol": 1, "mode": "daemon"}, handle)
+            ok, detail, error = servercov._wait_ready_file(
+                ready, FakeProc(), 0.5)
+            self.assertFalse(ok)
+            self.assertEqual(detail["enabled_handles"], 1)
+            self.assertIn("not ready", error)
+
+    def test_owned_close_sends_stop(self):
+        response = json.dumps({
+            "ok": True, "cmd": "stop", "protocol": 1}) + "\n"
+        with tempfile.TemporaryDirectory() as work_dir:
+            class FakeProc:
+                def __init__(self):
+                    self.waited = False
 
                 def poll(self):
                     return None
+
+                def wait(self, timeout=None):
+                    self.waited = True
+                    return 0
 
                 def terminate(self):
                     pass
@@ -701,24 +904,108 @@ class ServerCovReadyTest(unittest.TestCase):
                 def kill(self):
                     pass
 
-                def wait(self, timeout=None):
-                    return 0
+            proc = FakeProc()
+            sock = _FakeSocket([response])
+            daemon = ServerCovDaemon(
+                "fake-cov", work_dir=work_dir, owned=True)
+            daemon.proc = proc
+            daemon._sock = sock
+            daemon.close()
+            self.assertEqual(sock.sent, [b"STOP\n"])
+            self.assertTrue(proc.waited)
+            self.assertIsNone(daemon.proc)
 
-            with mock.patch("feedback.servercov.subprocess.Popen", FakePopen):
-                daemon = ServerCovDaemon("fake-server-cov")
-                daemon.ready_timeout = timeout
-                ok = daemon.start(round_dir)
-            return ok, daemon.diag
+    def test_owned_paths_use_private_temp_dir_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as base:
+            daemon = ServerCovDaemon(
+                "fake-cov", work_dir=base, owned=True)
+            sock, ready, pid, log = daemon._owned_paths()
+            owned_dir = daemon._owned_dir
+            self.assertTrue(os.path.isdir(owned_dir))
+            self.assertTrue(sock.startswith(owned_dir) or
+                            os.path.dirname(sock) == "/run")
+            self.assertEqual(os.path.dirname(ready), owned_dir)
+            self.assertEqual(os.path.dirname(pid), owned_dir)
+            self.assertEqual(os.path.dirname(log), owned_dir)
+            daemon._cleanup_owned_files()
+            self.assertFalse(os.path.exists(owned_dir))
+            self.assertEqual(os.listdir(base), [])
 
-    def test_ready_status_success(self):
-        ok, diag = self._run({"ready": True, "enabled_handles": 100})
-        self.assertTrue(ok)
-        self.assertEqual(diag, [])
+    def test_end_round_without_socket_never_spawns(self):
+        daemon = ServerCovDaemon("fake-cov", owned=True)
+        with mock.patch.object(
+                daemon, "ensure_started",
+                side_effect=AssertionError("must not ensure")) as ensure, \
+                tempfile.TemporaryDirectory() as round_dir:
+            self.assertFalse(daemon.end_round(round_dir, 1, collect=False))
+            self.assertFalse(daemon.end_round(round_dir, 1, collect=True))
+            ensure.assert_not_called()
 
-    def test_no_handles_is_unavailable(self):
-        ok, diag = self._run({"ready": True, "enabled_handles": 0})
-        self.assertFalse(ok)
-        self.assertTrue(any("not ready" in d for d in diag))
+    def test_stop_daemon_socket_waits_for_daemon_cleanup(self):
+        from feedback import servercov
+        response = json.dumps({
+            "ok": True, "cmd": "stop", "protocol": 1}) + "\n"
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "server_cov.sock")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("stale")
+            sock = _FakeSocket([response])
+            with mock.patch.object(
+                    servercov, "_connect_unix", return_value=sock):
+                self.assertFalse(servercov.stop_daemon_socket(
+                    path, timeout=0.05))
+            self.assertTrue(os.path.exists(path))
+            # When the daemon removes its own socket after disabling KCOV,
+            # the waiter succeeds without unlinking it itself.
+            sock = _FakeSocket([response])
+            remover = threading.Thread(
+                target=lambda: (time.sleep(0.05), os.unlink(path)))
+            remover.start()
+            try:
+                with mock.patch.object(
+                        servercov, "_connect_unix", return_value=sock):
+                    self.assertTrue(servercov.stop_daemon_socket(
+                        path, timeout=1.0))
+            finally:
+                remover.join()
+            self.assertFalse(os.path.exists(path))
+
+    def test_stop_daemon_socket_removes_only_stale_socket(self):
+        from feedback import servercov
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "server_cov.sock")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("stale")
+            with mock.patch.object(
+                    servercov, "_connect_unix",
+                    side_effect=ConnectionRefusedError()):
+                self.assertTrue(servercov.stop_daemon_socket(
+                    path, timeout=0.05))
+            self.assertFalse(os.path.exists(path))
+
+    def test_owned_cleanup_failure_paths_remove_temp_dir(self):
+        with tempfile.TemporaryDirectory() as base:
+            daemon = ServerCovDaemon(
+                "missing-binary", work_dir=base, owned=True)
+            with mock.patch(
+                    "feedback.servercov.subprocess.Popen",
+                    side_effect=OSError("no such binary")):
+                self.assertFalse(daemon._spawn_owned())
+            self.assertEqual(os.listdir(base), [])
+            self.assertEqual(daemon._owned_dir, "")
+
+    def test_session_does_not_create_feedback_tmp_server_cov(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch(
+                    "feedback.session.ServerCovDaemon.ensure_started",
+                    return_value=True):
+                session = FeedbackSession(
+                    root, "nfs", [root], enabled=True,
+                    server_cov_bin="fake-cov", trace_drain_ms=0)
+            self.assertFalse(os.path.exists(os.path.join(
+                root, "feedback_tmp", "server_cov")))
+            self.assertEqual(session.server_cov.work_dir, "")
+            session.close()
 
 
 class TraceStatsTest(unittest.TestCase):
@@ -877,12 +1164,16 @@ class FeedbackRoundLifecycleTest(unittest.TestCase):
             self.assertEqual(trace.starts, 1)
             self.assertEqual(server.starts, 1)
             self.assertEqual(trace.stops, 1)
-            self.assertEqual(server.stops, 1)
+            self.assertEqual(server.stops, 0)
+            self.assertEqual(server.ends, 1)
+            self.assertEqual(server.rounds, [(1, True)])
             self.assertTrue(session.exec_ended)
             session.finish_round(True, snaps)
             self.assertEqual(trace.stops, 1)
-            self.assertEqual(server.stops, 1)
+            self.assertEqual(server.stops, 0)
             session.close()
+            self.assertEqual(server.closes, 1)
+            self.assertEqual(server.stops, 0)
 
     def test_close_removes_residual_temp_round(self):
         with tempfile.TemporaryDirectory() as root:
@@ -940,6 +1231,51 @@ class FeedbackRoundLifecycleTest(unittest.TestCase):
             self.assertTrue(failures[0]["diags"])
             session.close()
 
+    def test_end_exec_collect_failure_marks_not_ready_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            session.trace = _FakeDaemon()
+            server = _FailEndDaemon()
+            session.server_cov = server
+            session.begin_round(1)
+            session.end_exec()
+            self.assertFalse(session.server_cov_ready)
+            self.assertEqual(
+                session.summary()["server_cov_ready_failures"], 1)
+            self.assertTrue(any(
+                "server coverage collection failed" in d
+                for d in session.diags))
+            session.finish_round(True, [])
+            self.assertFalse(os.path.exists(
+                os.path.join(root, "feedback", "round-000001")))
+            self.assertEqual(
+                session.summary()["server_cov_ready_failures"], 1)
+            session.close()
+            self.assertEqual(server.closes, 1)
+
+    def test_discard_round_keeps_server_daemon_alive(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "nfs", [root], enabled=True,
+                                      trace_drain_ms=0)
+            session.trace = _FakeDaemon()
+            server = _FakeDaemon()
+            session.server_cov = server
+            session.begin_round(1)
+            session.end_exec(collect=False)
+            session.discard_round("aborted")
+            self.assertEqual(server.starts, 1)
+            self.assertEqual(server.ends, 1)
+            self.assertEqual(server.rounds, [(1, False)])
+            self.assertEqual(server.closes, 0)
+            self.assertEqual(server.stops, 0)
+            self.assertIsNotNone(session.begin_round(2))
+            session.discard_round("second")
+            self.assertEqual(server.starts, 2)
+            self.assertEqual(server.closes, 0)
+            session.close()
+            self.assertEqual(server.closes, 1)
+
     def test_end_exec_marks_daemon_dead_during_workload(self):
         with tempfile.TemporaryDirectory() as root:
             session = FeedbackSession(root, "nfs", [root], enabled=True,
@@ -969,6 +1305,135 @@ class FeedbackRoundLifecycleTest(unittest.TestCase):
             self.assertTrue(session.exec_ended)
             self.assertTrue(any("trace stop" in d for d in session.diags))
             session.close()
+
+    def test_execute_program_glusterfs_skips_kcov(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            os.makedirs(round_dir)
+            uc_calls = []
+
+            class FakeUcov:
+                def __init__(self, client, rdir, round_id=0):
+                    self.client = client
+                    self.round_dir = rdir
+                    self.round_id = round_id
+                    self.diag = []
+
+                def start(self):
+                    uc_calls.append(("start", self.client))
+                    return True
+
+                def stop(self):
+                    uc_calls.append(("stop", self.client))
+                    with open(os.path.join(
+                            self.round_dir,
+                            "client%d.ucov.jsonl" % self.client),
+                            "w", encoding="utf-8") as handle:
+                        handle.write(json.dumps({
+                            "source": "ucov-client", "pcs": [7]}) + "\n")
+                    return True
+
+            class FakeRecorder:
+                failed = False
+                diag = []
+
+                def __init__(self, **kwargs):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class FakeFuzzer:
+                invok = SimpleNamespace(tid="client0", top_dirs=[root])
+
+                def runTest(self, command, params, ano):
+                    pass
+
+            env = {
+                "HORCRUX_FEEDBACK_ROUND_DIR": round_dir,
+                "HORCRUX_FEEDBACK_ROUND_ID": "9",
+                "HORCRUX_FEEDBACK_DFS": "glusterfs",
+            }
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch("dfsFuzzer.CallRecorder", FakeRecorder), \
+                    mock.patch("dfsFuzzer.UcovClient", FakeUcov), \
+                    mock.patch("dfsFuzzer.KcovSampler",
+                               side_effect=AssertionError("KCOV used")):
+                Execute_Program(
+                    FakeFuzzer(), "create", ["a"], Ano.NORMAL).run()
+            self.assertEqual(uc_calls, [("start", 0), ("stop", 0)])
+            self.assertTrue(os.path.exists(
+                os.path.join(round_dir, "client0.ucov.jsonl")))
+            self.assertFalse(os.path.exists(
+                os.path.join(round_dir, "client0.kcov.jsonl")))
+
+    def test_execute_program_nfs_keeps_kcov(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            os.makedirs(round_dir)
+            calls = []
+
+            class FakeKcov:
+                def __init__(self):
+                    self.diag = []
+                    self.notes = []
+                    self.available = False
+                    self.fd = None
+
+                def __enter__(self):
+                    calls.append("enter")
+                    return self
+
+                def stop(self):
+                    calls.append("stop")
+
+                def read(self):
+                    calls.append("read")
+                    return [11], False
+
+                def __exit__(self, *args):
+                    calls.append("exit")
+
+            class FakeRecorder:
+                failed = False
+                diag = []
+
+                def __init__(self, **kwargs):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class FakeFuzzer:
+                invok = SimpleNamespace(tid="client1", top_dirs=[root])
+
+                def runTest(self, command, params, ano):
+                    pass
+
+            env = {
+                "HORCRUX_FEEDBACK_ROUND_DIR": round_dir,
+                "HORCRUX_FEEDBACK_ROUND_ID": "10",
+                "HORCRUX_FEEDBACK_DFS": "nfs",
+            }
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch("dfsFuzzer.CallRecorder", FakeRecorder), \
+                    mock.patch("dfsFuzzer.KcovSampler", FakeKcov), \
+                    mock.patch("dfsFuzzer._set_workload_comm"):
+                Execute_Program(
+                    FakeFuzzer(), "create", ["a"], Ano.NORMAL).run()
+            self.assertIn("enter", calls)
+            self.assertIn("read", calls)
+            with open(os.path.join(round_dir, "client1.kcov.jsonl"),
+                      encoding="utf-8") as handle:
+                row = json.loads(handle.readline())
+            self.assertEqual(row["pcs"], [11])
+            self.assertEqual(row["source"], "kcov")
 
     def test_begin_round_mkdir_failure_is_nonfatal(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1035,6 +1500,41 @@ class FeedbackRoundLifecycleTest(unittest.TestCase):
                 rows = list(csv.DictReader(handle))
             self.assertEqual(rows[0]["cli_pcs"], "0")
             self.assertTrue(any("invalid pcs" in d for d in session.diags))
+            session.close()
+
+    def test_finish_coverage_glusterfs_ignores_kcov(self):
+        with tempfile.TemporaryDirectory() as root:
+            session = FeedbackSession(root, "glusterfs", [root],
+                                      enabled=False, trace_drain_ms=0)
+            session.round_id = 1
+            final_dir = os.path.join(root, "final")
+            os.makedirs(final_dir)
+            with open(os.path.join(final_dir, "client0.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "source": "kcov", "pcs": [1, 2, 3]}) + "\n")
+            with open(os.path.join(final_dir, "server.kcov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "source": "kcov-server", "pcs": [9]}) + "\n")
+            with open(os.path.join(final_dir, "client0.ucov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "source": "ucov-client", "pcs": [4]}) + "\n")
+            with open(os.path.join(final_dir, "server.ucov.jsonl"),
+                      "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "source": "ucov-server", "pcs": [5, 6]}) + "\n")
+            self.assertTrue(session._finish_coverage(final_dir))
+            self.assertEqual(session.coverage_seen, {4})
+            self.assertEqual(session.server_seen, {5, 6})
+            with open(os.path.join(root, "coverage.csv"),
+                      encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(rows[0]["cli_pcs"], "1")
+            self.assertEqual(rows[0]["cli_total"], "1")
+            self.assertEqual(rows[0]["srv_pcs"], "2")
+            self.assertEqual(rows[0]["srv_total"], "2")
             session.close()
 
     def test_finish_coverage_unavailable_sample_is_diag(self):

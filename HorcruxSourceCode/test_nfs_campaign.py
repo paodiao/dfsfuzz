@@ -58,6 +58,40 @@ class NfsConfigTest(unittest.TestCase):
                     "--server-cov-bin", "/tmp/cov"]}, handle)
             config = campaign._load_fuzzer_config(path)
             self.assertEqual(config["dfs_type"], "nfs")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"fuzzer": fuzzer, "args": [
+                    "--dfs-type", "nfs", "--collect-feedback",
+                    "--trace-bin", "/tmp/trace",
+                    "--server-cov-bin", "/tmp/cov",
+                    "--server-cov-socket", "/tmp/override.sock"]}, handle)
+            with self.assertRaises(campaign.CampaignError):
+                campaign._load_fuzzer_config(path)
+
+    def test_start_daemon_helper_uses_campaign_socket(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = _args(temp)
+            proc = mock.Mock(pid=99)
+            with mock.patch.object(
+                    campaign.servercov, "launch_campaign_daemon",
+                    return_value=(proc, {"enabled_handles": 100})) as launch:
+                daemon = campaign._start_server_cov_daemon(
+                    args, {"server_cov_bin": "/tmp/cov"})
+            self.assertEqual(daemon["proc"], proc)
+            self.assertEqual(
+                daemon["socket_path"],
+                campaign._server_cov_daemon_paths(args)[0])
+            self.assertEqual(launch.call_args.args[0], "/tmp/cov")
+            with mock.patch.object(
+                    campaign.servercov, "stop_campaign_daemon",
+                    return_value=True) as stop:
+                campaign._stop_server_cov_daemon(daemon)
+            stop.assert_called_once()
+            self.assertEqual(stop.call_args.args[1], daemon["socket_path"])
+            with mock.patch.object(
+                    campaign.servercov, "stop_campaign_daemon",
+                    return_value=False):
+                with self.assertRaises(RuntimeError):
+                    campaign._stop_server_cov_daemon(daemon)
 
     def test_parse_defaults_and_hard_age_over_600(self):
         args = campaign._parse_args([
@@ -185,6 +219,22 @@ class NfsRecoveryTest(unittest.TestCase):
 
 
 class NfsMainTest(unittest.TestCase):
+    def setUp(self):
+        self._start_cov = mock.patch.object(
+            campaign, "_start_server_cov_daemon",
+            return_value={
+                "proc": mock.Mock(pid=456),
+                "socket_path": "/tmp/server_cov.sock",
+                "ready_path": "/tmp/server_cov.ready",
+                "pid_path": "/tmp/server_cov.pid",
+            })
+        self._stop_cov = mock.patch.object(
+            campaign, "_stop_server_cov_daemon")
+        self.start_cov = self._start_cov.start()
+        self.stop_cov = self._stop_cov.start()
+        self.addCleanup(self._start_cov.stop)
+        self.addCleanup(self._stop_cov.stop)
+
     @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
     def test_main_runs_one_segment_without_remount(self, _resume_ready):
         with tempfile.TemporaryDirectory() as temp:
@@ -239,7 +289,7 @@ class NfsMainTest(unittest.TestCase):
                         return_value=["fuzzer"]), \
                     mock.patch.object(
                         campaign.subprocess, "Popen",
-                        return_value=proc), \
+                        return_value=proc) as popen, \
                     mock.patch.object(
                         campaign.common, "_stop_fuzzer"), \
                     mock.patch.object(
@@ -259,6 +309,12 @@ class NfsMainTest(unittest.TestCase):
             self.assertEqual(state["total_fuzz_sec"], 1.0)
             self.assertEqual(state["next_segment"], 2)
             self.assertEqual(state["total_recoveries"], 0)
+            self.assertEqual(self.start_cov.call_count, 1)
+            self.assertEqual(self.stop_cov.call_count, 1)
+            command = popen.call_args.args[0]
+            index = command.index("--server-cov-socket")
+            self.assertEqual(
+                command[index + 1], "/tmp/server_cov.sock")
 
     @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
     def test_main_soft_remounts_after_previous_mount_failure(
@@ -496,6 +552,18 @@ class NfsStartupRecoveryTest(unittest.TestCase):
                 mock.patch.object(
                     campaign, "_recovery_source_available",
                     return_value=True))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign, "_start_server_cov_daemon",
+                    return_value={
+                        "proc": mock.Mock(pid=456),
+                        "socket_path": "/tmp/server_cov.sock",
+                        "ready_path": "/tmp/server_cov.ready",
+                        "pid_path": "/tmp/server_cov.pid",
+                    }))
+            stack.enter_context(
+                mock.patch.object(
+                    campaign, "_stop_server_cov_daemon"))
             stack.enter_context(
                 mock.patch.object(
                     campaign, "_check_nfs", return_value=(True, [])))

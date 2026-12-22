@@ -43,12 +43,42 @@ counters (minimal schema):
 ```
 
 This minimal schema does not include BPF ring-reserve failures; those still
-need a separate BPF drop map.  The NFS server collector uses the same handshake:
+need a separate BPF drop map.  The NFS server collector has two modes.  One-shot mode is kept for
+manual smoke/backward compatibility:
 
 ```text
 horcrux-cov-server --out <round-dir>/server.kcov.jsonl \
   --ready <round-dir>/server_cov.ready
 ```
+
+Persistent mode (used by `run_nfs_campaign.py` across fuzzer segments) owns
+one Unix-domain socket and keeps all 100 remote KCOV handles enabled:
+
+```text
+horcrux-cov-server --daemon --socket <sock> --ready <ready.json> \
+  [--pid-file <pid>]
+```
+
+Each handle `0x30+i` is enabled and later disabled by its own pthread owner;
+Linux KCOV allows only one remote KCOV per task.  Readiness is valid only
+when `ready` is true, `protocol == 1`, and `enabled_handles == 100`; partial
+enable is an error.  The socket line protocol is:
+
+```text
+RESET
+  -> {"ok":true,"cmd":"reset","protocol":1,"enabled_handles":100}
+COLLECT <round_id> <out_path>
+  -> {"ok":true,"cmd":"collect","protocol":1,"round_id":N,"handles":100}
+STOP
+  -> {"ok":true,"cmd":"stop","protocol":1}
+```
+
+`out_path` is the remainder of the line after the second space (spaces are
+supported).  `RESET` clears all handle areas; `COLLECT` snapshots raw PCs,
+clears the areas, and atomically writes JSONL rows with real `round_id`.
+One client connection is served at a time; EOF disconnects that client while
+the daemon stays alive.  On `STOP`/signal/parent death the owner threads call
+`KCOV_DISABLE` before the socket and pid files are removed.
 
 Each line uses the fields consumed by `dag_baseline`:
 

@@ -321,7 +321,13 @@ Enable it with ``--collect-feedback``; ``--dag-bin`` points at the built
 ``dag_baseline/cmd/horcrux-dag`` helper, ``--trace-bin`` optionally names the
 standalone native trace daemon, ``--server-cov-bin`` names the NFS remote
 KCOV collector, and ``--feedback-dir`` overrides the output root (default:
-the run directory).  For GlusterFS, ``--glusterfs-fuse-so`` names the
+the run directory).  ``--server-cov-socket`` attaches to a campaign-owned
+persistent NFS collector daemon (added by ``run_nfs_campaign.py``; standalone
+runs with only ``--server-cov-bin`` launch an owned daemon for the session).
+GlusterFS client coverage is userspace ucov only, matching
+EIFuzz/Monarch ``in_userspace=1``: the client child does not enable KCOV and
+session coverage ignores any ``*.kcov.jsonl`` files; NFS and HMDFS keep
+client KCOV.  For GlusterFS, ``--glusterfs-fuse-so`` names the
 instrumented ``fuse.so`` uprobe target, ``--trace-bpf`` optionally names the
 GlusterFS BPF object (omit it to use the default
 ``../bpf/glusterfs_nfs/glusterfs_trace.bpf.o`` next to the tracer binary),
@@ -346,9 +352,18 @@ expected to provide
 KCOV-instrumented HMDFS/NFS and instrumented GlusterFS with ``libucov.so``;
 Horcrux supplies the userspace collectors/loader.  The tracer and NFS
 server collector write per-round ``trace.ready``/``server_cov.ready`` status
-files before the workload starts; rebuild native binaries and Python
-together, because an old binary without ``--ready`` is treated as
-unavailable after a 10s timeout.  Build the helper with:
+files before the workload starts.  The NFS collector requires
+``protocol:1`` and ``enabled_handles:100`` in its ready status; a partial
+enable (for example a single-threaded old binary exposing only 1 handle) is
+an error, not a warning.  Rebuild native binaries and Python together
+(``make -C native cov`` after changing the collector), because an old binary
+without ``--daemon``/socket protocol is treated as unavailable.  Campaigns
+start one collector daemon before the first segment and keep it alive across
+all segments/recovery so sleeping ``nfsd`` threads remain armed; campaign
+``--server-cov-socket`` is reserved and cannot be set in the fuzzer config.
+Do not resume an old GlusterFS run-dir under the ucov-only client policy or
+reuse the old NFS run-dir after the 100-handle fix; start new run directories.
+Build the helper with:
 
 ```bash
 cd dag_baseline/cmd/horcrux-dag

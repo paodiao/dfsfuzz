@@ -47,7 +47,7 @@ $(HERE)trace/horcrux-trace-gfs: \
 cov: $(HERE)cov/horcrux-cov-server
 
 $(HERE)cov/horcrux-cov-server: $(HERE)cov/horcrux-cov-server.c
-	$(CC) -O2 -Wall -o $@ $<
+	$(CC) -O2 -Wall -pthread -o $@ $<
 
 ucov: $(HERE)ucov/libucov.so
 

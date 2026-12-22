@@ -128,6 +128,7 @@ class Config:
     dag_bin: str = ""
     trace_bin: str = ""
     server_cov_bin: str = ""
+    server_cov_socket: str = ""
     trace_bpf: str = ""
     glusterfs_fuse_so: str = ""
     glusterfs_trace_root: str = "test_dfs_fuzzer"
@@ -217,6 +218,7 @@ class Config:
             "dag_bin": self.dag_bin,
             "trace_bin": self.trace_bin,
             "server_cov_bin": self.server_cov_bin,
+            "server_cov_socket": self.server_cov_socket,
             "trace_bpf": self.trace_bpf,
             "glusterfs_fuse_so": self.glusterfs_fuse_so,
             "glusterfs_trace_root": self.glusterfs_trace_root,
@@ -339,6 +341,9 @@ def parse_args(argv=None) -> Config:
                         help="path to the horcrux-trace daemon")
     parser.add_argument("--server-cov-bin", default="",
                         help="path to the NFS remote KCOV collector")
+    parser.add_argument("--server-cov-socket", default="",
+                        help="Unix socket of a campaign-owned NFS remote "
+                             "KCOV daemon")
     parser.add_argument("--trace-bpf", default="",
                         help="BPF object path for horcrux-trace-gfs")
     parser.add_argument("--glusterfs-fuse-so", default="",
@@ -477,6 +482,7 @@ def parse_args(argv=None) -> Config:
         dag_bin=args.dag_bin,
         trace_bin=args.trace_bin,
         server_cov_bin=args.server_cov_bin,
+        server_cov_socket=args.server_cov_socket,
         trace_bpf=args.trace_bpf,
         glusterfs_fuse_so=args.glusterfs_fuse_so,
         glusterfs_trace_root=args.glusterfs_trace_root,

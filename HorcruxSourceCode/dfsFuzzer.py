@@ -2001,15 +2001,19 @@ class Execute_Program(multiprocessing.Process):
                     raise RuntimeError(
                         "ucov client start failed: %s" %
                         "; ".join(ucov.diag))
-            kcov = KcovSampler()
-            try:
-                kcov.__enter__()
-            except Exception as exc:
-                kcov.diag.append("KCOV init failed: %s" % exc)
+            # GlusterFS client coverage is userspace ucov only, matching
+            # EIFuzz/Monarch in_userspace=1.  NFS/HMDFS keep client KCOV.
+            kcov = None
+            if dfs_type != "glusterfs":
+                kcov = KcovSampler()
                 try:
-                    kcov.__exit__(None, None, None)
-                except Exception:
-                    pass
+                    kcov.__enter__()
+                except Exception as exc:
+                    kcov.diag.append("KCOV init failed: %s" % exc)
+                    try:
+                        kcov.__exit__(None, None, None)
+                    except Exception:
+                        pass
             try:
                 try:
                     with CallRecorder(
@@ -2036,28 +2040,30 @@ class Execute_Program(multiprocessing.Process):
                 except Exception as exc:
                     operation_error = exc
                 finally:
-                    try:
-                        kcov.stop()
-                        pcs, truncated = kcov.read()
-                        kcov_available = kcov.available
-                        kcov_error = "; ".join(kcov.diag)
-                        kcov_notes = list(kcov.notes)
-                        kcov_path = os.path.join(
-                            round_dir, "client%d.kcov.jsonl" % client)
-                        with open(kcov_path, "w", encoding="utf-8") as handle:
-                            handle.write(json.dumps({
-                                "round_id": round_id,
-                                "client": client,
-                                "source": "kcov",
-                                "pcs": pcs,
-                                "truncated": truncated,
-                                "available": kcov_available,
-                                "error": kcov_error,
-                                "notes": kcov_notes,
-                            }, sort_keys=True) + "\n")
-                    except Exception as exc:
-                        if operation_error is None:
-                            operation_error = exc
+                    if kcov is not None:
+                        try:
+                            kcov.stop()
+                            pcs, truncated = kcov.read()
+                            kcov_available = kcov.available
+                            kcov_error = "; ".join(kcov.diag)
+                            kcov_notes = list(kcov.notes)
+                            kcov_path = os.path.join(
+                                round_dir, "client%d.kcov.jsonl" % client)
+                            with open(kcov_path, "w",
+                                      encoding="utf-8") as handle:
+                                handle.write(json.dumps({
+                                    "round_id": round_id,
+                                    "client": client,
+                                    "source": "kcov",
+                                    "pcs": pcs,
+                                    "truncated": truncated,
+                                    "available": kcov_available,
+                                    "error": kcov_error,
+                                    "notes": kcov_notes,
+                                }, sort_keys=True) + "\n")
+                        except Exception as exc:
+                            if operation_error is None:
+                                operation_error = exc
                     try:
                         if ucov is not None and not ucov.stop():
                             if operation_error is None:
@@ -2067,13 +2073,15 @@ class Execute_Program(multiprocessing.Process):
                     except Exception as exc:
                         if operation_error is None:
                             operation_error = exc
-                    try:
-                        kcov.__exit__(None, None, None)
-                    except Exception as exc:
-                        if operation_error is None:
-                            operation_error = exc
+                    if kcov is not None:
+                        try:
+                            kcov.__exit__(None, None, None)
+                        except Exception as exc:
+                            if operation_error is None:
+                                operation_error = exc
             finally:
-                if kcov.available or kcov.fd is not None:
+                if kcov is not None and (
+                        kcov.available or kcov.fd is not None):
                     try:
                         kcov.__exit__(None, None, None)
                     except Exception:
@@ -2761,6 +2769,7 @@ def run_fuzzing(config):
             dag_bin=getattr(config, "dag_bin", ""),
             trace_bin=getattr(config, "trace_bin", ""),
             server_cov_bin=getattr(config, "server_cov_bin", ""),
+            server_cov_socket=getattr(config, "server_cov_socket", ""),
             trace_bpf=getattr(config, "trace_bpf", ""),
             glusterfs_fuse_so=getattr(config, "glusterfs_fuse_so", ""),
             glusterfs_trace_root=getattr(config, "glusterfs_trace_root", ""),

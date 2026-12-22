@@ -110,6 +110,7 @@ class FeedbackSession:
         dag_bin: str = "",
         trace_bin: str = "",
         server_cov_bin: str = "",
+        server_cov_socket: str = "",
         trace_bpf: str = "",
         glusterfs_fuse_so: str = "",
         glusterfs_trace_root: str = "",
@@ -146,6 +147,7 @@ class FeedbackSession:
         self.dag_bin = dag_bin
         self.trace_bin = trace_bin
         self.server_cov_bin = server_cov_bin
+        self.server_cov_socket = server_cov_socket
         self.trace_bpf = trace_bpf
         self.glusterfs_fuse_so = glusterfs_fuse_so
         self.glusterfs_trace_root = glusterfs_trace_root
@@ -156,13 +158,13 @@ class FeedbackSession:
             bpf_path=trace_bpf,
             trace_root=glusterfs_trace_root,
         )
-        self.server_cov = ServerCovDaemon(server_cov_bin)
+        self.root = os.path.join(run_dir, "feedback")
+        self.tmp_root = os.path.join(run_dir, "feedback_tmp")
+        self.server_cov = ServerCovDaemon(server_cov_bin, server_cov_socket)
         self.ucov_server = UcovServer() if (enabled and dfs_type == "glusterfs") else None
         self.ucov_clients = (UcovClientPool()
                              if (enabled and dfs_type == "glusterfs") else None)
         self.skip_root = bool(skip_root)
-        self.root = os.path.join(run_dir, "feedback")
-        self.tmp_root = os.path.join(run_dir, "feedback_tmp")
         self.manager_log_path = os.path.join(run_dir, "manager.log")
         self._stats_lock = threading.Lock()
         self._stats_stop = threading.Event()
@@ -248,6 +250,14 @@ class FeedbackSession:
                 if self.ucov_clients is not None:
                     self.ucov_clients.close()
                 raise
+            if self.dfs_type == "nfs":
+                try:
+                    if not self.server_cov.ensure_started():
+                        self.diags.append(
+                            "server coverage collector initialization "
+                            "failed")
+                except Exception as exc:
+                    self._diag_exc("server cov initialization", exc)
             self._start_stats_thread()
 
     # ------------------------------------------------------------------
@@ -635,8 +645,11 @@ class FeedbackSession:
             return
         try:
             has_collector = (
-                bool(self.trace.binary) or bool(self.server_cov.binary)
-                or self.ucov_server is not None)
+                bool(self.trace.binary) or
+                bool(getattr(self.server_cov, "configured", False)) or
+                bool(self.server_cov.binary) or
+                bool(getattr(self.server_cov, "socket_path", "")) or
+                self.ucov_server is not None)
             if collect and self.trace_drain_ms > 0 and has_collector:
                 time.sleep(self.trace_drain_ms / 1000.0)
         except Exception as exc:
@@ -657,12 +670,31 @@ class FeedbackSession:
                     setattr(self, attr, False)
                     setattr(self, counter, getattr(self, counter) + 1)
                 self.diags.append(message)
-        for label, stop in (("trace stop", self.trace.stop),
-                            ("server cov stop", self.server_cov.stop)):
+        try:
+            self.trace.stop()
+        except Exception as exc:
+            self._diag_exc("end_exec trace stop", exc)
+        if self.dfs_type == "nfs":
             try:
-                stop()
+                if collect and self.server_cov_ready:
+                    ok = self.server_cov.end_round(
+                        self.round_dir, self.round_id, collect=True)
+                    if not ok:
+                        if self.server_cov_ready:
+                            self.server_cov_ready = False
+                            self.server_cov_ready_failures += 1
+                        self.diags.append(
+                            "server coverage collection failed this round")
+                        self._record_collector_failure()
+                else:
+                    self.server_cov.end_round(
+                        self.round_dir, self.round_id, collect=False)
             except Exception as exc:
-                self._diag_exc("end_exec " + label, exc)
+                if collect and self.server_cov_ready:
+                    self.server_cov_ready = False
+                    self.server_cov_ready_failures += 1
+                    self._record_collector_failure()
+                self._diag_exc("end_exec server cov", exc)
         if self.ucov_server is not None:
             if collect:
                 try:
@@ -698,12 +730,10 @@ class FeedbackSession:
             if not self.trace_ready or (
                     self.dfs_type == "nfs" and not self.server_cov_ready):
                 self._record_collector_failure()
-            for label, stop in (("trace stop", self.trace.stop),
-                                ("server cov stop", self.server_cov.stop)):
-                try:
-                    stop()
-                except Exception as exc:
-                    self._diag_exc("discard_round " + label, exc)
+            try:
+                self.trace.stop()
+            except Exception as exc:
+                self._diag_exc("discard_round trace stop", exc)
             for label, reset in (
                     ("ucov clients reset", self.ucov_clients),
                     ("ucov server reset", self.ucov_server)):
@@ -819,12 +849,14 @@ class FeedbackSession:
                     self.end_exec(collect=False)
                 except Exception as exc:
                     self._diag_exc("close end_exec", exc)
-            for label, stop in (("trace stop", self.trace.stop),
-                                ("server cov stop", self.server_cov.stop)):
-                try:
-                    stop()
-                except Exception as exc:
-                    self._diag_exc("close " + label, exc)
+            try:
+                self.trace.stop()
+            except Exception as exc:
+                self._diag_exc("close trace stop", exc)
+            try:
+                self.server_cov.close()
+            except Exception as exc:
+                self._diag_exc("close server cov", exc)
             for label, component in (("ucov server", self.ucov_server),
                                      ("ucov clients", self.ucov_clients)):
                 if component is not None:
@@ -1075,6 +1107,8 @@ class FeedbackSession:
             return False
         for name in names:
             if not name.endswith((".kcov.jsonl", ".ucov.jsonl")):
+                continue
+            if self.dfs_type == "glusterfs" and name.endswith(".kcov.jsonl"):
                 continue
             parse_diags: List[str] = []
             rows = read_jsonl(os.path.join(final_dir, name), parse_diags)
