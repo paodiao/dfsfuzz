@@ -13,6 +13,8 @@ import os
 import time
 from typing import Dict, List, Optional
 
+from .kcov import suspend_active_kcov
+
 
 class CallRecorder:
     def __init__(
@@ -43,10 +45,11 @@ class CallRecorder:
         if not self.enabled:
             return self
         try:
-            os.makedirs(self.round_dir, exist_ok=True)
-            path = os.path.join(
-                self.round_dir, "client%d.calls.jsonl" % self.client)
-            self._handle = open(path, "w", encoding="utf-8", buffering=1)
+            with suspend_active_kcov():
+                os.makedirs(self.round_dir, exist_ok=True)
+                path = os.path.join(
+                    self.round_dir, "client%d.calls.jsonl" % self.client)
+                self._handle = open(path, "w", encoding="utf-8", buffering=1)
             self._install()
         except Exception as exc:
             self.failed = True
@@ -68,12 +71,14 @@ class CallRecorder:
         self._handle = None
         if handle is not None:
             try:
-                handle.flush()
+                with suspend_active_kcov():
+                    handle.flush()
             except Exception as exc:
                 self.failed = True
                 self.diag.append("recorder flush failed: %s" % exc)
             try:
-                handle.close()
+                with suspend_active_kcov():
+                    handle.close()
             except Exception as exc:
                 self.failed = True
                 self.diag.append("recorder close failed: %s" % exc)
@@ -87,11 +92,13 @@ class CallRecorder:
         self._handle = None
         if handle is not None:
             try:
-                handle.flush()
+                with suspend_active_kcov():
+                    handle.flush()
             except Exception:
                 pass
             try:
-                handle.close()
+                with suspend_active_kcov():
+                    handle.close()
             except Exception:
                 pass
 
@@ -152,34 +159,35 @@ class CallRecorder:
     ) -> None:
         if not self.enabled or self._handle is None:
             return
-        try:
-            text = self._path_text(path)
-            text2 = self._path_text(path2) if path2 is not None else ""
-            if text is None or text2 is None or not self._under_mount(text):
-                return
-            now = time.monotonic_ns()
-            self.seq += 1
-            payload = {
-                "schema_version": 1,
-                "seq": self.seq,
-                "op_id": self.op_id,
-                "round_id": self.round_id,
-                "client": self.client,
-                "pid": os.getpid(),
-                "api_name": api_name,
-                "call_name": call_name,
-                "path": text,
-                "path2": text2,
-                "fd": fd,
-                "flags": flags,
-                "fd_derived": bool(fd_derived),
-                "start_ns": start_ns if start_ns is not None else now,
-                "end_ns": end_ns if end_ns is not None else now,
-                "ret": ret,
-            }
-            self._handle.write(json.dumps(payload, sort_keys=True) + "\n")
-        except Exception as exc:
-            self._disable("recorder write failed: %s" % exc)
+        with suspend_active_kcov():
+            try:
+                text = self._path_text(path)
+                text2 = self._path_text(path2) if path2 is not None else ""
+                if text is None or text2 is None or not self._under_mount(text):
+                    return
+                now = time.monotonic_ns()
+                self.seq += 1
+                payload = {
+                    "schema_version": 1,
+                    "seq": self.seq,
+                    "op_id": self.op_id,
+                    "round_id": self.round_id,
+                    "client": self.client,
+                    "pid": os.getpid(),
+                    "api_name": api_name,
+                    "call_name": call_name,
+                    "path": text,
+                    "path2": text2,
+                    "fd": fd,
+                    "flags": flags,
+                    "fd_derived": bool(fd_derived),
+                    "start_ns": start_ns if start_ns is not None else now,
+                    "end_ns": end_ns if end_ns is not None else now,
+                    "ret": ret,
+                }
+                self._handle.write(json.dumps(payload, sort_keys=True) + "\n")
+            except Exception as exc:
+                self._disable("recorder write failed: %s" % exc)
 
     # ------------------------------------------------------------------
     # wrappers
@@ -232,12 +240,13 @@ class CallRecorder:
                              flags=int(flags), ret=-int(exc.errno or errno.EIO),
                              start_ns=start, end_ns=time.monotonic_ns())
                 raise
-            text = self._path_text(path)
-            if text is not None and self._under_mount(text):
-                self.fd_path[int(fd)] = text
-            self._record("os.open", "open", path, fd=int(fd),
-                         flags=int(flags), ret=int(fd), start_ns=start,
-                         end_ns=time.monotonic_ns())
+            with suspend_active_kcov():
+                text = self._path_text(path)
+                if text is not None and self._under_mount(text):
+                    self.fd_path[int(fd)] = text
+                self._record("os.open", "open", path, fd=int(fd),
+                             flags=int(flags), ret=int(fd), start_ns=start,
+                             end_ns=time.monotonic_ns())
             return fd
 
         os.open = wrapped
@@ -268,29 +277,30 @@ class CallRecorder:
                              start_ns=start, end_ns=time.monotonic_ns(),
                              fd_derived=fd_derived)
                 raise
-            path = args[path_arg] if len(args) > path_arg else ""
-            fd = -1
-            if fd_derived:
-                try:
-                    fd = int(path)
-                except (TypeError, ValueError):
-                    fd = -1
-                path = self.fd_path.get(fd, "")
-                ret = self._ret_of(value)
-            else:
-                ret = 0
-            flags = 0
-            if name == "chmod" and len(args) > 1:
-                try:
-                    flags = int(args[1])
-                except (TypeError, ValueError):
-                    flags = 0
-            self._record("os." + name, call_name, path, fd=fd,
-                         flags=flags, ret=ret, start_ns=start,
-                         end_ns=time.monotonic_ns(),
-                         fd_derived=fd_derived)
-            if call_name == "close" and fd in self.fd_path:
-                self.fd_path.pop(fd, None)
+            with suspend_active_kcov():
+                path = args[path_arg] if len(args) > path_arg else ""
+                fd = -1
+                if fd_derived:
+                    try:
+                        fd = int(path)
+                    except (TypeError, ValueError):
+                        fd = -1
+                    path = self.fd_path.get(fd, "")
+                    ret = self._ret_of(value)
+                else:
+                    ret = 0
+                flags = 0
+                if name == "chmod" and len(args) > 1:
+                    try:
+                        flags = int(args[1])
+                    except (TypeError, ValueError):
+                        flags = 0
+                self._record("os." + name, call_name, path, fd=fd,
+                             flags=flags, ret=ret, start_ns=start,
+                             end_ns=time.monotonic_ns(),
+                             fd_derived=fd_derived)
+                if call_name == "close" and fd in self.fd_path:
+                    self.fd_path.pop(fd, None)
             return value
 
         setattr(os, name, wrapped)
@@ -308,19 +318,26 @@ class CallRecorder:
             try:
                 value = original(src, dst, *args, **kwargs)
             except OSError as exc:
-                first, second = (src, dst) if path_is_first else (dst, src)
-                if call_name not in ("rename", "link") or self._under_mount(second):
-                    self._record("os." + name, call_name, first, second,
-                                 ret=-int(exc.errno or errno.EIO),
-                                 start_ns=start, end_ns=time.monotonic_ns())
+                with suspend_active_kcov():
+                    first, second = ((src, dst) if path_is_first
+                                     else (dst, src))
+                    if (call_name not in ("rename", "link") or
+                            self._under_mount(second)):
+                        self._record(
+                            "os." + name, call_name, first, second,
+                            ret=-int(exc.errno or errno.EIO),
+                            start_ns=start, end_ns=time.monotonic_ns())
                 raise
             # rename: Path=old, Path2=new.
             # link/symlink: Path=new linkpath, Path2=existing source/target.
-            first, second = (src, dst) if path_is_first else (dst, src)
-            if call_name in ("rename", "link") and not self._under_mount(second):
-                return value
-            self._record("os." + name, call_name, first, second,
-                         ret=0, start_ns=start, end_ns=time.monotonic_ns())
+            with suspend_active_kcov():
+                first, second = (src, dst) if path_is_first else (dst, src)
+                if (call_name in ("rename", "link") and
+                        not self._under_mount(second)):
+                    return value
+                self._record("os." + name, call_name, first, second,
+                             ret=0, start_ns=start,
+                             end_ns=time.monotonic_ns())
             return value
 
         setattr(os, name, wrapped)
@@ -340,12 +357,13 @@ class CallRecorder:
                 raise
             end = time.monotonic_ns()
             # The DAG model treats listdir as open + getdents64 + close.
-            self._record("os.listdir", "open", path, ret=0,
-                         start_ns=start, end_ns=end)
-            self._record("os.listdir", "getdents64", path, ret=len(value),
-                         start_ns=start, end_ns=end)
-            self._record("os.listdir", "close", path, ret=0,
-                         start_ns=start, end_ns=end)
+            with suspend_active_kcov():
+                self._record("os.listdir", "open", path, ret=0,
+                             start_ns=start, end_ns=end)
+                self._record("os.listdir", "getdents64", path,
+                             ret=len(value), start_ns=start, end_ns=end)
+                self._record("os.listdir", "close", path, ret=0,
+                             start_ns=start, end_ns=end)
             return value
 
         os.listdir = wrapped

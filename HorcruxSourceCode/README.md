@@ -327,7 +327,10 @@ runs with only ``--server-cov-bin`` launch an owned daemon for the session).
 GlusterFS client coverage is userspace ucov only, matching
 EIFuzz/Monarch ``in_userspace=1``: the client child does not enable KCOV and
 session coverage ignores any ``*.kcov.jsonl`` files; NFS and HMDFS keep
-client KCOV.  For GlusterFS, ``--glusterfs-fuse-so`` names the
+client KCOV.  For NFS/HMDFS the client KCOV sampler pauses around local
+logging/call-recorder writes, ``os.urandom`` and workload sleeps so those
+ext4/RNG/timer paths do not inflate DFS coverage; mount syscalls remain
+sampled.  For GlusterFS, ``--glusterfs-fuse-so`` names the
 instrumented ``fuse.so`` uprobe target, ``--trace-bpf`` optionally names the
 GlusterFS BPF object (omit it to use the default
 ``../bpf/glusterfs_nfs/glusterfs_trace.bpf.o`` next to the tracer binary),

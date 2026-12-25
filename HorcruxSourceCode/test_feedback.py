@@ -17,7 +17,8 @@ from types import SimpleNamespace
 
 from feedback.callrecorder import CallRecorder
 from feedback.fs_md import project_fs_md, testdir_ino
-from feedback.kcov import KCOV_ENTRIES, KcovSampler
+from feedback.kcov import (KCOV_DISABLE, KCOV_ENABLE, KCOV_ENTRIES,
+                           KCOV_TRACE_PC, KcovSampler, suspend_active_kcov)
 from feedback.servercov import ServerCovDaemon
 from feedback.report import COVERAGE_HEADER, DAG_HEADER, append_csv
 from feedback.session import FeedbackSession, check_feedback_root
@@ -416,6 +417,125 @@ class KcovReadTest(unittest.TestCase):
         self.assertFalse(sampler.available)
         self.assertTrue(any("KCOV enable failed" in d for d in sampler.diag))
         self.assertTrue(any("python mmap failed" in n for n in sampler.notes))
+
+    def test_suspend_resume_is_nested(self):
+        from feedback import kcov as kcov_mod
+        fake_fcntl = mock.Mock()
+        fake_fcntl.ioctl.return_value = 0
+        sampler = KcovSampler()
+        sampler.fd = 10
+        sampler.enabled = True
+        sampler._paused = False
+        sampler._suspend_depth = 0
+        with mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
+                mock.patch.object(kcov_mod, "_ACTIVE_SAMPLER", sampler):
+            with suspend_active_kcov():
+                with suspend_active_kcov():
+                    self.assertTrue(sampler._paused)
+                    self.assertEqual(fake_fcntl.ioctl.call_count, 1)
+                self.assertTrue(sampler._paused)
+                self.assertEqual(fake_fcntl.ioctl.call_count, 1)
+            self.assertFalse(sampler._paused)
+        self.assertEqual(fake_fcntl.ioctl.call_count, 2)
+        first = fake_fcntl.ioctl.call_args_list[0].args
+        second = fake_fcntl.ioctl.call_args_list[1].args
+        self.assertEqual(first, (10, KCOV_DISABLE, 0))
+        self.assertEqual(second, (10, KCOV_ENABLE, KCOV_TRACE_PC))
+
+    def test_suspend_no_active_is_noop(self):
+        from feedback import kcov as kcov_mod
+        with mock.patch.object(kcov_mod, "_ACTIVE_SAMPLER", None):
+            with suspend_active_kcov():
+                pass
+
+    def test_suspend_failure_does_not_raise_or_resume(self):
+        from feedback import kcov as kcov_mod
+        fake_fcntl = mock.Mock()
+        fake_fcntl.ioctl.side_effect = OSError("denied")
+        sampler = KcovSampler()
+        sampler.fd = 10
+        sampler.enabled = True
+        with mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
+                mock.patch.object(kcov_mod, "_ACTIVE_SAMPLER", sampler):
+            with suspend_active_kcov():
+                pass
+        self.assertFalse(sampler._paused)
+        self.assertEqual(fake_fcntl.ioctl.call_count, 1)
+        self.assertTrue(any("suspend failed" in d for d in sampler.diag))
+
+    def test_stop_when_paused_does_not_double_disable(self):
+        from feedback import kcov as kcov_mod
+        fake_fcntl = mock.Mock()
+        fake_fcntl.ioctl.return_value = 0
+        sampler = KcovSampler()
+        sampler.fd = 10
+        sampler.enabled = True
+        with mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
+                mock.patch.object(kcov_mod, "_ACTIVE_SAMPLER", sampler):
+            self.assertTrue(sampler.suspend())
+            sampler.stop()
+        self.assertFalse(sampler.enabled)
+        self.assertFalse(sampler._paused)
+        self.assertEqual(fake_fcntl.ioctl.call_count, 1)
+
+
+class CallRecorderKcovTest(unittest.TestCase):
+    def _fake_suspend(self, events):
+        @contextlib.contextmanager
+        def fake():
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+        return fake
+
+    def test_record_writes_inside_suspend(self):
+        with tempfile.TemporaryDirectory() as root:
+            mount = os.path.join(root, "mnt")
+            round_dir = os.path.join(root, "round")
+            os.makedirs(mount)
+            os.makedirs(round_dir)
+            events = []
+            recorder = CallRecorder(
+                round_dir=round_dir, client=0, mount=mount)
+            recorder._handle = open(
+                os.path.join(round_dir, "client0.calls.jsonl"), "w",
+                encoding="utf-8")
+            with mock.patch("feedback.callrecorder.suspend_active_kcov",
+                            self._fake_suspend(events)):
+                recorder._record(
+                    "os.stat", "stat", os.path.join(mount, "a"))
+            recorder._handle.close()
+            recorder._handle = None
+            self.assertEqual(events, ["enter", "exit"])
+
+    def test_sleep_and_urandom_use_suspend(self):
+        import dfsFuzzer
+        events = []
+        with mock.patch("dfsFuzzer.suspend_active_kcov",
+                        self._fake_suspend(events)):
+            dfsFuzzer._sleep_without_kcov(0)
+            data = dfsFuzzer._urandom_without_kcov(4)
+        self.assertEqual(len(data), 4)
+        self.assertEqual(events, ["enter", "exit", "enter", "exit"])
+
+    def test_logging_handler_wraps_open_and_emit(self):
+        import dfsFuzzer
+        import logging
+        events = []
+        with tempfile.TemporaryDirectory() as root:
+            log_path = os.path.join(root, "x.log")
+            with mock.patch("dfsFuzzer.suspend_active_kcov",
+                            self._fake_suspend(events)):
+                handler = dfsFuzzer._KcovAwareFileHandler(log_path)
+                logger = logging.Logger("kcov-aware-test")
+                logger.setLevel(logging.INFO)
+                logger.addHandler(handler)
+                logger.info("hello")
+                handler.close()
+        self.assertGreaterEqual(events.count("enter"), 2)
+        self.assertEqual(events.count("enter"), events.count("exit"))
 
 
 class UcovBoundsTest(unittest.TestCase):

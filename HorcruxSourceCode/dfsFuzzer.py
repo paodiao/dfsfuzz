@@ -60,7 +60,7 @@ from guidance_state import (GuidanceError, apply_sparse_weights,
                             random_state_from_json, save_guidance,
                             sparse_weight_count, sparse_weights)
 from feedback.callrecorder import CallRecorder
-from feedback.kcov import KcovSampler
+from feedback.kcov import KcovSampler, suspend_active_kcov
 from feedback.session import FeedbackSession, check_feedback_root
 from feedback.ucov import UcovClient
 
@@ -75,6 +75,32 @@ USEC_PER_SEC = 1000000.0
 # this should be a parameter but we'll just lower it to 70% for now
 # FIXME: should be able to calculate default based on thread count, etc.
 pct_files_min = 70
+
+
+class _KcovAwareFileHandler(logging.FileHandler):
+    def _open(self):
+        with suspend_active_kcov():
+            return super()._open()
+
+    def emit(self, record):
+        with suspend_active_kcov():
+            super().emit(record)
+
+
+class _KcovAwareStreamHandler(logging.StreamHandler):
+    def emit(self, record):
+        with suspend_active_kcov():
+            super().emit(record)
+
+
+def _sleep_without_kcov(seconds):
+    with suspend_active_kcov():
+        time.sleep(seconds)
+
+
+def _urandom_without_kcov(size):
+    with suspend_active_kcov():
+        return os.urandom(size)
 
 # we have to support a variety of python environments,
 # so for optional features don't blow up if they aren't there, just remember
@@ -681,9 +707,9 @@ class Eris:
             self.log = logging.getLogger(self.tid)
             self.loggers[self.tid] = self.log
             if self.log_to_stderr:
-                h = logging.StreamHandler()
+                h = _KcovAwareStreamHandler()
             else:
-                h = logging.FileHandler(self.log_fn())
+                h = _KcovAwareFileHandler(self.log_fn())
             log_format = self.tid + " %(asctime)s - %(levelname)s - %(message)s"
             formatter = logging.Formatter(log_format)
             h.setFormatter(formatter)
@@ -941,11 +967,11 @@ class Eris:
                 delay_time = delay_time * 1.5
                 if delay_time > 2.0:
                     delay_time = 2.0
-                time.sleep(delay_time)
+                _sleep_without_kcov(delay_time)
             gateinfo = os.stat(self.starting_gate)
             synch_time = gateinfo.st_mtime + 3.0 - time.time()
             if synch_time > 0.0:
-                time.sleep(synch_time)
+                _sleep_without_kcov(synch_time)
             if synch_time < 0.0:
                 self.log.warn("other threads may have already started")
             if self.verbose:
@@ -1279,7 +1305,7 @@ class Eris:
                 try:
                     os.makedirs(unique_dpath, 0o777)
                     if debug_timeout:
-                        time.sleep(1)
+                        _sleep_without_kcov(1)
                 except OSError as e:
                     if not (e.errno == errno.EEXIST and self.is_shared_dir):
                         raise e
@@ -1294,7 +1320,7 @@ class Eris:
         fd = -1
         try:
             fd = os.open(fn, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY)
-            time.sleep(self.op_delay_sec)
+            _sleep_without_kcov(self.op_delay_sec)
             self.add_generated_files(fn)
             self.log.info(
                 "COMMAND: fd = os.open(%s,os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY)"
@@ -1310,7 +1336,7 @@ class Eris:
                 rszbytes = next_kb * self.BYTES_PER_KB
                 # Per-file random content: identical deterministic buffers
                 # would make the CRC comparison blind to content corruption.
-                data = os.urandom(rszbytes)
+                data = _urandom_without_kcov(rszbytes)
                 written = os.write(fd, data)
                 self.log.info(
                     "COMMAND: os.write(fd, <random %d bytes>)"
@@ -1346,7 +1372,7 @@ class Eris:
                 "COMMAND: os.mkdir(%s)"
                 % dir_name
             )
-            time.sleep(self.op_delay_sec)
+            _sleep_without_kcov(self.op_delay_sec)
         # except OSError as e:
         #     if e.errno == errno.ENOENT and self.dirs_on_demand:
         #         os.makedirs(os.path.dirname(dir))
@@ -1404,7 +1430,7 @@ class Eris:
         fn2 = opRands[1]
         self.op_starttime()
         os.symlink(fn, fn2)
-        time.sleep(self.op_delay_sec)
+        _sleep_without_kcov(self.op_delay_sec)
         # self.add_generated_files(fn2)
         self.log.info(
             "COMMAND: os.symlink(%s, %s)"
@@ -1420,7 +1446,7 @@ class Eris:
         fn2 = opRands[1]
         self.op_starttime()
         os.link(fn, fn2)
-        time.sleep(self.op_delay_sec)
+        _sleep_without_kcov(self.op_delay_sec)
         # self.add_generated_files(fn2)
         self.log.info(
             "COMMAND: os.link(%s, %s)"
@@ -1500,7 +1526,7 @@ class Eris:
             while remaining_kb > 0:
                 next_kb = min(remaining_kb, rszkb)
                 rszbytes = next_kb * self.BYTES_PER_KB
-                data = os.urandom(rszbytes)
+                data = _urandom_without_kcov(rszbytes)
                 written = os.write(fd, data)
                 self.log.info(
                     "COMMAND: os.write(fd, <random %d bytes>)"

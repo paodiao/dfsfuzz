@@ -1119,6 +1119,21 @@ read PCs
 当成真实零覆盖。buffer 满时 `truncated:true` 也记 diag；native NFS
 collector 使用同样的 `max_pcs = area_size - 1` 边界。
 
+NFS/HMDFS 的 client KCOV 窗口只统计 workload 的 DFS 路径：在本地
+bookkeeping/噪声操作周围用可重入的 `KCOV_DISABLE`/`KCOV_ENABLE`
+暂停采样（不改变原 syscall、日志或调用记录内容），包括：
+
+- `invoke_logs-clientN.log` 的打开/写入/flush（KCOV-aware logging handler）；
+- `clientN.calls.jsonl` 的打开、记录写入和 flush/close（CallRecorder）；
+- `do_create`/`do_write` 内的 `os.urandom()`；
+- workload 内的 `time.sleep()`（op delay）；
+- CallRecorder wrapper 的路径解析/JSON/getpid 等后置 bookkeeping。
+
+挂载点上的 `os.open/write/close/stat/unlink/mkdir/rmdir/rename/symlink/link/chmod`
+以及 `shutil.rmtree/scandir` 等仍处于 KCOV 启用窗口。GlusterFS 没有
+active `KcovSampler`，这些 suspend 调用为 no-op；因口径改变，旧的
+NFS/HMDFS run-dir 不应与新口径结果混用。
+
 ### 10.2 NFS server remote KCOV
 
 实现：`HorcruxSourceCode/native/cov/horcrux-cov-server`，只使用

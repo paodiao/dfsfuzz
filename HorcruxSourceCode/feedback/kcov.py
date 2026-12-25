@@ -11,7 +11,8 @@ import ctypes
 import mmap
 import os
 import struct
-from typing import List, Optional, Tuple
+from contextlib import contextmanager
+from typing import Iterator, List, Optional, Tuple
 
 
 KCOV_INIT_TRACE = 0x80086301
@@ -41,6 +42,8 @@ class KcovSampler:
         self._libc = None
         self.diag: List[str] = []
         self.notes: List[str] = []
+        self._paused = False
+        self._suspend_depth = 0
 
     @property
     def available(self) -> bool:
@@ -91,6 +94,10 @@ class KcovSampler:
                 self._ctypes_map(KCOV_ENTRIES * 8)
             fcntl.ioctl(self.fd, KCOV_ENABLE, KCOV_TRACE_PC)
             self.enabled = True
+            self._paused = False
+            self._suspend_depth = 0
+            global _ACTIVE_SAMPLER
+            _ACTIVE_SAMPLER = self
         except Exception as exc:
             self.diag.append("KCOV enable failed: %s" % exc)
             self._close()
@@ -99,15 +106,64 @@ class KcovSampler:
     def __exit__(self, exc_type, exc, tb) -> None:
         self._close()
 
-    def stop(self) -> None:
-        if self.fd is not None and self.enabled:
+    def _clear_active(self) -> None:
+        global _ACTIVE_SAMPLER
+        if _ACTIVE_SAMPLER is self:
+            _ACTIVE_SAMPLER = None
+
+    def suspend(self) -> bool:
+        """Temporarily disable KCOV for local/noise work.
+
+        Repeated/nested calls are reference counted; the first call issues
+        KCOV_DISABLE and the last resume issues KCOV_ENABLE.
+        """
+        if not self.enabled or self.fd is None:
+            return False
+        if self._suspend_depth == 0:
+            if self._paused:
+                return False
             try:
                 import fcntl
                 fcntl.ioctl(self.fd, KCOV_DISABLE, 0)
             except OSError as exc:
-                self.diag.append("KCOV disable failed: %s" % exc)
-            finally:
-                self.enabled = False
+                self.diag.append("KCOV suspend failed: %s" % exc)
+                return False
+            self._paused = True
+        self._suspend_depth += 1
+        return True
+
+    def resume(self) -> None:
+        if self._suspend_depth <= 0:
+            return
+        self._suspend_depth -= 1
+        if self._suspend_depth != 0 or not self._paused:
+            return
+        if not self.enabled or self.fd is None:
+            self._paused = False
+            return
+        try:
+            import fcntl
+            fcntl.ioctl(self.fd, KCOV_ENABLE, KCOV_TRACE_PC)
+        except Exception as exc:
+            self.diag.append("KCOV resume failed: %s" % exc)
+            self.enabled = False
+            self._paused = False
+            self._clear_active()
+        else:
+            self._paused = False
+
+    def stop(self) -> None:
+        if self.fd is not None and self.enabled:
+            if not self._paused:
+                try:
+                    import fcntl
+                    fcntl.ioctl(self.fd, KCOV_DISABLE, 0)
+                except OSError as exc:
+                    self.diag.append("KCOV disable failed: %s" % exc)
+            self.enabled = False
+        self._paused = False
+        self._suspend_depth = 0
+        self._clear_active()
 
     def _close(self) -> None:
         try:
@@ -164,3 +220,19 @@ class KcovSampler:
         except (struct.error, ValueError) as exc:
             self.diag.append("KCOV read failed: %s" % exc)
             return [], True
+
+
+_ACTIVE_SAMPLER: Optional[KcovSampler] = None
+
+
+@contextmanager
+def suspend_active_kcov() -> Iterator[None]:
+    """Suspend the process-local KCOV sampler, if one is active."""
+    sampler = _ACTIVE_SAMPLER
+    if sampler is None or not sampler.suspend():
+        yield
+        return
+    try:
+        yield
+    finally:
+        sampler.resume()
