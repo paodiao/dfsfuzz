@@ -97,6 +97,9 @@ def _three_distinct_nonroot_paths(value: Any,
     return items  # type: ignore[return-value]
 
 
+HMDFS_CID_SIZE = 64
+
+
 def _parse_cids(value: Any, field: str) -> Tuple[str, str, str]:
     items = core.three_distinct_strings(value, field)
     for index, cid in enumerate(items):
@@ -108,6 +111,10 @@ def _parse_cids(value: Any, field: str) -> Tuple[str, str, str]:
                 cid in (".", ".."):
             raise core.ConfigError(
                 "%s[%d] has invalid characters: %r" % (field, index, cid))
+        if len(cid.encode("utf-8")) > HMDFS_CID_SIZE:
+            raise core.ConfigError(
+                "%s[%d] exceeds %d bytes (%d)" %
+                (field, index, HMDFS_CID_SIZE, len(cid.encode("utf-8"))))
     return items
 
 
@@ -185,16 +192,8 @@ def parse_campaign_config(value: Any) -> HmdfsCampaignConfig:
                     "%s and %s must not contain each other" %
                     (label_a, label_b))
 
-    protected: List[Tuple[str, str]] = []
-    for label, group in (
-        ("campaign.mounts", mounts),
-        ("campaign.sources", sources),
-        ("campaign.baselines", baselines),
-    ):
-        for index, path in enumerate(group):
-            protected.append(("%s[%d]" % (label, index), path))
     for index, log_path in enumerate(agent_logs):
-        for label, path in protected:
+        for label, path in disjoint:
             if core.path_within(path, log_path) or \
                     core.path_within(log_path, path):
                 raise core.ConfigError(
@@ -202,7 +201,7 @@ def parse_campaign_config(value: Any) -> HmdfsCampaignConfig:
                     % (index, label))
     for field_name, target in (("campaign.run_dir", run_dir),
                                ("campaign.feedback_dir", feedback_dir)):
-        for label, path in protected:
+        for label, path in disjoint:
             if core.path_within(path, target) or \
                     core.path_within(target, path):
                 raise core.ConfigError(

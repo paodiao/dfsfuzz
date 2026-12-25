@@ -65,6 +65,7 @@ DEFAULT_INIT_IP = "127.0.0.1"
 DEFAULT_BASE_PORT = 12345
 DEFAULT_TOP_NAME = "merge_view"
 HMDFS_FSTYPES = ("hmdfs",)
+HMDFS_CID_SIZE = 64
 
 SIGTERM = int(getattr(signal, "SIGTERM", 15))
 SIGKILL = int(getattr(signal, "SIGKILL", 9))
@@ -126,6 +127,9 @@ def parse_cids(value: str, expected: int = 3) -> list[str]:
                              (index, cid))
         if "<FILL_" in cid:
             raise ValueError("cids[%d] still contains a placeholder" % index)
+        if len(cid.encode("utf-8")) > HMDFS_CID_SIZE:
+            raise ValueError("cids[%d] exceeds %d bytes (%d)" %
+                             (index, HMDFS_CID_SIZE, len(cid.encode("utf-8"))))
     if len(set(parts)) != expected:
         raise ValueError("cids values must be distinct")
     return parts
@@ -163,9 +167,11 @@ def validate_agent_local3(agent_bin: str, agent_pattern: str) -> None:
         raise ValueError(
             "single-host local3 mode requires an hmdfs_agent_local3 binary: %s"
             % agent_bin)
-    if not agent_pattern or any(ch in agent_pattern for ch in "\r\n\0"):
-        raise ValueError("agent-pattern must be a non-empty single line")
-    if "local3" not in agent_pattern:
+    if not agent_pattern or any(ch in agent_pattern for ch in "\r\n\0") or \
+            any(ch.isspace() for ch in agent_pattern):
+        raise ValueError(
+            "agent-pattern must be a non-empty single line without whitespace")
+    if "<FILL_" in agent_pattern or "local3" not in agent_pattern:
         raise ValueError(
             "single-host local3 mode requires agent-pattern containing "
             "'local3': %r" % agent_pattern)
@@ -303,7 +309,7 @@ def discover_agent_pids(agent_pattern: str, mounts: list[str], *,
         if idx not in result:
             continue
         raw_mp = kv.get("mount_point", "")
-        if raw_mp and posixpath.normpath(raw_mp) != norm_mounts[idx]:
+        if not raw_mp or posixpath.normpath(raw_mp) != norm_mounts[idx]:
             continue
         result[idx].append(pid)
     return result
@@ -311,7 +317,7 @@ def discover_agent_pids(agent_pattern: str, mounts: list[str], *,
 
 def listening_tcp_ports(*, proc_net_root: str = "/proc/net",
                         init_ip: str = "127.0.0.1") -> set[int]:
-    """Read listening TCP ports directly from /proc/net/tcp{,6}."""
+    """Read listening IPv4 TCP ports directly from /proc/net/tcp."""
     ports: set[int] = set()
     tcp_path = os.path.join(proc_net_root, "tcp")
     try:
@@ -506,6 +512,8 @@ def _mount_node(source: str, mount: str, cache: str, timeout: float) -> None:
     os.makedirs(cache, exist_ok=True)
     if is_mounted(mount):
         die("refusing to mount over existing mount: %s" % mount)
+    if os.listdir(mount):
+        die("mountpoint is not empty and is not mounted: %s" % mount)
     opts = "merge,local_dst=%s,cache_dir=%s" % (mount, cache)
     run(["mount", "-t", "hmdfs", "-o", opts, source, mount], timeout=timeout)
     if not is_mounted(mount):
@@ -680,15 +688,9 @@ def validate_topology_paths(mounts: list[str], sources: list[str],
                     "%s (%s) and %s (%s) must not contain each other" %
                     (label_a, path_a, label_b, path_b))
 
-    protected = [("mount[%d]" % i, posixpath.normpath(p))
-                 for i, p in enumerate(mounts)] + \
-                [("source[%d]" % i, posixpath.normpath(p))
-                 for i, p in enumerate(sources)] + \
-                [("baseline[%d]" % i, posixpath.normpath(p))
-                 for i, p in enumerate(baselines)]
     for i, log_path in enumerate(agent_logs):
         norm_log = posixpath.normpath(log_path)
-        for label, p in protected:
+        for label, p in disjoint_dirs:
             if _path_within_posix(p, norm_log) or \
                     _path_within_posix(norm_log, p):
                 raise ValueError(
@@ -756,6 +758,7 @@ def remount_cluster(
     for mount in mounts:
         _umount(mount, umount_timeout, allow_lazy=allow_lazy_umount)
 
+    per_node_counts: list[tuple[int, int]] = []
     if seed_sources:
         run(["sync"], timeout=30)
         total_entries = 0
@@ -775,6 +778,7 @@ def remount_cluster(
             if base_counts != src_counts:
                 die("seeded baseline/source mismatch at node %d: "
                     "baseline=%s source=%s" % (index, base_counts, src_counts))
+            per_node_counts.append(src_counts)
             total_entries += src_counts[0] + src_counts[1]
             log("seeded HMDFS node %d: files=%d dirs=%d" %
                 (index, src_counts[0], src_counts[1]))
@@ -807,12 +811,30 @@ def remount_cluster(
                  skip_peer_check=skip_peer_check)
 
     if seed_sources and not skip_peer_check:
-        view_counts = [count_tree(os.path.join(m, top_name)) for m in mounts]
-        if view_counts[0][0] + view_counts[0][1] <= 0:
-            die("HMDFS merge_view is empty after seeding: %s" % mounts[0])
-        if len(set(view_counts)) != 1:
-            die("HMDFS merge_view counts differ across mounts after seeding: "
-                "%s" % (view_counts,))
+        expected_min_files = sum(c[0] for c in per_node_counts)
+        expected_min_dirs = max((c[1] for c in per_node_counts), default=0)
+        deadline = time.monotonic() + max(0.0, float(verify_timeout))
+        while True:
+            view_counts = [count_tree(os.path.join(m, top_name)) for m in mounts]
+            ready = (
+                len(set(view_counts)) == 1 and
+                view_counts[0][0] + view_counts[0][1] > 0 and
+                view_counts[0][0] >= expected_min_files and
+                view_counts[0][1] >= expected_min_dirs
+            )
+            if ready:
+                break
+            if time.monotonic() >= deadline:
+                if view_counts[0][0] + view_counts[0][1] <= 0:
+                    die("HMDFS merge_view is empty after seeding: %s" %
+                        mounts[0])
+                if len(set(view_counts)) != 1:
+                    die("HMDFS merge_view counts differ across mounts after "
+                        "seeding: %s" % (view_counts,))
+                die("HMDFS merge_view appears incomplete after seeding: "
+                    "counts=%s expected files>=%d dirs>=%d" %
+                    (view_counts, expected_min_files, expected_min_dirs))
+            time.sleep(0.5)
         log("all three HMDFS mounts see the seeded merge_view: "
             "files=%d dirs=%d" % view_counts[0])
 

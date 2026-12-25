@@ -162,7 +162,14 @@ class HmdfsConfigTest(unittest.TestCase):
             ["--segment-sec", "12m"],
             ["--setup-agent-bin", "/home/hmdfs_agent"],
             ["--setup-agent-pattern", "hmdfs_agent"],
+            ["--setup-agent-pattern", "hmdfs_agent_local3 extra"],
             ["--setup-base-port", "65534"],
+            ["--stop-grace-sec", "-1"],
+            ["--term-grace-sec", "nan"],
+            ["--setup-agent-logs", "/var/cache/hmdfs/100/a0.log",
+             "/var/log/hmdfs/agent1.log", "/var/log/hmdfs/agent2.log"],
+            ["--feedback-dir", "/mnt/hmdfs/100/non_account/fb"],
+            ["--feedback-dir", "/var/cache/hmdfs/100/fb"],
         ]
         for extra in bad_extras:
             with self.subTest(extra=extra):
@@ -507,6 +514,298 @@ class HmdfsMainTest(unittest.TestCase):
                 rc = campaign.main([])
             self.assertEqual(rc, 0)
             remount.assert_called_once()
+
+    @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
+    def test_main_reconciles_checkpoint_without_double_count(
+            self, _resume_ready):
+        with tempfile.TemporaryDirectory() as temp:
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            state["total_fuzz_sec"] = 50.0
+            campaign.common._write_campaign_state(temp, state)
+            fuzzer_cfg = self._make_fuzzer_cfg(temp)
+            args = campaign._parse_args([
+                "--run-dir", temp,
+                "--mounts", "/mnt/hmdfs/100/non_account",
+                "/mnt/hmdfs/101/non_account", "/mnt/hmdfs/102/non_account",
+                "--setup-cids", SAMPLE_CIDS,
+                "--fuzzer-config", fuzzer_cfg,
+                "--setup-path", __file__,
+                "--total-fuzz-sec", "52",
+                "--allow-missing-guidance",
+            ])
+            summary = {
+                "startup_ok": True,
+                "startup_allowed": True,
+                "stop_reason": "duration",
+                "elapsed_sec": 1.0,
+                "bugs": 0,
+            }
+
+            def fake_monitor(_proc, _args, _start, *, state, base_total,
+                             base_invocation):
+                state["total_fuzz_sec"] = base_total + 2.0
+                state["last_invocation_fuzz_sec"] = base_invocation + 2.0
+                state["last_segment_elapsed_sec"] = 2.0
+                return "exited"
+
+            with mock.patch.object(campaign, "_parse_args", return_value=args), \
+                    mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(campaign.os, "geteuid",
+                                      return_value=0, create=True), \
+                    mock.patch.object(campaign.common, "_acquire_lock",
+                                      return_value=mock.Mock()), \
+                    mock.patch.object(campaign.common,
+                                      "_install_signal_handlers",
+                                      return_value={}), \
+                    mock.patch.object(campaign.common,
+                                      "_restore_signal_handlers"), \
+                    mock.patch.object(campaign, "_check_hmdfs",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign, "_fast_health",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign.subprocess, "Popen",
+                                      return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(campaign, "_monitor_hmdfs_fuzzer",
+                                      side_effect=fake_monitor), \
+                    mock.patch.object(campaign.common, "_stop_fuzzer"), \
+                    mock.patch.object(campaign.common, "_read_summary",
+                                      side_effect=[None, summary]):
+                rc = campaign.main([])
+            self.assertEqual(rc, 0)
+            loaded = campaign.common._load_campaign_state(temp)
+            self.assertEqual(loaded["total_fuzz_sec"], 52.0)
+            self.assertEqual(loaded["last_invocation_fuzz_sec"], 2.0)
+
+    @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
+    def test_main_stops_on_new_bug_when_bug_recovery_disabled(
+            self, _resume_ready):
+        with tempfile.TemporaryDirectory() as temp:
+            fuzzer_cfg = self._make_fuzzer_cfg(temp)
+            args = campaign._parse_args([
+                "--run-dir", temp,
+                "--mounts", "/mnt/hmdfs/100/non_account",
+                "/mnt/hmdfs/101/non_account", "/mnt/hmdfs/102/non_account",
+                "--setup-cids", SAMPLE_CIDS,
+                "--fuzzer-config", fuzzer_cfg,
+                "--setup-path", __file__,
+                "--total-fuzz-sec", "10m",
+                "--no-recover-on-bug",
+                "--allow-missing-guidance",
+            ])
+            summary = {
+                "startup_ok": True,
+                "startup_allowed": True,
+                "stop_reason": "duration",
+                "elapsed_sec": 2.0,
+                "bugs": 1,
+            }
+            with mock.patch.object(campaign, "_parse_args", return_value=args), \
+                    mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(campaign.os, "geteuid",
+                                      return_value=0, create=True), \
+                    mock.patch.object(campaign.common, "_acquire_lock",
+                                      return_value=mock.Mock()), \
+                    mock.patch.object(campaign.common,
+                                      "_install_signal_handlers",
+                                      return_value={}), \
+                    mock.patch.object(campaign.common,
+                                      "_restore_signal_handlers"), \
+                    mock.patch.object(campaign, "_check_hmdfs",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign, "_fast_health",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign.subprocess, "Popen",
+                                      return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(campaign, "_monitor_hmdfs_fuzzer",
+                                      return_value="exited"), \
+                    mock.patch.object(campaign.common, "_stop_fuzzer"), \
+                    mock.patch.object(campaign.common, "_read_summary",
+                                      side_effect=[None, summary]):
+                rc = campaign.main([])
+            self.assertEqual(rc, 3)
+
+    @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
+    def test_main_runs_pending_recovery_before_checking_mounts(
+            self, _resume_ready):
+        with tempfile.TemporaryDirectory() as temp:
+            campaign.common._write_pending(temp, "stalled", segment=1)
+            fuzzer_cfg = self._make_fuzzer_cfg(temp)
+            args = campaign._parse_args([
+                "--run-dir", temp,
+                "--mounts", "/mnt/hmdfs/100/non_account",
+                "/mnt/hmdfs/101/non_account", "/mnt/hmdfs/102/non_account",
+                "--setup-cids", SAMPLE_CIDS,
+                "--fuzzer-config", fuzzer_cfg,
+                "--setup-path", __file__,
+                "--total-fuzz-sec", "1",
+                "--allow-missing-guidance",
+            ])
+            summary = {
+                "startup_ok": True,
+                "startup_allowed": True,
+                "stop_reason": "duration",
+                "elapsed_sec": 2.0,
+                "bugs": 0,
+            }
+            recovered = []
+
+            def fake_recovery(parsed, _state, _cfg, reason, seg):
+                recovered.append((reason, seg))
+                campaign.common._clear_pending(parsed.run_dir)
+                return True
+
+            with mock.patch.object(campaign, "_parse_args", return_value=args), \
+                    mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(campaign.os, "geteuid",
+                                      return_value=0, create=True), \
+                    mock.patch.object(campaign.common, "_acquire_lock",
+                                      return_value=mock.Mock()), \
+                    mock.patch.object(campaign.common,
+                                      "_install_signal_handlers",
+                                      return_value={}), \
+                    mock.patch.object(campaign.common,
+                                      "_restore_signal_handlers"), \
+                    mock.patch.object(campaign, "_check_hmdfs",
+                                      return_value=(False, ["unmounted"])) as check_call, \
+                    mock.patch.object(campaign, "_fast_health",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign, "_perform_recovery",
+                                      side_effect=fake_recovery), \
+                    mock.patch.object(campaign.subprocess, "Popen",
+                                      return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(campaign, "_monitor_hmdfs_fuzzer",
+                                      return_value="exited"), \
+                    mock.patch.object(campaign.common, "_stop_fuzzer"), \
+                    mock.patch.object(campaign.common, "_read_summary",
+                                      side_effect=[None, summary]):
+                rc = campaign.main([])
+            self.assertEqual(rc, 0)
+            self.assertEqual(recovered, [("stalled", 1)])
+            check_call.assert_not_called()
+
+    @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
+    def test_main_stops_on_guidance_regression(self, _resume_ready):
+        with tempfile.TemporaryDirectory() as temp:
+            fuzzer_cfg = self._make_fuzzer_cfg(temp)
+            args = campaign._parse_args([
+                "--run-dir", temp,
+                "--mounts", "/mnt/hmdfs/100/non_account",
+                "/mnt/hmdfs/101/non_account", "/mnt/hmdfs/102/non_account",
+                "--setup-cids", SAMPLE_CIDS,
+                "--fuzzer-config", fuzzer_cfg,
+                "--setup-path", __file__,
+                "--total-fuzz-sec", "10m",
+            ])
+            prev_guidance = {
+                "iteration": 10, "max_period": 50.0,
+                "last_confirm_period": 20.0, "update_count": 3,
+                "last_update_iteration": 9, "baseline_dirty": False,
+                "baseline_dirty_since_iteration": -1,
+                "weights": {"r": {"p": 2}}, "nondefault_weights": 1,
+            }
+            regressed_guidance = dict(prev_guidance, update_count=1)
+            summary = {
+                "startup_ok": True,
+                "startup_allowed": True,
+                "stop_reason": "duration",
+                "elapsed_sec": 2.0,
+                "bugs": 0,
+            }
+            with mock.patch.object(campaign, "_parse_args", return_value=args), \
+                    mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(campaign.os, "geteuid",
+                                      return_value=0, create=True), \
+                    mock.patch.object(campaign.common, "_acquire_lock",
+                                      return_value=mock.Mock()), \
+                    mock.patch.object(campaign.common,
+                                      "_install_signal_handlers",
+                                      return_value={}), \
+                    mock.patch.object(campaign.common,
+                                      "_restore_signal_handlers"), \
+                    mock.patch.object(campaign, "_check_hmdfs",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign, "_fast_health",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign.common, "_read_guidance",
+                                      side_effect=[prev_guidance,
+                                                   regressed_guidance]), \
+                    mock.patch.object(campaign.subprocess, "Popen",
+                                      return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(campaign, "_monitor_hmdfs_fuzzer",
+                                      return_value="exited"), \
+                    mock.patch.object(campaign.common, "_stop_fuzzer"), \
+                    mock.patch.object(campaign.common, "_read_summary",
+                                      side_effect=[None, summary]):
+                rc = campaign.main([])
+            self.assertEqual(rc, 6)
+
+    @mock.patch.object(campaign.common, "_resume_ready", return_value=False)
+    def test_main_escalates_repeated_mount_failure_to_recovery(
+            self, _resume_ready):
+        with tempfile.TemporaryDirectory() as temp:
+            state = dict(campaign.DEFAULT_CAMPAIGN_STATE)
+            state["consecutive_mount_failures"] = 1
+            campaign.common._write_campaign_state(temp, state)
+            fuzzer_cfg = self._make_fuzzer_cfg(temp)
+            args = campaign._parse_args([
+                "--run-dir", temp,
+                "--mounts", "/mnt/hmdfs/100/non_account",
+                "/mnt/hmdfs/101/non_account", "/mnt/hmdfs/102/non_account",
+                "--setup-cids", SAMPLE_CIDS,
+                "--fuzzer-config", fuzzer_cfg,
+                "--setup-path", __file__,
+                "--total-fuzz-sec", "1",
+                "--allow-missing-guidance",
+            ])
+            summaries = [
+                {
+                    "startup_ok": True, "startup_allowed": True,
+                    "stop_reason": "oracle_errors", "elapsed_sec": 0.2,
+                    "bugs": 0,
+                },
+                {
+                    "startup_ok": True, "startup_allowed": True,
+                    "stop_reason": "duration", "elapsed_sec": 2.0,
+                    "bugs": 0,
+                },
+            ]
+            recovered = []
+
+            def fake_recovery(parsed, _state, _cfg, reason, seg):
+                recovered.append((reason, seg))
+                campaign.common._clear_pending(parsed.run_dir)
+                return True
+
+            with mock.patch.object(campaign, "_parse_args", return_value=args), \
+                    mock.patch.object(campaign.os, "name", "posix"), \
+                    mock.patch.object(campaign.os, "geteuid",
+                                      return_value=0, create=True), \
+                    mock.patch.object(campaign.common, "_acquire_lock",
+                                      return_value=mock.Mock()), \
+                    mock.patch.object(campaign.common,
+                                      "_install_signal_handlers",
+                                      return_value={}), \
+                    mock.patch.object(campaign.common,
+                                      "_restore_signal_handlers"), \
+                    mock.patch.object(campaign, "_check_hmdfs",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign, "_fast_health",
+                                      return_value=(True, [])), \
+                    mock.patch.object(campaign, "_remount_hmdfs"), \
+                    mock.patch.object(campaign, "_perform_recovery",
+                                      side_effect=fake_recovery), \
+                    mock.patch.object(campaign.subprocess, "Popen",
+                                      side_effect=[mock.Mock(returncode=0),
+                                                   mock.Mock(returncode=0)]), \
+                    mock.patch.object(campaign, "_monitor_hmdfs_fuzzer",
+                                      return_value="exited"), \
+                    mock.patch.object(campaign.common, "_stop_fuzzer"), \
+                    mock.patch.object(campaign.common, "_read_summary",
+                                      side_effect=[None, summaries[0],
+                                                   summaries[1]]):
+                rc = campaign.main([])
+            self.assertEqual(rc, 0)
+            self.assertEqual(recovered, [("oracle_errors", 1)])
 
 
 class HmdfsMonitorTest(unittest.TestCase):

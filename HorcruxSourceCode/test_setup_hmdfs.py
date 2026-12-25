@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import socket
 import struct
@@ -53,6 +55,7 @@ class SetupHmdfsParseTests(unittest.TestCase):
             ["--cids", "a;a;c", "--dry-run"],
             ["--cids", "a;<FILL_CID1>;c", "--dry-run"],
             ["--cids", "a;b/c;d", "--dry-run"],
+            ["--cids", "%s;cid1;cid2" % ("a" * 65), "--dry-run"],
             ["--cids", SAMPLE_CIDS, "--base-port", "65534", "--dry-run"],
             ["--cids", SAMPLE_CIDS, "--base-port", "0", "--dry-run"],
             ["--cids", SAMPLE_CIDS, "--init-ip", "not-an-ip", "--dry-run"],
@@ -60,6 +63,8 @@ class SetupHmdfsParseTests(unittest.TestCase):
              "--dry-run"],
             ["--cids", SAMPLE_CIDS, "--agent-pattern", "hmdfs_agent",
              "--dry-run"],
+            ["--cids", SAMPLE_CIDS, "--agent-pattern",
+             "hmdfs_agent_local3 extra", "--dry-run"],
             ["--cids", SAMPLE_CIDS, "--top-name", "a/b", "--dry-run"],
             ["--cids", SAMPLE_CIDS, "--restore-from-baseline", "--dry-run"],
             ["--cids", SAMPLE_CIDS, "--mounts", "/a", "/a", "/c", "--dry-run"],
@@ -68,6 +73,10 @@ class SetupHmdfsParseTests(unittest.TestCase):
              "/var/cache/hmdfs/101", "/var/cache/hmdfs/102", "--dry-run"],
             ["--cids", SAMPLE_CIDS, "--agent-logs",
              "/home/baseline/hmdfs/100/agent0.log",
+             "/var/log/hmdfs/agent1.log", "/var/log/hmdfs/agent2.log",
+             "--dry-run"],
+            ["--cids", SAMPLE_CIDS, "--agent-logs",
+             "/var/cache/hmdfs/100/agent0.log",
              "/var/log/hmdfs/agent1.log", "/var/log/hmdfs/agent2.log",
              "--dry-run"],
         ]
@@ -92,6 +101,11 @@ class SetupHmdfsHealthAndProcTests(unittest.TestCase):
                 "/home/HorcruxSourceCode/hmdfs_agent_local3",
                 "local_idx=0", "mount_point=" + mounts[0],
             ], state="Z")
+            # Agent without mount_point= must NOT match.
+            _write_fake_proc(proc, 102, [
+                "/home/HorcruxSourceCode/hmdfs_agent_local3",
+                "node_num=3", "local_idx=0",
+            ])
             # Live agents (including single-quoted arg style for idx=2).
             _write_fake_proc(proc, 200, [
                 "/home/HorcruxSourceCode/hmdfs_agent_local3",
@@ -111,7 +125,7 @@ class SetupHmdfsHealthAndProcTests(unittest.TestCase):
             self.assertEqual(
                 setup.all_matching_agent_pids("hmdfs_agent_local3",
                                               proc_root=proc),
-                [200, 201, 202])
+                [102, 200, 201, 202])
 
     def test_listening_tcp_ports_parses_proc_net_tcp(self):
         with tempfile.TemporaryDirectory() as proc_net:
@@ -358,7 +372,35 @@ class SetupHmdfsFlowTests(unittest.TestCase):
                 sum(1 for cmd in commands if cmd[0] == "rsync"), 3)
 
             # Seed from 3 seed_sources: 6 rsync calls (baseline + source x 3)
+            # and merged view count must cover all 3 nodes' files.
             commands.clear()
+
+            def fake_count(path):
+                if path.endswith("merge_view"):
+                    return (3, 0)
+                return (1, 0)
+
+            with mock.patch.object(setup.os, "access", return_value=True), \
+                    mock.patch.object(setup.os, "chdir"), \
+                    mock.patch.object(setup, "stop_agents"), \
+                    mock.patch.object(setup, "_umount"), \
+                    mock.patch.object(setup, "run", side_effect=fake_run), \
+                    mock.patch.object(setup, "_drop_caches"), \
+                    mock.patch.object(setup, "_mount_node"), \
+                    mock.patch.object(setup, "_start_agents"), \
+                    mock.patch.object(setup, "verify_ready"), \
+                    mock.patch.object(setup, "count_tree",
+                                      side_effect=fake_count), \
+                    mock.patch.object(setup, "log"):
+                setup.remount_cluster(
+                    mounts, sources, caches, baselines, logs,
+                    agent_bin, "hmdfs_agent_local3", CID_LIST,
+                    seed_sources=seeds, verify_timeout=0.0)
+            self.assertEqual(
+                sum(1 for cmd in commands if cmd[0] == "rsync"), 6)
+
+            # Broken merge showing only 1 local file per mount must fail even
+            # though all 3 mounts agree on (1, 0).
             with mock.patch.object(setup.os, "access", return_value=True), \
                     mock.patch.object(setup.os, "chdir"), \
                     mock.patch.object(setup, "stop_agents"), \
@@ -371,12 +413,28 @@ class SetupHmdfsFlowTests(unittest.TestCase):
                     mock.patch.object(setup, "count_tree",
                                       return_value=(1, 0)), \
                     mock.patch.object(setup, "log"):
-                setup.remount_cluster(
-                    mounts, sources, caches, baselines, logs,
-                    agent_bin, "hmdfs_agent_local3", CID_LIST,
-                    seed_sources=seeds)
-            self.assertEqual(
-                sum(1 for cmd in commands if cmd[0] == "rsync"), 6)
+                with self.assertRaises(SystemExit):
+                    setup.remount_cluster(
+                        mounts, sources, caches, baselines, logs,
+                        agent_bin, "hmdfs_agent_local3", CID_LIST,
+                        seed_sources=seeds, verify_timeout=0.0)
+
+    def test_mount_node_rejects_non_empty_unmounted_dir(self):
+        with tempfile.TemporaryDirectory() as temp:
+            src = os.path.join(temp, "src")
+            mnt = os.path.join(temp, "mnt")
+            cache = os.path.join(temp, "cache")
+            os.makedirs(src)
+            os.makedirs(mnt)
+            with open(os.path.join(mnt, "stray"), "w",
+                      encoding="utf-8") as handle:
+                handle.write("x")
+            with mock.patch.object(setup, "is_mounted", return_value=False), \
+                    mock.patch.object(setup, "run") as run_call, \
+                    mock.patch.object(setup, "log"):
+                with self.assertRaises(SystemExit):
+                    setup._mount_node(src, mnt, cache, 30.0)
+            run_call.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1190,14 +1190,14 @@ exec %s "$@"
             handle.write("\n".join(lines) + "\n")
 
     def _write_fuzzer_config(self, path, restore_conf,
-                             *, include_restore_cmd=True):
+                             *, include_restore_cmd=True,
+                             restore_cmd_override=None):
         args = ["--dfs-type", "hmdfs", "--initial-tree", "generated",
                 "--top-marker", "merge_view"]
         if include_restore_cmd:
-            args.extend([
-                "--restore-cmd",
-                "bash %s/restore_hmdfs.sh" % self.restore_dir,
-            ])
+            cmd = (restore_cmd_override if restore_cmd_override is not None
+                   else "bash %s/restore_hmdfs.sh" % self.restore_dir)
+            args.extend(["--restore-cmd", cmd])
         args.extend(["--restore-conf", restore_conf])
         payload = {
             "fuzzer": os.path.join(self.repo, "dfsFuzzer.py"),
@@ -1505,6 +1505,98 @@ if os.path.exists(os.path.join(os.environ["STATE"], "fail_setup")):
         result = self._run_recover(args=self._args()[:-1])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("expected 29 arguments", result.stderr)
+
+    def test_increased_and_decreased_watchdog_target(self):
+        self._write_state({"target_fuzz_sec": 259200,
+                           "total_fuzz_sec": 259200})
+        result = self._run_recover(args=self._args(total_fuzz_sec="96h"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=started", result.stdout)
+
+        self._write_state({"target_fuzz_sec": 259200,
+                           "total_fuzz_sec": 172800})
+        result = self._run_recover(args=self._args(total_fuzz_sec="48h"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=already_complete", result.stdout)
+
+    def test_lock_errors_and_recovery_lock_contention(self):
+        os.makedirs(self.run_dir, exist_ok=True)
+        open(os.path.join(self.run_dir, "campaign.lock"), "w").close()
+        self.touch_state("fail_flock")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot check campaign lock", result.stderr)
+        os.unlink(os.path.join(self.state, "fail_flock"))
+
+        campaign = os.path.join(self.run_dir, "campaign")
+        os.makedirs(campaign, exist_ok=True)
+        lock_path = os.path.join(campaign, "watchdog-recovery.lock")
+        handle = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            result = self._run_recover()
+        finally:
+            handle.close()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already in progress", result.stderr)
+
+        self.touch_state("fail_recovery_flock")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot acquire recovery lock", result.stderr)
+
+    def test_invalid_state_preflight_and_restore_cmd_checks(self):
+        campaign = os.path.join(self.run_dir, "campaign")
+        os.makedirs(campaign, exist_ok=True)
+        state_file = os.path.join(campaign, "campaign_state.json")
+        with open(state_file, "w", encoding="utf-8") as handle:
+            handle.write("{broken")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.read_state("restore.log"), "")
+        os.unlink(state_file)
+
+        self.touch_state("fail_preflight")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("preflight failed", result.stderr)
+        os.unlink(os.path.join(self.state, "fail_preflight"))
+
+        self._write_fuzzer_config(self.fuzzer_config, self.restore_conf,
+                                  include_restore_cmd=False)
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--restore-cmd", result.stderr)
+
+        self._write_fuzzer_config(
+            self.fuzzer_config, self.restore_conf,
+            restore_cmd_override="bash /home/HorcruxSourceCode/restore/restore_hmdfs_shared.sh")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("restore_hmdfs.sh", result.stderr)
+        self.assertEqual(self.read_state("restore.log"), "")
+
+    def test_custom_restore_conf_and_sparse_array_rejection(self):
+        custom = os.path.join(self.root, "custom-restore.conf")
+        self._write_restore_conf(custom)
+        self._write_fuzzer_config(self.fuzzer_config, custom)
+        result = self._run_recover()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("conf=%s" % custom, self.read_state("restore.log"))
+
+        # Sparse array of length 3 must fail with clear error, not unbound var.
+        with open(custom, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        sparse = "\n".join(
+            line for line in text.splitlines()
+            if not line.startswith("HMDFS_SOURCES=")
+        ) + '\nHMDFS_SOURCES=([0]="%s" [2]="%s" [5]="%s")\n' % (
+            self.sources[0], self.sources[1], self.sources[2])
+        with open(custom, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(sparse)
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HMDFS_SOURCES[1] is empty", result.stderr)
 
 
 if __name__ == "__main__":

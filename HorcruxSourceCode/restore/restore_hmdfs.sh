@@ -150,10 +150,15 @@ if [[ "$DRY_RUN" == "1" ]]; then
   log "HMDFS restore DRY-RUN (no changes will be made)"
 fi
 
+command -v sed >/dev/null 2>&1 || die "sed is required"
+command -v awk >/dev/null 2>&1 || die "awk is required"
+[[ -n "$HMDFS_AGENT_PATTERN" && "$HMDFS_AGENT_PATTERN" != *[[:space:]]* ]] || \
+  die "HMDFS_AGENT_PATTERN must not be empty or contain whitespace"
+
 # Match only argv[0] of the agent process so wrappers (e.g. campaign runner or
 # guest recovery script passing HMDFS_AGENT_BIN/PATTERN in their own argv) are
 # never targeted by pkill -f or miscounted by pgrep -f.
-AGENT_PATTERN_ERE="$(printf '%s' "$HMDFS_AGENT_PATTERN" | sed 's/[][(){}.+*?^$|\\]/\\&/g')"
+AGENT_PATTERN_ERE="$(printf '%s' "$HMDFS_AGENT_PATTERN" | sed 's/[][\(){}.+*?^$|]/\\&/g')"
 if [[ "$HMDFS_AGENT_PATTERN" == */* ]]; then
   AGENT_ARGV0_ERE="^[^[:space:]]*${AGENT_PATTERN_ERE}[^[:space:]]*([[:space:]]|$)"
   AGENT_IDX_ERE_PREFIX="^[^[:space:]]*${AGENT_PATTERN_ERE}[^[:space:]]*[[:space:]].*local_idx="

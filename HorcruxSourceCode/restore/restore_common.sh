@@ -196,6 +196,6 @@ mount_fstype() {
   path="$(trim_trailing_slashes "$1")"
   [[ -n "$path" ]] || path="/"
   # /proc/mounts has escaped spaces; restore paths are expected to be
-  # whitespace-free.  The first matching entry is the visible mount.
-  awk -v target="$path" '$2 == target { print $3; exit }' /proc/mounts
+  # whitespace-free.  Use the last matching entry (topmost active mount).
+  awk -v target="$path" '$2 == target { fs = $3 } END { if (fs != "") print fs }' /proc/mounts
 }

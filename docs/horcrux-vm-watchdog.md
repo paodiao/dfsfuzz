@@ -1054,12 +1054,12 @@ QEMU 启动、SSH 等待、重试与日志/锁逻辑；差异仅在 `campaign` �
 共 19 个必填字段：
 
 - `run_dir`、`feedback_dir`、`fuzzer_config`：规范化绝对路径，不得与
-  `mounts`/`sources`/`baselines` 重叠；
+  `mounts`/`sources`/`caches`/`baselines` 重叠；
 - `mounts`、`sources`、`caches`、`baselines`、`agent_logs`：各为 3 个互不重复的
   规范化非根绝对路径；`mounts`/`sources`/`caches`/`baselines` 两两互不包含，
-  `agent_logs` 不得与 `mounts`/`sources`/`baselines` 重叠；
+  `agent_logs` 不得与这四组目录重叠；
 - `agent_bin`：规范化绝对路径且 basename 含 `local3`；`agent_pattern`：无空白且含 `local3`；
-- `cids`：3 个互不重复的非空 CID（不含 `;`、`/`、空白或占位符）；
+- `cids`：3 个互不重复的非空 CID（每条不超过 64 字节，不含 `;`、`/`、空白或占位符）；
 - `init_ip`：合法 IPv4（如 `"127.0.0.1"`）；`base_port`：`1..65533` 整数（确保 `base_port+2 <= 65535`）；
 - `top_marker`：单个路径分量（默认 `"merge_view"`）；
 - `segment_sec`（如 `"10m"`）、`total_fuzz_sec`（如 `"72h"`）、

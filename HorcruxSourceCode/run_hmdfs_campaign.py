@@ -622,6 +622,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("--rsync-timeout-sec", args.rsync_timeout_sec, False),
         ("--verify-timeout-sec", args.verify_timeout_sec, True),
         ("--peer-settle-sec", args.peer_settle_sec, True),
+        ("--stop-grace-sec", args.stop_grace_sec, True),
+        ("--term-grace-sec", args.term_grace_sec, True),
     ):
         if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
             parser.error("%s must be a valid %s number" %
@@ -664,14 +666,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.setup_agent_bin = os.path.abspath(
         os.path.expanduser(args.setup_agent_bin))
 
-    if "local3" not in os.path.basename(args.setup_agent_bin):
+    if "local3" not in os.path.basename(args.setup_agent_bin) or \
+            "<FILL_" in args.setup_agent_bin:
         parser.error(
             "--setup-agent-bin basename must contain 'local3': %s" %
             args.setup_agent_bin)
-    if "local3" not in args.setup_agent_pattern:
+    if not args.setup_agent_pattern or \
+            any(ch in args.setup_agent_pattern for ch in "\r\n\0") or \
+            any(ch.isspace() for ch in args.setup_agent_pattern) or \
+            "<FILL_" in args.setup_agent_pattern or \
+            "local3" not in args.setup_agent_pattern:
         parser.error(
-            "--setup-agent-pattern must contain 'local3': %s" %
-            args.setup_agent_pattern)
+            "--setup-agent-pattern must contain 'local3' without whitespace: %s"
+            % args.setup_agent_pattern)
 
     for label, group in (
         ("--mounts", args.mounts),
@@ -703,38 +710,49 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             if _paths_overlap(path_a, path_b):
                 parser.error("%s and %s must not contain each other" %
                              (label_a, label_b))
-    protected = [
-        ("mount[%d]" % i, p) for i, p in enumerate(args.mounts)
-    ] + [
-        ("source[%d]" % i, p) for i, p in enumerate(args.setup_sources)
-    ] + [
-        ("baseline[%d]" % i, p) for i, p in enumerate(args.setup_baselines)
-    ]
     for i, log_path in enumerate(args.setup_agent_logs):
-        for label, p in protected:
+        for label, p in disjoint:
             if _paths_overlap(log_path, p):
                 parser.error(
                     "agent-log[%d] and %s must not contain each other" %
                     (i, label))
+    for field_name, target in (("--run-dir", args.run_dir),
+                               ("--feedback-dir", args.feedback_dir)):
+        if not target:
+            continue
+        for label, p in disjoint:
+            if _paths_overlap(target, p):
+                parser.error("%s and %s must not contain each other" %
+                             (field_name, label))
 
     if args.initial_seed_sources:
         args.initial_seed_sources = [
             os.path.abspath(os.path.expanduser(path))
             for path in args.initial_seed_sources
         ]
-        for path in args.initial_seed_sources:
+        for idx, path in enumerate(args.initial_seed_sources):
             if not os.path.isdir(path):
                 parser.error("--initial-seed-sources is not a directory: %s" %
                              path)
+            for label, p in disjoint:
+                if _paths_overlap(path, p):
+                    parser.error(
+                        "--initial-seed-sources[%d] and %s must not contain "
+                        "each other" % (idx, label))
     if args.recovery_seed_sources:
         args.recovery_seed_sources = [
             os.path.abspath(os.path.expanduser(path))
             for path in args.recovery_seed_sources
         ]
-        for path in args.recovery_seed_sources:
+        for idx, path in enumerate(args.recovery_seed_sources):
             if not os.path.isdir(path):
                 parser.error("--recovery-seed-sources is not a directory: %s" %
                              path)
+            for label, p in disjoint:
+                if _paths_overlap(path, p):
+                    parser.error(
+                        "--recovery-seed-sources[%d] and %s must not contain "
+                        "each other" % (idx, label))
     if not args.setup_path:
         here = os.path.dirname(os.path.abspath(__file__))
         args.setup_path = os.path.join(here, "restore", "setup_hmdfs.py")

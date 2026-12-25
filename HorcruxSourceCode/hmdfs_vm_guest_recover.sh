@@ -252,8 +252,14 @@ except SystemExit as exc:
 except Exception as exc:
     print("runner config preflight failed: %s" % exc, file=sys.stderr)
     sys.exit(2)
-if not str(config.get("restore_cmd") or "").strip():
+restore_cmd = str(config.get("restore_cmd") or "").strip()
+if not restore_cmd:
     print("fuzzer config must include --restore-cmd", file=sys.stderr)
+    sys.exit(2)
+if "restore_hmdfs_shared" in restore_cmd or \
+        "restore_hmdfs.sh" not in restore_cmd:
+    print("fuzzer config --restore-cmd must invoke restore_hmdfs.sh "
+          "(got %r)" % (restore_cmd,), file=sys.stderr)
     sys.exit(2)
 restore_conf = str(config.get("restore_conf") or "").strip()
 if not restore_conf:
@@ -284,7 +290,16 @@ source "$1"
 
 for key in HMDFS_NODE_NUM HMDFS_INIT_IP HMDFS_AGENT_SAME_IP HMDFS_AGENT_BASE_PORT \
   HMDFS_AGENT_BIN HMDFS_AGENT_PATTERN HMDFS_CIDS; do
-  if [[ ! -v "$key" || -z "${!key}" ]]; then
+  decl="$(declare -p "$key" 2>/dev/null || true)"
+  if [[ -z "$decl" ]]; then
+    printf "restore config missing required %s: %s\n" "$key" "$1" >&2
+    exit 2
+  fi
+  if [[ "$decl" == "declare -a "* || "$decl" == "declare -A "* ]]; then
+    printf "restore config %s must be a scalar, not an array: %s\n" "$key" "$1" >&2
+    exit 2
+  fi
+  if [[ -z "${!key:-}" ]]; then
     printf "restore config missing required %s: %s\n" "$key" "$1" >&2
     exit 2
   fi
@@ -293,8 +308,14 @@ done
 check_arr() {
   local name="$1"
   local conf="$2"
-  if ! declare -p "$name" >/dev/null 2>&1; then
+  local decl
+  decl="$(declare -p "$name" 2>/dev/null || true)"
+  if [[ -z "$decl" ]]; then
     printf "restore config missing required %s: %s\n" "$name" "$conf" >&2
+    exit 2
+  fi
+  if [[ "$decl" != "declare -a "* ]]; then
+    printf "restore config %s must be an indexed array: %s\n" "$name" "$conf" >&2
     exit 2
   fi
   local -n ref="$name"
@@ -304,7 +325,7 @@ check_arr() {
   fi
   local i
   for i in 0 1 2; do
-    if [[ -z "${ref[$i]}" ]]; then
+    if [[ -z "${ref[$i]:-}" ]]; then
       printf "restore config %s[%d] is empty: %s\n" "$name" "$i" "$conf" >&2
       exit 2
     fi
