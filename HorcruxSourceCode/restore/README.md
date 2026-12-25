@@ -7,6 +7,8 @@
 > [`GLUSTERFS_CAMPAIGN.md`](GLUSTERFS_CAMPAIGN.md).
 > NFS 72h segmented campaign, recovery, and state runbook:
 > [`NFS_CAMPAIGN.md`](NFS_CAMPAIGN.md).
+> HMDFS 72h segmented campaign, recovery, and state runbook:
+> [`HMDFS_CAMPAIGN.md`](HMDFS_CAMPAIGN.md).
 > Documentation map: [`../../docs/README.md`](../../docs/README.md).
 
 This directory contains the per-DFS restore hooks used by
@@ -30,6 +32,8 @@ restore_glusterfs.sh   # one client-side logical restore, no unmount
 restore_nfs.sh         # server-side export-directory restore, no unmount
 setup_glusterfs.py     # GlusterFS initial/remount/rebootstrap helper
 setup_nfs.py           # NFS three-client mount/remount/health helper
+setup_hmdfs.py         # HMDFS local3 mount/agent/peer health & remount helper
+hmdfs_campaign1.fuzzer.json # HMDFS campaign fuzzer config template
 start_nfs_server.sh    # idempotent NFS server startup/export refresh
 init_glusterfs_volume.sh # idempotent GlusterFS volume create/start
 ```

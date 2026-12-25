@@ -1,10 +1,13 @@
-# Horcrux host-side VM watchdog：通用引擎与 NFS 参考实现
+# Horcrux host-side VM watchdog：通用引擎、NFS 与 HMDFS 实现
 
 > 状态：当前设计/操作规格（通用引擎 `HorcruxSourceCode/vm_watchdog_core.py`、
-> NFS backend/CLI `HorcruxSourceCode/nfs_vm_watchdog.py`、
-> `HorcruxSourceCode/nfs_vm_guest_recover.sh`、示例配置及配套启动脚本已落地）。
-> 最后核对：2026-12-19。
+> NFS backend/CLI `HorcruxSourceCode/nfs_vm_watchdog.py` +
+> `HorcruxSourceCode/nfs_vm_guest_recover.sh`、HMDFS backend/CLI
+> `HorcruxSourceCode/hmdfs_vm_watchdog.py` +
+> `HorcruxSourceCode/hmdfs_vm_guest_recover.sh`、示例配置及配套脚本已落地）。
+> 最后核对：2026-12-25。
 > 相关文档：[`../HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md)、
+> [`../HorcruxSourceCode/restore/HMDFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/HMDFS_CAMPAIGN.md)、
 > [`../HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)、
 > [`README.md`](README.md)。
 >
@@ -53,10 +56,13 @@
 
 ```text
 HorcruxSourceCode/vm_watchdog_core.py             # 通用 VM watchdog 引擎，不含 DFS 专用字段/命令
-HorcruxSourceCode/nfs_vm_watchdog.py              # NFS backend + CLI（当前参考实现）
-HorcruxSourceCode/config.py                       # 共用时长解析依赖（config.parse_duration）
+HorcruxSourceCode/nfs_vm_watchdog.py              # NFS backend + CLI（参考实现）
 HorcruxSourceCode/nfs_vm_guest_recover.sh         # NFS guest 恢复脚本（SSH stdin 推送）
 HorcruxSourceCode/nfs_vm_watchdog.example.json    # NFS 示例配置
+HorcruxSourceCode/hmdfs_vm_watchdog.py            # HMDFS local3 backend + CLI
+HorcruxSourceCode/hmdfs_vm_guest_recover.sh       # HMDFS guest 恢复脚本（SSH stdin 推送）
+HorcruxSourceCode/hmdfs_vm_watchdog.example.json  # HMDFS 示例配置
+HorcruxSourceCode/config.py                       # 共用时长解析依赖（config.parse_duration）
 ```
 
 | 层 | 负责内容 |
@@ -982,11 +988,17 @@ VM 内日志：
 实现文件：
 
 ```text
-HorcruxSourceCode/vm_watchdog_core.py             # 通用引擎（不包含 NFS 字段/命令）
+HorcruxSourceCode/vm_watchdog_core.py             # 通用引擎（不包含 DFS 专用字段/命令）
 HorcruxSourceCode/nfs_vm_watchdog.py              # NFS backend/CLI
-HorcruxSourceCode/config.py                       # host/VM 共用 parse_duration 依赖
 HorcruxSourceCode/nfs_vm_guest_recover.sh         # NFS guest 恢复脚本（SSH stdin 推送）
 HorcruxSourceCode/nfs_vm_watchdog.example.json    # NFS 示例配置
+HorcruxSourceCode/hmdfs_vm_watchdog.py            # HMDFS local3 backend/CLI
+HorcruxSourceCode/hmdfs_vm_guest_recover.sh       # HMDFS guest 恢复脚本（SSH stdin 推送）
+HorcruxSourceCode/hmdfs_vm_watchdog.example.json  # HMDFS 示例配置
+HorcruxSourceCode/run_hmdfs_campaign.py           # HMDFS 分段 campaign runner
+HorcruxSourceCode/restore/setup_hmdfs.py          # HMDFS local3 挂载/agent/peer 检查与重建助手
+HorcruxSourceCode/restore/hmdfs_campaign1.fuzzer.json
+HorcruxSourceCode/config.py                       # host/VM 共用 parse_duration 依赖
 HorcruxSourceCode/restore/start_nfs_server.sh
 HorcruxSourceCode/restore/init_glusterfs_volume.sh
 ```
@@ -996,10 +1008,97 @@ HorcruxSourceCode/restore/init_glusterfs_volume.sh
 ```text
 HorcruxSourceCode/test_vm_watchdog_core.py        # 通用引擎 + 最小 fake invocation 测试
 HorcruxSourceCode/test_nfs_vm_watchdog.py         # NFS 配置/参数/CLI 测试
+HorcruxSourceCode/test_hmdfs_vm_watchdog.py       # HMDFS 配置/参数/CLI 测试
+HorcruxSourceCode/test_hmdfs_campaign.py          # HMDFS 分段 campaign 测试
+HorcruxSourceCode/test_setup_hmdfs.py             # HMDFS setup/health/remount 测试
 HorcruxSourceCode/test_restore_helpers.py
-  # 启动脚本与 guest recovery 脚本测试（需 Linux/POSIX bash、/proc、flock、realpath；其他主机跳过）
+  # 启动脚本与 NFS/HMDFS guest recovery 脚本测试（需 Linux/POSIX bash、/proc、flock、realpath；其他主机跳过）
 ```
 
-`init_glusterfs_volume.sh` 只负责 GlusterFS volume 初始化，不在此 NFS
+`init_glusterfs_volume.sh` 只负责 GlusterFS volume 初始化，不在此 NFS/HMDFS
 watchdog 的恢复路径中；GlusterFS campaign 恢复仍走
 `setup_glusterfs.py --rebootstrap`。
+
+## 13. HMDFS backend 与运行流程（单机 3-source / 3-`hmdfs_agent_local3`）
+
+`hmdfs_vm_watchdog.py` 复用 `vm_watchdog_core.py` 的全部 VM 探测、定向终止、
+QEMU 启动、SSH 等待、重试与日志/锁逻辑；差异仅在 `campaign` 配置段与
+`hmdfs_vm_guest_recover.sh`（29 个位置参数）。
+
+### 13.1 VM 内固定路径与前提
+
+```text
+/home/HorcruxSourceCode/run_hmdfs_campaign.py
+/home/HorcruxSourceCode/config.py
+/home/HorcruxSourceCode/dfsFuzzer.py
+/home/HorcruxSourceCode/hmdfs_agent_local3          # 或配置中指定的绝对路径（basename 含 local3）
+/home/HorcruxSourceCode/restore/restore_hmdfs.sh
+/home/HorcruxSourceCode/restore/setup_hmdfs.py
+/home/HorcruxSourceCode/restore/restore.conf
+```
+
+- HMDFS 已编进 VM 内核，无需独立的服务端启动脚本；
+- `fuzzer_config`（见 `restore/hmdfs_campaign1.fuzzer.json`）必须包含
+  `--dfs-type hmdfs`、`--collect-feedback`、`--trace-bin`、`--restore-cmd`
+  （`--feedback-keep summary` 时同时要求 `--dag-bin`）；
+- `restore.conf` 必须显式定义全部 12 个 HMDFS local3 键
+  （`HMDFS_NODE_NUM=3`、`HMDFS_AGENT_SAME_IP=1`、`HMDFS_INIT_IP`、
+  `HMDFS_AGENT_BASE_PORT`、`HMDFS_AGENT_BIN`、`HMDFS_AGENT_PATTERN`、
+  `HMDFS_CIDS`、`HMDFS_AGENT_MOUNTS[0..2]`、`HMDFS_SOURCES[0..2]`、
+  `HMDFS_CACHES[0..2]`、`HMDFS_BASELINES[0..2]`、`HMDFS_AGENT_LOGS[0..2]`），
+  并与 watchdog 配置一致。
+
+### 13.2 配置示例与关键校验
+
+完整示例见 `HorcruxSourceCode/hmdfs_vm_watchdog.example.json`。`campaign`
+共 19 个必填字段：
+
+- `run_dir`、`feedback_dir`、`fuzzer_config`：规范化绝对路径，不得与
+  `mounts`/`sources`/`baselines` 重叠；
+- `mounts`、`sources`、`caches`、`baselines`、`agent_logs`：各为 3 个互不重复的
+  规范化非根绝对路径；`mounts`/`sources`/`caches`/`baselines` 两两互不包含，
+  `agent_logs` 不得与 `mounts`/`sources`/`baselines` 重叠；
+- `agent_bin`：规范化绝对路径且 basename 含 `local3`；`agent_pattern`：无空白且含 `local3`；
+- `cids`：3 个互不重复的非空 CID（不含 `;`、`/`、空白或占位符）；
+- `init_ip`：合法 IPv4（如 `"127.0.0.1"`）；`base_port`：`1..65533` 整数（确保 `base_port+2 <= 65535`）；
+- `top_marker`：单个路径分量（默认 `"merge_view"`）；
+- `segment_sec`（如 `"10m"`）、`total_fuzz_sec`（如 `"72h"`）、
+  `hard_mount_age_sec`（如 `720`）、`stall_timeout_sec`（默认 `480`，高于
+  `360s` 单轮超时 + `70s` HMDFS oracle）、`fuzz_checkpoint_interval_sec`（`10`）。
+
+### 13.3 首次启动与接管
+
+1. Host 首次启动 VM：
+   ```bash
+   sudo python3 /path/to/HorcruxSourceCode/hmdfs_vm_watchdog.py \
+     --config /etc/horcrux-vm-watchdog/hmdfs-vm1.json \
+     --launch-vm-only
+   ```
+2. SSH 登录 VM，按 [`../HorcruxSourceCode/restore/HMDFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/HMDFS_CAMPAIGN.md)
+   用 `--initial-setup --initial-seed-sources ...` 启动首次 HMDFS campaign，
+   确认 `<run_dir>/campaign/campaign_state.json` 已生成；
+3. Host 启动 HMDFS watchdog：
+   ```bash
+   sudo python3 /path/to/HorcruxSourceCode/hmdfs_vm_watchdog.py \
+     --config /etc/horcrux-vm-watchdog/hmdfs-vm1.json
+   ```
+
+### 13.4 VM 重启后的 guest 恢复顺序（`hmdfs_vm_guest_recover.sh`）
+
+与 NFS 相同，先完成 29 参数与文件存在检查、`campaign.lock` 已运行保护、
+`recovery_pending.json` 优先的完成保护、获取 `watchdog-recovery.lock`（fd 9，
+所有子命令均关闭 fd 9 并重定向 `< /dev/null`）、`run_hmdfs_campaign` 参数与
+`fuzzer_config` preflight、以及清除环境后的 `restore.conf` 全量一致性核验：
+
+- **存在 `recovery_pending.json`**：跳过手动 restore，直接后台启动
+  `run_hmdfs_campaign.py`（不带 `--initial-*`），由 runner 执行 pending recovery；
+- **不存在 `recovery_pending.json`**：
+  1. 以 `HORCRUX_MOUNTS`（3 条 `<mount>/<top_marker>`）、`HORCRUX_DFS_TYPE=hmdfs`、
+     `HORCRUX_TOP_MARKER`、`HORCRUX_RESTORE_CONF` 执行 `restore/restore_hmdfs.sh`
+     （停残留 agent、卸载、rsync 3 baselines -> 3 sources、drop caches、挂载 3 个 HMDFS、
+     启动 3 个 `hmdfs_agent_local3`）；
+  2. 执行 `restore/setup_hmdfs.py ... --check --wait --settle`，轮询等待 3 个监听端口、
+     `merge_view` 及全部 `device_view/<remote_cid>` 上线并完成 3s post-online settle；
+  3. 后台启动 resume `run_hmdfs_campaign.py`（日志追加到
+     `<run_dir>/campaign/watchdog-resume.log`），3 秒存活确认后按相同契约输出
+     `status=started` / `run_pid=<pid>`（或 `status=already_complete`）。

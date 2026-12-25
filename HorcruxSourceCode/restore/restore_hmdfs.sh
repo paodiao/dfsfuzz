@@ -150,25 +150,45 @@ if [[ "$DRY_RUN" == "1" ]]; then
   log "HMDFS restore DRY-RUN (no changes will be made)"
 fi
 
+# Match only argv[0] of the agent process so wrappers (e.g. campaign runner or
+# guest recovery script passing HMDFS_AGENT_BIN/PATTERN in their own argv) are
+# never targeted by pkill -f or miscounted by pgrep -f.
+AGENT_PATTERN_ERE="$(printf '%s' "$HMDFS_AGENT_PATTERN" | sed 's/[][(){}.+*?^$|\\]/\\&/g')"
+if [[ "$HMDFS_AGENT_PATTERN" == */* ]]; then
+  AGENT_ARGV0_ERE="^[^[:space:]]*${AGENT_PATTERN_ERE}[^[:space:]]*([[:space:]]|$)"
+  AGENT_IDX_ERE_PREFIX="^[^[:space:]]*${AGENT_PATTERN_ERE}[^[:space:]]*[[:space:]].*local_idx="
+else
+  AGENT_ARGV0_ERE="^([^[:space:]]*/)?[^[:space:]]*${AGENT_PATTERN_ERE}[^[:space:]]*([[:space:]]|$)"
+  AGENT_IDX_ERE_PREFIX="^([^[:space:]]*/)?[^[:space:]]*${AGENT_PATTERN_ERE}[^[:space:]]*[[:space:]].*local_idx="
+fi
+
+for mnt in "${HMDFS_AGENT_MOUNTS[@]}"; do
+  if is_mounted "$mnt"; then
+    fstype="$(mount_fstype "$mnt")"
+    [[ "$fstype" == "hmdfs" ]] || \
+      die "refusing to unmount $mnt: fstype '$fstype' is not hmdfs"
+  fi
+done
+
 log "HMDFS restore: cd / and stop agents"
 cd /
 
 if [[ "$DRY_RUN" == "1" ]]; then
   log "[dry-run] would stop agents matching '$HMDFS_AGENT_PATTERN'"
 else
-  if pgrep -f "$HMDFS_AGENT_PATTERN" >/dev/null 2>&1; then
-    pkill -f "$HMDFS_AGENT_PATTERN" || true
+  if pgrep -f "$AGENT_ARGV0_ERE" >/dev/null 2>&1; then
+    pkill -f "$AGENT_ARGV0_ERE" || true
     exit_loops=$(( HMDFS_AGENT_EXIT_TIMEOUT_SEC * 10 ))
     for ((k = 0; k < exit_loops; k++)); do
-      pgrep -f "$HMDFS_AGENT_PATTERN" >/dev/null 2>&1 || break
+      pgrep -f "$AGENT_ARGV0_ERE" >/dev/null 2>&1 || break
       sleep 0.1
     done
-    if pgrep -f "$HMDFS_AGENT_PATTERN" >/dev/null 2>&1; then
+    if pgrep -f "$AGENT_ARGV0_ERE" >/dev/null 2>&1; then
       log "hmdfs agent did not exit within ${HMDFS_AGENT_EXIT_TIMEOUT_SEC}s; sending SIGKILL"
-      pkill -9 -f "$HMDFS_AGENT_PATTERN" || true
+      pkill -9 -f "$AGENT_ARGV0_ERE" || true
       sleep 1
     fi
-    if pgrep -f "$HMDFS_AGENT_PATTERN" >/dev/null 2>&1; then
+    if pgrep -f "$AGENT_ARGV0_ERE" >/dev/null 2>&1; then
       die "hmdfs agent did not exit even after SIGKILL"
     fi
   else
@@ -264,7 +284,7 @@ else
       cids="$HMDFS_CIDS" \
       "${AGENT_NET_ARGS[@]}" \
       mount_point="$mnt" \
-      log_file="$log_file" >/dev/null 2>&1 &
+      log_file="$log_file" </dev/null >/dev/null 2>&1 &
     if [[ "$HMDFS_AGENT_STAGGER_SEC" -gt 0 ]]; then
       sleep "$HMDFS_AGENT_STAGGER_SEC"
     fi
@@ -279,7 +299,7 @@ else
     ready=0
     ready_loops=$(( HMDFS_AGENT_READY_TIMEOUT_SEC * 5 ))
     for ((k = 0; k < ready_loops; k++)); do
-      if pgrep -f "$HMDFS_AGENT_PATTERN.*local_idx=${i}" >/dev/null 2>&1; then
+      if pgrep -f "${AGENT_IDX_ERE_PREFIX}${i}([[:space:]]|$)" >/dev/null 2>&1; then
         ready=1
         break
       fi

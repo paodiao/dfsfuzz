@@ -22,8 +22,10 @@ documented in
   [`RUN_NFS_48H.md`](RUN_NFS_48H.md)
 - NFS 72h segmented campaign / recovery / state:
   [`restore/NFS_CAMPAIGN.md`](restore/NFS_CAMPAIGN.md)
-- Host-side VM watchdog (generic engine + NFS reference; guest recovery and
-  startup helper scripts): [`../docs/horcrux-vm-watchdog.md`](../docs/horcrux-vm-watchdog.md)
+- HMDFS 72h segmented campaign / recovery / state (single-host local3):
+  [`restore/HMDFS_CAMPAIGN.md`](restore/HMDFS_CAMPAIGN.md)
+- Host-side VM watchdog (generic engine + NFS & HMDFS backends; guest recovery
+  and startup helper scripts): [`../docs/horcrux-vm-watchdog.md`](../docs/horcrux-vm-watchdog.md)
 - HMDFS/GlusterFS/NFS restore scripts:
   [`restore/README.md`](restore/README.md)
 - Feedback design, output and resume semantics:

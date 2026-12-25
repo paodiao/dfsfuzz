@@ -23,7 +23,8 @@
 | GlusterFS 单机手动准备 / standalone 调试 / resume | [`../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md`](../HorcruxSourceCode/restore/GLUSTERFS_MANUAL_SETUP.md) |
 | GlusterFS 72h 分段 campaign / 自动 recovery / state | [`../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md) |
 | NFS 72h 分段 campaign / 自动 recovery / state | [`../HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md) |
-| Horcrux host 侧 VM watchdog（通用引擎与 NFS 参考实现） | [`horcrux-vm-watchdog.md`](horcrux-vm-watchdog.md) |
+| HMDFS 72h 分段 campaign / 自动 recovery / state | [`../HorcruxSourceCode/restore/HMDFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/HMDFS_CAMPAIGN.md) |
+| Horcrux host 侧 VM watchdog（通用引擎、NFS 与 HMDFS 实现） | [`horcrux-vm-watchdog.md`](horcrux-vm-watchdog.md) |
 | NFS 单机 3-mount 48h standalone 运行 | [`../HorcruxSourceCode/RUN_NFS_48H.md`](../HorcruxSourceCode/RUN_NFS_48H.md) |
 | HMDFS/GlusterFS/NFS restore 脚本 | [`../HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md) |
 | Feedback 设计、输出、resume 语义 | [`horcrux-feedback-measurement.md`](horcrux-feedback-measurement.md) |

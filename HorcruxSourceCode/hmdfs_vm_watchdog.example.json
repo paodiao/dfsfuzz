@@ -1,0 +1,92 @@
+{
+  "name": "hmdfs-vm1",
+  "host_log_dir": "/home/user/horcrux-vm-watchdog/hmdfs-vm1",
+  "qemu": {
+    "workdir": "/home/user/trixie/hmdfs_image",
+    "image": "/home/user/trixie/hmdfs_image/vm1/stretch_horcrux.qcow2",
+    "pid_file": "/run/horcrux-hmdfs-vm1.pid",
+    "lock_file": "/run/horcrux-hmdfs-vm1.lock",
+    "serial_log_dir": "/home/user/trixie/hmdfs_image/logs/hmdfs-vm1",
+    "launch_argv": [
+      "qemu-system-x86_64",
+      "-m", "10240",
+      "-smp", "8",
+      "-chardev", "socket,id=SOCKSYZ,server=on,wait=off,host=localhost,port=26501",
+      "-mon", "chardev=SOCKSYZ,mode=control",
+      "-display", "none",
+      "-serial", "file:{serial_log}",
+      "-name", "HMDFS-VM-1",
+      "-device", "virtio-rng-pci",
+      "-enable-kvm",
+      "-cpu", "host,migratable=off",
+      "-netdev", "bridge,id=hn61",
+      "-device", "virtio-net,netdev=hn61,mac=e6:c8:ff:09:76:3d",
+      "-hda", "{image}",
+      "-kernel", "bzImage",
+      "-append", "root=/dev/sda console=ttyS0 net.ifnames=0 ip=192.168.0.61:::::eth0:off nokaslr"
+    ]
+  },
+  "ssh": {
+    "host": "192.168.0.61",
+    "port": 22,
+    "user": "root",
+    "password": "<VM_ROOT_PASSWORD>",
+    "options": []
+  },
+  "campaign": {
+    "run_dir": "/mnt/tbdisk/horcrux-runs/hmdfs_campaign1",
+    "feedback_dir": "/mnt/tbdisk/horcrux-runs/hmdfs_campaign1",
+    "fuzzer_config": "/root/hmdfs_campaign1.fuzzer.json",
+    "mounts": [
+      "/mnt/hmdfs/100/non_account",
+      "/mnt/hmdfs/101/non_account",
+      "/mnt/hmdfs/102/non_account"
+    ],
+    "sources": [
+      "/data/service/el2/100/non_account",
+      "/data/service/el2/101/non_account",
+      "/data/service/el2/102/non_account"
+    ],
+    "caches": [
+      "/var/cache/hmdfs/100",
+      "/var/cache/hmdfs/101",
+      "/var/cache/hmdfs/102"
+    ],
+    "baselines": [
+      "/home/baseline/hmdfs/100",
+      "/home/baseline/hmdfs/101",
+      "/home/baseline/hmdfs/102"
+    ],
+    "agent_logs": [
+      "/var/log/hmdfs/agent0.log",
+      "/var/log/hmdfs/agent1.log",
+      "/var/log/hmdfs/agent2.log"
+    ],
+    "agent_bin": "/home/HorcruxSourceCode/hmdfs_agent_local3",
+    "agent_pattern": "hmdfs_agent_local3",
+    "cids": [
+      "74cb462516cfffbafa9415c440ebfe7d60658c7b277dfc72ca03ac7c442791e9",
+      "edd5a2a95088dcc63f877562053c4cd8eda99290f867caf2fd80e269f19815f9",
+      "ab44c6adae414c8a0ec5e045488beff07fb95e7b11a9395d82263c088d44fa4a"
+    ],
+    "init_ip": "127.0.0.1",
+    "base_port": 12345,
+    "top_marker": "merge_view",
+    "segment_sec": "10m",
+    "total_fuzz_sec": "72h",
+    "hard_mount_age_sec": 720,
+    "stall_timeout_sec": 480,
+    "fuzz_checkpoint_interval_sec": 10
+  },
+  "probe": {
+    "interval_sec": 60,
+    "timeout_sec": 8,
+    "failure_threshold": 3,
+    "boot_timeout_sec": 120
+  },
+  "recovery": {
+    "command_timeout_sec": 900,
+    "max_attempts": 3,
+    "retry_delay_sec": 30
+  }
+}

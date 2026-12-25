@@ -20,6 +20,7 @@ RESTORE_DIR = os.path.join(HERE, "restore")
 START_NFS = os.path.join(RESTORE_DIR, "start_nfs_server.sh")
 INIT_GLUSTER = os.path.join(RESTORE_DIR, "init_glusterfs_volume.sh")
 GUEST_RECOVER = os.path.join(HERE, "nfs_vm_guest_recover.sh")
+HMDFS_GUEST_RECOVER = os.path.join(HERE, "hmdfs_vm_guest_recover.sh")
 BASH = shutil.which("bash")
 REAL_CAT = shutil.which("cat") or "/bin/cat"
 REAL_SLEEP = shutil.which("sleep") or "/bin/sleep"
@@ -52,7 +53,7 @@ class ShellTestBase(unittest.TestCase):
     def run_script(self, script, args=(), env_extra=None):
         env = os.environ.copy()
         for key in list(env):
-            if key.startswith("HORCRUX_") or key in (
+            if key.startswith("HORCRUX_") or key.startswith("HMDFS_") or key in (
                 "NFSD_THREADS", "EXPORT_ROOT", "VOLUME", "BRICK_ROOT",
                 "BRICK_HOST", "FAKE_SLEEP_SEC", "NFS_SERVER",
                 "NFS_EXPORT_TOP", "NFS_BASELINE", "TOP_GUARD_MARKER",
@@ -1076,6 +1077,434 @@ if os.path.exists(os.path.join(os.environ["STATE"], "fail_setup")):
         result = self._run_recover(args=self._args()[:-1])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("expected 21 arguments", result.stderr)
+
+
+@unittest.skipUnless(POSIX_BASH and os.path.exists("/proc/self/stat") and
+                     REAL_FLOCK is not None and REAL_REALPATH is not None,
+                     "requires Linux POSIX bash, /proc, flock and realpath")
+class HmdfsGuestRecoverScriptTests(ShellTestBase):
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.root, "repo")
+        self.restore_dir = os.path.join(self.repo, "restore")
+        os.makedirs(self.restore_dir, exist_ok=True)
+        self.run_dir = os.path.join(self.root, "run")
+        self.feedback_dir = os.path.join(self.root, "feedback")
+        self.mounts = [os.path.join(self.root, "mnt", str(i)) for i in range(3)]
+        self.sources = [os.path.join(self.root, "src", str(i)) for i in range(3)]
+        self.caches = [os.path.join(self.root, "cache", str(i)) for i in range(3)]
+        self.baselines = [os.path.join(self.root, "base", str(i)) for i in range(3)]
+        self.agent_logs = [os.path.join(self.root, "logs", "agent%d.log" % i)
+                           for i in range(3)]
+        for directory in self.sources + self.baselines:
+            os.makedirs(directory, exist_ok=True)
+        self.agent_bin = self.write_exec(
+            "hmdfs_agent_local3", "#!/bin/sh\nexit 0\n", target_dir=self.repo)
+        self.agent_pattern = "hmdfs_agent_local3"
+        self.cids = "cid0;cid1;cid2"
+        self.fuzzer_config = os.path.join(self.root, "hmdfs_fuzzer.json")
+        self.restore_conf = os.path.join(self.root, "restore.conf")
+        self._write_restore_conf(self.restore_conf)
+        self._write_fuzzer_config(self.fuzzer_config, self.restore_conf)
+        self._write_repo_files()
+        self.write_exec("sleep", """#!/bin/sh
+if [ -n "${FAKE_SLEEP_SEC:-}" ]; then
+  %s "$FAKE_SLEEP_SEC"
+fi
+exit 0
+""" % REAL_SLEEP)
+        self.write_exec("flock", """#!/bin/sh
+if [ -f "$STATE/fail_flock" ]; then
+  case "$*" in
+    *campaign.lock*) exit 1 ;;
+  esac
+fi
+if [ -f "$STATE/fail_recovery_flock" ]; then
+  case "$*" in
+    *" 9") exit 1 ;;
+  esac
+fi
+exec %s "$@"
+""" % REAL_FLOCK)
+        self._running_pids = []
+
+    def tearDown(self):
+        for pid in self._running_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.time() + 2.0
+        for pid in self._running_pids:
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.02)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        super().tearDown()
+
+    def _write_restore_conf(self, path, *, node_num="3", same_ip="1",
+                            init_ip="127.0.0.1", base_port="12345",
+                            agent_bin=None, agent_pattern=None, cids=None,
+                            mounts=None, sources=None, caches=None,
+                            baselines=None, agent_logs=None, omit=()):
+        scalars = (
+            ("HMDFS_NODE_NUM", node_num),
+            ("HMDFS_INIT_IP", init_ip),
+            ("HMDFS_AGENT_SAME_IP", same_ip),
+            ("HMDFS_AGENT_BASE_PORT", base_port),
+            ("HMDFS_AGENT_BIN",
+             self.agent_bin if agent_bin is None else agent_bin),
+            ("HMDFS_AGENT_PATTERN",
+             self.agent_pattern if agent_pattern is None else agent_pattern),
+            ("HMDFS_CIDS", self.cids if cids is None else cids),
+        )
+        arrays = (
+            ("HMDFS_AGENT_MOUNTS",
+             self.mounts if mounts is None else mounts),
+            ("HMDFS_SOURCES",
+             self.sources if sources is None else sources),
+            ("HMDFS_CACHES",
+             self.caches if caches is None else caches),
+            ("HMDFS_BASELINES",
+             self.baselines if baselines is None else baselines),
+            ("HMDFS_AGENT_LOGS",
+             self.agent_logs if agent_logs is None else agent_logs),
+        )
+        lines = []
+        for key, value in scalars:
+            if key in omit:
+                continue
+            lines.append('%s="%s"' % (key, value))
+        for key, values in arrays:
+            if key in omit:
+                continue
+            quoted = " ".join('"%s"' % item for item in values)
+            lines.append("%s=(%s)" % (key, quoted))
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(lines) + "\n")
+
+    def _write_fuzzer_config(self, path, restore_conf,
+                             *, include_restore_cmd=True):
+        args = ["--dfs-type", "hmdfs", "--initial-tree", "generated",
+                "--top-marker", "merge_view"]
+        if include_restore_cmd:
+            args.extend([
+                "--restore-cmd",
+                "bash %s/restore_hmdfs.sh" % self.restore_dir,
+            ])
+        args.extend(["--restore-conf", restore_conf])
+        payload = {
+            "fuzzer": os.path.join(self.repo, "dfsFuzzer.py"),
+            "args": args,
+        }
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle)
+
+    def _write_repo_files(self):
+        with open(os.path.join(self.repo, "config.py"), "w",
+                  encoding="utf-8", newline="\n") as handle:
+            handle.write("""import argparse
+
+
+def parse_duration(value):
+    text = str(value).strip().lower()
+    if not text:
+        return 0
+    try:
+        if text.endswith("h"):
+            return int(float(text[:-1]) * 3600)
+        if text.endswith("m"):
+            return int(float(text[:-1]) * 60)
+        if text.endswith("s"):
+            return int(float(text[:-1]))
+        return int(float(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "invalid duration: %r" % value) from exc
+""")
+        with open(os.path.join(self.repo, "run_hmdfs_campaign.py"), "w",
+                  encoding="utf-8", newline="\n") as handle:
+            handle.write("""import json
+import os
+import sys
+import time
+import types
+
+
+def _parse_args(argv):
+    if os.path.exists(os.path.join(os.environ["STATE"], "fail_preflight")):
+        raise SystemExit(2)
+    fuzzer_config = ""
+    index = 0
+    while index < len(argv):
+        if argv[index] == "--fuzzer-config" and index + 1 < len(argv):
+            fuzzer_config = argv[index + 1]
+            index += 2
+            continue
+        index += 1
+    return types.SimpleNamespace(fuzzer_config=fuzzer_config)
+
+
+def _load_fuzzer_config(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    restore_conf = ""
+    restore_cmd = ""
+    args = payload.get("args", [])
+    index = 0
+    while index < len(args):
+        if args[index] == "--restore-conf" and index + 1 < len(args):
+            restore_conf = args[index + 1]
+            index += 2
+            continue
+        if args[index] == "--restore-cmd" and index + 1 < len(args):
+            restore_cmd = args[index + 1]
+            index += 2
+            continue
+        index += 1
+    if restore_conf and not os.path.isabs(restore_conf):
+        restore_conf = os.path.abspath(restore_conf)
+    return {"restore_conf": restore_conf, "restore_cmd": restore_cmd}
+
+
+if __name__ == "__main__":
+    with open(os.path.join(os.environ["STATE"], "runner_args.log"), "a",
+              encoding="utf-8") as handle:
+        handle.write(json.dumps(sys.argv[1:]) + "\\n")
+    print("fake hmdfs runner started", flush=True)
+    if os.path.exists(os.path.join(os.environ["STATE"], "fail_runner")):
+        print("simulated runner failure", flush=True)
+        sys.exit(2)
+    if os.path.exists(os.path.join(os.environ["STATE"], "exit_zero_runner")):
+        print("simulated completed startup", flush=True)
+        sys.exit(0)
+    time.sleep(60)
+""")
+        with open(os.path.join(self.repo, "restore", "restore_hmdfs.sh"), "w",
+                  encoding="utf-8", newline="\n") as handle:
+            handle.write("""#!/bin/sh
+echo "restore conf=${HORCRUX_RESTORE_CONF:-} dfs=${HORCRUX_DFS_TYPE:-} marker=${HORCRUX_TOP_MARKER:-}" >> "$STATE/restore.log"
+printf '%s\n' "${HORCRUX_MOUNTS:-}" >> "$STATE/restore_mounts.log"
+if [ -f "$STATE/fail_restore" ]; then
+  echo "simulated restore failure" >&2
+  exit 1
+fi
+exit 0
+""")
+        with open(os.path.join(self.repo, "restore", "setup_hmdfs.py"), "w",
+                  encoding="utf-8", newline="\n") as handle:
+            handle.write("""import json
+import os
+import sys
+with open(os.path.join(os.environ["STATE"], "setup_args.log"), "a",
+          encoding="utf-8") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.path.exists(os.path.join(os.environ["STATE"], "fail_setup")):
+    print("simulated setup failure", file=sys.stderr)
+    sys.exit(1)
+""")
+
+    def _args(self, total_fuzz_sec="72h"):
+        return [
+            self.run_dir,
+            self.feedback_dir,
+            self.fuzzer_config,
+            "merge_view",
+            self.agent_bin,
+            self.agent_pattern,
+            self.cids,
+            "127.0.0.1",
+            "12345",
+            "10m",
+            total_fuzz_sec,
+            "720",
+            "480",
+            "10",
+            *self.mounts,
+            *self.sources,
+            *self.caches,
+            *self.baselines,
+            *self.agent_logs,
+        ]
+
+    def _run_recover(self, args=None, env_extra=None):
+        env = {"HORCRUX_VM_REPO_ROOT": self.repo}
+        if env_extra:
+            env.update(env_extra)
+        result = self.run_script(
+            HMDFS_GUEST_RECOVER,
+            args=args if args is not None else self._args(),
+            env_extra=env)
+        self._remember_pid(result.stdout)
+        return result
+
+    def _remember_pid(self, stdout):
+        for line in stdout.splitlines():
+            if line.startswith("run_pid="):
+                pid = int(line.split("=", 1)[1])
+                if pid not in self._running_pids:
+                    self._running_pids.append(pid)
+                return pid
+        return None
+
+    def _wait_state(self, name, timeout=15.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            value = self.read_state(name)
+            if value.strip():
+                return value
+            time.sleep(0.02)
+        return self.read_state(name)
+
+    def _write_state(self, payload):
+        campaign = os.path.join(self.run_dir, "campaign")
+        os.makedirs(campaign, exist_ok=True)
+        with open(os.path.join(campaign, "campaign_state.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump(payload, handle)
+
+    def _write_pending(self):
+        campaign = os.path.join(self.run_dir, "campaign")
+        os.makedirs(campaign, exist_ok=True)
+        with open(os.path.join(campaign, "recovery_pending.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"reason": "stalled"}, handle)
+
+    def test_no_pending_restores_checks_and_launches_resume(self):
+        result = self._run_recover()
+        pid = self._remember_pid(result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=started", result.stdout)
+        self.assertIsNotNone(pid)
+
+        restore_log = self.read_state("restore.log")
+        self.assertIn("conf=%s" % self.restore_conf, restore_log)
+        self.assertIn("dfs=hmdfs", restore_log)
+        self.assertIn("marker=merge_view", restore_log)
+        restore_mounts = self.read_state("restore_mounts.log").strip().splitlines()
+        self.assertEqual(restore_mounts, [
+            "%s/merge_view" % m for m in self.mounts
+        ])
+
+        setup = json.loads(self.read_state("setup_args.log").strip())
+        self.assertIn("--check", setup)
+        self.assertIn("--wait", setup)
+        self.assertIn("--settle", setup)
+        self.assertNotIn("--remount", setup)
+
+        runner = json.loads(self._wait_state("runner_args.log").strip())
+        self.assertEqual(runner[runner.index("--run-dir") + 1], self.run_dir)
+        self.assertEqual(runner[runner.index("--top-marker") + 1], "merge_view")
+        self.assertEqual(runner[runner.index("--setup-cids") + 1], self.cids)
+        self.assertEqual(runner[runner.index("--setup-base-port") + 1], "12345")
+        self.assertEqual(runner[runner.index("--stall-timeout-sec") + 1], "480")
+        for forbidden in ("--initial-setup", "--initial-seed-sources",
+                          "--recovery-seed-sources"):
+            self.assertNotIn(forbidden, runner)
+
+    def test_pending_skips_manual_restore_and_check(self):
+        self._write_pending()
+        result = self._run_recover()
+        pid = self._remember_pid(result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=started", result.stdout)
+        self.assertIsNotNone(pid)
+        self.assertEqual(self.read_state("restore.log"), "")
+        self.assertEqual(self.read_state("setup_args.log"), "")
+        self.assertTrue(self._wait_state("runner_args.log").strip())
+
+    def test_pending_with_target_reached_still_launches_runner(self):
+        self._write_state({"target_fuzz_sec": 259200,
+                           "total_fuzz_sec": 259200})
+        self._write_pending()
+        result = self._run_recover()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=started", result.stdout)
+        self.assertNotIn("status=already_complete", result.stdout)
+
+    def test_target_reached_without_pending_returns_already_complete(self):
+        self._write_state({"target_fuzz_sec": 1, "total_fuzz_sec": 259200})
+        result = self._run_recover()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=already_complete", result.stdout)
+        self.assertEqual(self.read_state("restore.log"), "")
+        self.assertEqual(self.read_state("runner_args.log"), "")
+
+    def test_existing_campaign_lock_returns_already_running(self):
+        os.makedirs(self.run_dir, exist_ok=True)
+        lock_path = os.path.join(self.run_dir, "campaign.lock")
+        handle = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            result = self._run_recover()
+        finally:
+            handle.close()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=already_running", result.stdout)
+        self.assertEqual(self.read_state("restore.log"), "")
+
+    def test_restore_conf_mismatch_and_env_isolation(self):
+        other_src = os.path.join(self.root, "other_src")
+        os.makedirs(other_src, exist_ok=True)
+        for kwargs in (
+            {"node_num": "2"},
+            {"same_ip": "0"},
+            {"init_ip": "127.0.0.2"},
+            {"base_port": "12346"},
+            {"agent_pattern": "other_local3"},
+            {"cids": "x;y;z"},
+            {"sources": [other_src, self.sources[1], self.sources[2]]},
+            {"omit": ("HMDFS_CIDS",)},
+            {"omit": ("HMDFS_SOURCES",)},
+        ):
+            with self.subTest(kwargs=kwargs):
+                self._write_restore_conf(self.restore_conf, **kwargs)
+                result = self._run_recover(env_extra={
+                    "HMDFS_CIDS": self.cids,
+                })
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("restore config", result.stderr)
+                self.assertEqual(self.read_state("restore.log"), "")
+        self._write_restore_conf(self.restore_conf)
+
+    def test_restore_and_setup_failures_abort_before_runner(self):
+        self.touch_state("fail_restore")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("restore_hmdfs.sh failed", result.stderr)
+        self.assertEqual(self.read_state("setup_args.log"), "")
+        self.assertEqual(self.read_state("runner_args.log"), "")
+        os.unlink(os.path.join(self.state, "fail_restore"))
+
+        self.touch_state("fail_setup")
+        result = self._run_recover()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("setup_hmdfs.py readiness check failed", result.stderr)
+        self.assertEqual(self.read_state("runner_args.log"), "")
+
+    def test_runner_exit_failure_and_zero_complete(self):
+        self.touch_state("fail_runner")
+        result = self._run_recover(env_extra={"FAKE_SLEEP_SEC": "0.5"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exited during startup", result.stderr)
+        os.unlink(os.path.join(self.state, "fail_runner"))
+
+        self._write_pending()
+        self.touch_state("exit_zero_runner")
+        result = self._run_recover(env_extra={"FAKE_SLEEP_SEC": "0.5"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=already_complete", result.stdout)
+
+    def test_wrong_argument_count_fails(self):
+        result = self._run_recover(args=self._args()[:-1])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected 29 arguments", result.stderr)
 
 
 if __name__ == "__main__":

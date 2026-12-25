@@ -1,0 +1,16 @@
+{
+  "fuzzer": "/home/HorcruxSourceCode/dfsFuzzer.py",
+  "args": [
+    "--dfs-type", "hmdfs",
+    "--initial-tree", "generated",
+    "--top-marker", "merge_view",
+    "--seed", "1",
+    "--restore-cmd", "bash /home/HorcruxSourceCode/restore/restore_hmdfs.sh",
+    "--restore-conf", "/home/HorcruxSourceCode/restore/restore.conf",
+    "--collect-feedback",
+    "--feedback-keep", "summary",
+    "--dag-bin", "/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag",
+    "--trace-bin", "/home/HorcruxSourceCode/native/trace/horcrux-trace",
+    "--operation-timeout-sec", "360"
+  ]
+}
