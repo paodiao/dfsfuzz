@@ -1710,27 +1710,37 @@ func callFuncClass(profile *DFSProfile, call string, isDir bool) (uint32, bool) 
 		return FuncIterate, true
 	case "open":
 		if isDir {
+			// pvfs2fuse does not implement opendir; open(dir) emits no
+			// OrangeFS-internal DIR_OPEN event.
+			if profile != nil && profile.Name == "orangefs" {
+				return 0, false
+			}
 			return FuncDirOpen, true
 		}
 		return FuncFileOpen, true
 	case "link":
-		if profileIncludesExtendedFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) &&
+			profileExactListContains(profile.Calls.SubCalls, "link") {
 			return FuncLink, true
 		}
 	case "symlink":
-		if profileIncludesExtendedFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) &&
+			profileExactListContains(profile.Calls.SubCalls, "symlink") {
 			return FuncSymlink, true
 		}
 	case "readlink":
-		if profileIncludesExtendedFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) &&
+			profileExactListContains(profile.Calls.SubCalls, "readlink") {
 			return FuncReadlink, true
 		}
 	case "getxattr":
-		if profileIncludesExtendedFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) &&
+			profileExactListContains(profile.Calls.SubCalls, "getxattr") {
 			return FuncGetxattr, true
 		}
 	case "setxattr":
-		if profileIncludesExtendedFuncs(profile) {
+		if profileIncludesExtendedFuncs(profile) &&
+			profileExactListContains(profile.Calls.SubCalls, "setxattr") {
 			return FuncSetxattr, true
 		}
 	}
@@ -2537,7 +2547,7 @@ func validateDirectedPlanLive(hmcfg *Hmdfs_config, lcs *LayeredChoiceStrategy, p
 		}
 	}
 	da := mkNode(a)
-	if !nodeFitsConstraint(da, plan.Cell.Combo.Root) {
+	if !nodeFitsConstraintFor(hmcfg.ProfileOrDefault(), da, plan.Cell.Combo.Root) {
 		return false
 	}
 	if plan.Cell.Combo.Variant == "rename" {
@@ -2641,7 +2651,7 @@ func validateDirectedPlanLive(hmcfg *Hmdfs_config, lcs *LayeredChoiceStrategy, p
 		return false
 	}
 	db := mkNode(b)
-	if !nodeFitsConstraint(db, plan.Cell.Combo.Variant) {
+	if !nodeFitsConstraintFor(hmcfg.ProfileOrDefault(), db, plan.Cell.Combo.Variant) {
 		return false
 	}
 	bnTmp := &directedBNode{directedNode: db}
@@ -2728,7 +2738,22 @@ var freshSameForms = []freshSameForm{
 // the plannable layer (plannableFreshSameFormsFor), which scopes the matrix to
 // the combos whose only construction channel is FreshSame; the table itself
 // must stay complete so those race plans can be generated and validated.
+var orangefsFreshSameForms = func() []freshSameForm {
+	out := make([]freshSameForm, 0, len(freshSameForms))
+	for _, fp := range freshSameForms {
+		// pvfs2fuse does not implement opendir; open(dir) emits no FuncDirOpen.
+		if fp.variant == "open" && fp.isDir {
+			continue
+		}
+		out = append(out, fp)
+	}
+	return out
+}()
+
 func freshSameFormsFor(profile *DFSProfile) []freshSameForm {
+	if profile != nil && profile.Name == "orangefs" {
+		return orangefsFreshSameForms
+	}
 	return freshSameForms
 }
 
@@ -2770,7 +2795,7 @@ func validateFreshPlanLive(ft *FileTree, hmcfg *Hmdfs_config, plan *directedPlan
 		return pathInDir(p, hmcfg.Persistence_dir)
 	}
 	checkExistingB := func(db directedNode) bool {
-		if !nodeFitsConstraint(db, plan.Cell.Combo.Variant) {
+		if !nodeFitsConstraintFor(hmcfg.ProfileOrDefault(), db, plan.Cell.Combo.Variant) {
 			return false
 		}
 		if db.isDir != plan.Cell.TypeB || db.depth != plan.Cell.DepthB ||
@@ -2921,7 +2946,7 @@ func validateFreshPlanLive(ft *FileTree, hmcfg *Hmdfs_config, plan *directedPlan
 		}
 		if !plan.FreshA {
 			a := ft.FindNode(plan.BaseA)
-			if a == nil || !nodeFitsConstraint(mkNode(a), plan.Cell.Combo.Root) {
+			if a == nil || !nodeFitsConstraintFor(hmcfg.ProfileOrDefault(), mkNode(a), plan.Cell.Combo.Root) {
 				return false
 			}
 		}

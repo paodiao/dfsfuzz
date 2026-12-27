@@ -159,6 +159,38 @@ var GlusterfsDirectedVariantCalls = []string{
 	"getxattr", "setxattr",
 }
 
+// OrangeFS v1 (pvfs2fuse) supports 19 syscalls: GlusterFS's 22-call surface
+// minus hardlink (link) and xattrs (getxattr/setxattr), which pvfs2fuse does
+// not implement.
+var OrangefsSubCalls = []string{
+	"open", "read", "write", "close", "stat", "pread64", "pwrite64",
+	"fsync", "fdatasync", "truncate", "getdents64", "rename", "mkdir",
+	"rmdir", "creat", "unlink", "chmod", "symlink", "readlink",
+}
+
+var OrangefsRootCalls = []string{
+	"open", "read", "write", "pread64", "pwrite64", "fsync", "fdatasync",
+	"truncate", "mkdir", "rmdir", "creat", "unlink", "rename", "chmod",
+	"stat", "getdents64", "symlink",
+}
+
+var OrangefsVariantCalls = append(append([]string{}, OrangefsRootCalls...),
+	"readlink")
+
+var OrangefsCausalRootCalls = []string{
+	"open", "read", "write", "pread64", "pwrite64", "truncate", "stat",
+	"chmod", "fsync", "fdatasync", "getdents64", "unlink", "mkdir",
+	"creat", "rename", "symlink",
+}
+
+var OrangefsChoiceCalls = append(append([]string{}, OrangefsRootCalls...), "close")
+
+var OrangefsDirectedVariantCalls = []string{
+	"open", "stat", "chmod", "fsync", "fdatasync", "getdents64",
+	"read", "write", "pread64", "pwrite64", "truncate", "rmdir", "rename",
+	"unlink", "mkdir", "creat", "symlink", "readlink",
+}
+
 var hmdfsProfile = &DFSProfile{
 	Name: "hmdfs",
 	Calls: CallProfile{
@@ -240,6 +272,47 @@ var dfsProfiles = map[string]*DFSProfile{
 	"hmdfs":     hmdfsProfile,
 	"glusterfs": glusterfsProfile,
 	"nfs":       nfsProfile,
+	"orangefs":  orangefsProfile,
+}
+
+var orangefsProfile = &DFSProfile{
+	Name: "orangefs",
+	Calls: CallProfile{
+		SubCalls:          OrangefsSubCalls,
+		ChoiceCalls:       OrangefsChoiceCalls,
+		DirOnlyCalls:      []string{"mkdir", "rmdir", "getdents64"},
+		FileOnlyCalls:     []string{"open", "creat", "truncate", "pread64", "pwrite64", "read", "write", "fsync", "fdatasync", "unlink", "symlink", "readlink"},
+		FileOrDirCalls:    []string{"stat", "chmod", "rename"},
+		FdRequiredCalls:   []string{"read", "write", "pread64", "pwrite64", "fsync", "fdatasync", "getdents64", "close"},
+		TargetFileCalls:   []string{"open", "creat", "truncate", "read", "write", "pread64", "pwrite64", "fsync", "fdatasync", "unlink"},
+		TargetDirCalls:    []string{"mkdir", "rmdir", "getdents64"},
+		NamespaceCalls:    []string{"mkdir", "rmdir", "creat", "unlink", "rename", "symlink"},
+		DataModCalls:      []string{"write", "pwrite64", "truncate", "fsync", "fdatasync"},
+		DataObserverCalls: []string{"read", "pread64", "stat", "getdents64", "chmod", "readlink"},
+		RootCalls:         OrangefsRootCalls,
+		VariantCalls:      OrangefsVariantCalls,
+		CausalRootCalls:   OrangefsCausalRootCalls,
+	},
+	Events: EventProfile{SupportsSameInode: false, PathFromTracer: true,
+		ExtendedFuncs: true, SizeFromTracer: false},
+	Paths: PathPolicy{RootPrefix: "", SameParentRename: false, MaxClientNum: 3},
+	Plan: PlanProfile{
+		DCTRootCalls: OrangefsRootCalls, DCTVariantCalls: OrangefsVariantCalls,
+		CausalRootCalls:       OrangefsCausalRootCalls,
+		DirectedRootCalls:     OrangefsCausalRootCalls,
+		DirectedVariantCalls:  OrangefsDirectedVariantCalls,
+		DualPathCausalEnabled: true,
+		PathStateTracking:     true,
+	},
+	Tree:  TreeProfile{Prefix: ""},
+	Gen:   GenProfile{Stash: false, Dcache: false, Fsops: true, ClientOnly: true},
+	Check: CheckerProfile{SymlinkPath: true, FullType: true, WeakNlink: true, DiagnosticMtime: true, UserXattrsOnly: false},
+	Trace: TraceProfile{Name: "orangefs"},
+	Feature: FeatureProfile{
+		Stash: false, Dcache: false, Persistence: false, C2san: false,
+		NetFailure: false, NodeCrash: false, ServerPrograms: true,
+		V1Planner: true, DagFeedback: true, CoverageBoard: true,
+	},
 }
 
 var nfsProfile = &DFSProfile{
@@ -285,7 +358,8 @@ func NewFileTreeForConfig(c *Hmdfs_config) *FileTree {
 	if c != nil {
 		if c.Profile != nil {
 			prefix = c.Profile.Tree.Prefix
-		} else if c.RootPrefix != "" || c.DfsName == "glusterfs" || c.DfsName == "nfs" {
+		} else if c.RootPrefix != "" || c.DfsName == "glusterfs" ||
+			c.DfsName == "nfs" || c.DfsName == "orangefs" {
 			prefix = c.RootPrefix
 		}
 	}
@@ -302,7 +376,7 @@ func (c *Hmdfs_config) NamespacePrefix() string {
 	if c.Profile != nil {
 		return c.Profile.Tree.Prefix
 	}
-	if c.DfsName == "glusterfs" || c.DfsName == "nfs" {
+	if c.DfsName == "glusterfs" || c.DfsName == "nfs" || c.DfsName == "orangefs" {
 		return ""
 	}
 	return MergeViewPrefix

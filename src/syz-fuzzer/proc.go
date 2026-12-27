@@ -315,6 +315,11 @@ func newProc(fuzzer *Fuzzer, pid int) (*Proc, error) {
 			fuzzer.config.FuzzingVMs, fuzzer.config.ServNum, fuzzer.config.InitialDir); err != nil {
 			return nil, err
 		}
+	} else if hc.DfsName == "orangefs" {
+		if err := loadOrangefsConfig(&hc, fuzzer.config.DfsSetupParams,
+			fuzzer.config.FuzzingVMs, fuzzer.config.ServNum, fuzzer.config.InitialDir); err != nil {
+			return nil, err
+		}
 	}
 
 	// The execution protocol is one program per executor; the manager builds
@@ -325,7 +330,7 @@ func newProc(fuzzer *Fuzzer, pid int) (*Proc, error) {
 		return nil, fmt.Errorf("executor count %d does not match Node_num %d",
 			len(fuzzer.config.Executor), hc.Node_num)
 	}
-	if hc.DfsName == "glusterfs" || hc.DfsName == "nfs" {
+	if hc.DfsName == "glusterfs" || hc.DfsName == "nfs" || hc.DfsName == "orangefs" {
 		if len(fuzzer.config.Executor) != hc.TotalNum {
 			return nil, fmt.Errorf("executor count %d does not match TotalNum %d",
 				len(fuzzer.config.Executor), hc.TotalNum)

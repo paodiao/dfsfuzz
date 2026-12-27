@@ -2766,6 +2766,10 @@ func ownerPathConstraint(p *Prog, owner *Call) (int, bool) {
 // of the owner's same-prog users included). ok=false means the classes
 // conflict, so the member must not move.
 func memberPathConstraint(ps []*Prog, opPos GroupPosition) (int, bool) {
+	return memberPathConstraintFor(hmdfsProfile, ps, opPos)
+}
+
+func memberPathConstraintFor(profile *DFSProfile, ps []*Prog, opPos GroupPosition) (int, bool) {
 	if opPos.ProgIdx < 0 || opPos.ProgIdx >= len(ps) {
 		return relTargetAny, false
 	}
@@ -2786,6 +2790,15 @@ func memberPathConstraint(ps []*Prog, opPos GroupPosition) (int, bool) {
 	ownerKind, ok := ownerPathConstraint(p, owner)
 	if !ok {
 		return relTargetAny, false
+	}
+	// On profiles where standalone open is file-only (e.g. OrangeFS pvfs2fuse
+	// has no opendir), keep standalone open on regular files while still
+	// allowing directory-constrained open owners (O_DIRECTORY or getdents64
+	// consumers) to migrate across directories.
+	if op == owner && (op.Meta.CallName == "open" || op.Meta.CallName == "openat") &&
+		ownerKind != relTargetDir &&
+		profile != nil && profile.TargetConstraint("open") == relTargetFile {
+		opKind = relTargetFile
 	}
 	return intersectPathConstraint(opKind, ownerKind)
 }
@@ -2839,7 +2852,8 @@ func MutateGroupPathDynamic(ps []*Prog, lcs *LayeredChoiceStrategy, r *randGen) 
 		return false
 	}
 
-	anchorConstraint, ok := memberPathConstraint(ps, anchor)
+	profile := lcs.profileOrDefault()
+	anchorConstraint, ok := memberPathConstraintFor(profile, ps, anchor)
 	if !ok {
 		return false
 	}
@@ -2872,7 +2886,7 @@ func MutateGroupPathDynamic(ps []*Prog, lcs *LayeredChoiceStrategy, r *randGen) 
 		if !owners[i].ok {
 			continue
 		}
-		kind, ok := memberPathConstraint(ps, cc.Pos)
+		kind, ok := memberPathConstraintFor(profile, ps, cc.Pos)
 		if !ok {
 			owners[i].ok = false
 			continue
@@ -2968,7 +2982,8 @@ func mutateGroupPathDirected(ps []*Prog, lcs *LayeredChoiceStrategy, r *randGen)
 	if anchorName == "" {
 		return false
 	}
-	anchorKind, ok := memberPathConstraint(ps, anchor)
+	profile := lcs.profileOrDefault()
+	anchorKind, ok := memberPathConstraintFor(profile, ps, anchor)
 	if !ok {
 		return false
 	}
@@ -3014,7 +3029,7 @@ func mutateGroupPathDirected(ps []*Prog, lcs *LayeredChoiceStrategy, r *randGen)
 		if !ownerOK[i] {
 			continue
 		}
-		kind, ok := memberPathConstraint(ps, cc.Pos)
+		kind, ok := memberPathConstraintFor(profile, ps, cc.Pos)
 		if !ok {
 			ownerOK[i] = false
 			continue

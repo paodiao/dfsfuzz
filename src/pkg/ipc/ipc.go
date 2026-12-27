@@ -1159,7 +1159,8 @@ func parseHmdfsTraceEvents(data *[]byte) ([]prog.HmdfsTraceEvent, float64, int64
 // existing 108-byte wire layout (112-byte in-memory C event); GlusterFS uses
 // its fixed 1228-byte event.
 func (env *Env) parseTraceEvents(data *[]byte) ([]prog.HmdfsTraceEvent, float64, int64) {
-	if env != nil && env.config != nil && env.config.DFSName == "glusterfs" {
+	if env != nil && env.config != nil &&
+		(env.config.DFSName == "glusterfs" || env.config.DFSName == "orangefs") {
 		return parseGlusterfsTraceEvents(data)
 	}
 	return parseHmdfsTraceEvents(data)

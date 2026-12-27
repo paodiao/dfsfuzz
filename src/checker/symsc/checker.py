@@ -77,10 +77,11 @@ def check_meta(inode, entry, ret_on_err=0, print_err=1):
     # 的对比（与 CSAN compareFileMeta 的筛选依据一致）。其他 FS 保持原校验。
     is_hmdfs = (c.FSTYPE == "hmdfs")
     is_glusterfs = (c.FSTYPE == "glusterfs")
+    is_orangefs = (c.FSTYPE == "orangefs")
 
     # print inode.id, inode.name, inode.u_name, inode.mode, inode.size
     # lcnt
-    if not is_hmdfs and not is_glusterfs and inode.type != c.DIR:
+    if not is_hmdfs and not is_glusterfs and not is_orangefs and inode.type != c.DIR:
         if inode.linkcnt != int(entry[c.IDX_NLINK]):
             errstr = "*** [META] Link count mismatch in {0} {1} linkcnt: em {2} vs ex {3}".format(
                     c.TYPESTR[inode.type], str(inode.name), inode.linkcnt, int(entry[c.IDX_NLINK]))
@@ -98,6 +99,14 @@ def check_meta(inode, entry, ret_on_err=0, print_err=1):
                 "path=%s em=%d ex=%d" % (
                     entry[c.IDX_PATH], inode.linkcnt,
                     int(entry[c.IDX_NLINK])))
+    elif is_orangefs and inode.type != c.DIR:
+        ex_nlink = int(entry[c.IDX_NLINK])
+        if ex_nlink != 0 and inode.linkcnt != ex_nlink:
+            # pvfs2fuse deterministically reports st_nlink=0 on regular files
+            # and symlinks; only log unexpected non-zero nlink mismatches.
+            _glusterfs_csan_diag("nlink",
+                "path=%s em=%d ex=%d" % (
+                    entry[c.IDX_PATH], inode.linkcnt, ex_nlink))
 
     # mode
     if not is_hmdfs and inode.mode & 0o777 != int(entry[c.IDX_MODE], 8) & 0o777:
@@ -728,7 +737,7 @@ def test_self_consistency(METADATA, print_err=1):
         # hmdfs remote stat reports nlink=0 (cached getattr leaves it unset),
         # so only the nlink comparison is waived there (same rationale as
         # the is_hmdfs skips in check_meta).
-        if c.FSTYPE != "hmdfs" and c.FSTYPE != "glusterfs" and int(entry[c.IDX_NLINK]) != id_list.count(entry[c.IDX_INUM]):
+        if c.FSTYPE not in ("hmdfs", "glusterfs", "orangefs") and int(entry[c.IDX_NLINK]) != id_list.count(entry[c.IDX_INUM]):
             errstr = "Failed self-consistency test:\n"
             errstr += "*** [META] Incorrect metadata: {0} id:{1} lcnt:{2}".format(
                     entry[c.IDX_PATH], entry[c.IDX_INUM], entry[c.IDX_NLINK])
@@ -742,6 +751,11 @@ def test_self_consistency(METADATA, print_err=1):
         elif c.FSTYPE == "glusterfs" and int(entry[c.IDX_NLINK]) != id_list.count(entry[c.IDX_INUM]):
             # B-class diagnostic only: never fails the checker and never goes
             # to the generic fuzzer log.
+            _glusterfs_csan_diag("nlink",
+                "path=%s em=%d ex=%d" % (
+                    entry[c.IDX_PATH], id_list.count(entry[c.IDX_INUM]),
+                    int(entry[c.IDX_NLINK])))
+        elif c.FSTYPE == "orangefs" and int(entry[c.IDX_NLINK]) != 0 and int(entry[c.IDX_NLINK]) != id_list.count(entry[c.IDX_INUM]):
             _glusterfs_csan_diag("nlink",
                 "path=%s em=%d ex=%d" % (
                     entry[c.IDX_PATH], id_list.count(entry[c.IDX_INUM]),
@@ -811,6 +825,15 @@ def state_check(retval, emul_state, call_idx):
                 # cache refreshed only on open/own-write), so no stat field
                 # is comparable across nodes; skip the comparison.
                 runtime_stat = emulate_stat
+            elif c.FSTYPE == "orangefs":
+                # pvfs2fuse reports st_nlink=0 for files/symlinks and fixed
+                # dir/symlink sizes; compare mode|type always and size only
+                # for regular files (matching syscalls.stat_base).
+                mode_type = op_runtime_stat['StatMd']['Mode'] & (c.MODEMASK | c.S_IFMT)
+                if (op_runtime_stat['StatMd']['Mode'] & c.S_IFMT) == c.FILE:
+                    runtime_stat = str(mode_type) + str(op_runtime_stat['StatMd']['Size'])
+                else:
+                    runtime_stat = str(mode_type)
             else:
                 runtime_stat = str(op_runtime_stat['StatMd']['Mode'] & (c.MODEMASK | c.S_IFMT)) + \
                                 str(op_runtime_stat['StatMd']['Nlink']) + str(op_runtime_stat['StatMd']['Size'])

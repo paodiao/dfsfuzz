@@ -104,6 +104,8 @@ if __name__ == "__main__":
         fault_model.nfs_init(args.init_ip)
     elif c.FSTYPE == "hmdfs":
         fault_model.hmdfs_init(args.init_ip)
+    elif c.FSTYPE == "orangefs":
+        fault_model.orangefs_init(args.init_ip)
 
     # Initialize emul_state
     node_cnt = len(seq_programs)

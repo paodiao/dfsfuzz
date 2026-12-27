@@ -1395,7 +1395,12 @@ func causalRootFitsFor(profile *DFSProfile, rootCall string, node *FileNode) boo
 		return !isDir
 	case "getdents64":
 		return isDir
-	case "open", "stat", "chmod", "fsync", "fdatasync", "symlink", "setxattr":
+	case "open", "fsync", "fdatasync":
+		if profile != nil && profile.TargetConstraint(rootCall) == relTargetFile {
+			return !isDir
+		}
+		return true
+	case "stat", "chmod", "symlink", "setxattr":
 		return true
 	}
 	return false
@@ -1920,7 +1925,7 @@ func validateCausalPlan(hmcfg *Hmdfs_config, lcs *LayeredChoiceStrategy, plan *d
 			depth:   DepthBucketOf(plan.BaseB),
 			persist: pathInDir(plan.BaseB, hmcfg.Persistence_dir),
 		}
-		if !nodeFitsConstraint(b, plan.Cell.Combo.Variant) ||
+		if !nodeFitsConstraintFor(profile, b, plan.Cell.Combo.Variant) ||
 			b.depth != plan.Cell.DepthB || b.persist != plan.Cell.PersistB {
 			return false
 		}

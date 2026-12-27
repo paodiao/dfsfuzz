@@ -115,7 +115,8 @@ static NORETURN void doexit(int status);
 static void check_dfs_cmd(const char *dfs, int status, const char *what,
                           const char *cmd)
 {
-  if ((strcmp(dfs, "glusterfs") != 0 && strcmp(dfs, "nfs") != 0) ||
+  if ((strcmp(dfs, "glusterfs") != 0 && strcmp(dfs, "nfs") != 0 &&
+       strcmp(dfs, "orangefs") != 0) ||
       status == 0)
     return;
   int code = WIFEXITED(status) ? WEXITSTATUS(status) : status;
@@ -724,8 +725,10 @@ int main(int argc, char **argv) {
 
   dfs_rt = dfs_runtime_ops(dfs_name);
   const char *trace_root =
-      (is_dfs_client && !strcmp(dfs_name, "glusterfs")) ? "eifuzz_root"
-                                                        : nullptr;
+      (is_dfs_client &&
+       (!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "orangefs")))
+          ? "eifuzz_root"
+          : nullptr;
   if (dfs_rt && dfs_rt->trace_enabled_for(is_dfs_client != 0) &&
       dfs_rt->init_trace) {
     if (!dfs_rt->init_trace(is_dfs_client != 0, trace_root))
@@ -1009,8 +1012,9 @@ char *has_asan_logfile(char *fn) {
   return NULL;
 }
 
-static std::map<std::string, std::string> logs = {
-    {"orangefs", "/var/log/orangefs-server.log"}};
+// Kept empty: read_dfs_log runs before *-config.sh and on client VMs where
+// /var/log/orangefs-server.log does not exist, which would fail immediately.
+static std::map<std::string, std::string> logs = {};
 
 void *read_dfs_log(void *arg) {
 
@@ -1520,7 +1524,8 @@ void reconfigure_dfs() {
 #endif
       FILE *cmd = popen(cmdbuf, "r");
       if (cmd == NULL) {
-        if (!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs"))
+        if (!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs") ||
+            !strcmp(dfs_name, "orangefs"))
           fail("dfs node-up popen failed");
       } else {
 #if MDEBUG
@@ -1573,10 +1578,10 @@ void reconfigure_dfs() {
   // change to work dir
   // server:/root, client:/root/dfs-client
   char cwdbuf[240] = "/root";
-  if (!strcmp(dfs_name, "nfs")) {
+  if (!strcmp(dfs_name, "nfs") || !strcmp(dfs_name, "orangefs")) {
     // Same reason as receive_handshake(): the long-lived parent forked by
-    // do_sandbox_none() must not pin /root/nfs-client, or the per-round
-    // umount -f in nfs-remount.sh fails with EBUSY after a restart.
+    // do_sandbox_none() must not pin /root/<dfs>-client, or unmount/remount
+    // fails with EBUSY after a restart.
     snprintf(cwdbuf, sizeof(cwdbuf), "/root");
   } else if (is_dfs_client) {
     snprintf(cwdbuf, sizeof(cwdbuf), "/root/%s-client", dfs_name);
@@ -1742,7 +1747,8 @@ void receive_handshake() {
     }
     FILE *cmd = popen(cmdbuf, "r");
     if (cmd == NULL) {
-      if (!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs"))
+      if (!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs") ||
+          !strcmp(dfs_name, "orangefs"))
         fail("dfs config popen failed");
     } else {
 #if MDEBUG
@@ -1786,12 +1792,12 @@ void receive_handshake() {
   // change to work dir
   // server:/root, client:/root/dfs-client
   char cwdbuf[240] = "/root";
-  if (!strcmp(dfs_name, "nfs")) {
-    // The NFS client must NOT enter the mount here: do_sandbox_none()
+  if (!strcmp(dfs_name, "nfs") || !strcmp(dfs_name, "orangefs")) {
+    // The NFS/OrangeFS client must NOT enter the mount here: do_sandbox_none()
     // forks a loop child and the waiting parent keeps this cwd for the
-    // whole run, which would make the per-round `umount -f` fail EBUSY.
-    // receive_execute() chdirs into /root/nfs-client/eifuzz_root after
-    // the restore/remount barrier instead.
+    // whole run, which would race with async client mounting and make later
+    // unmount/remount fail with EBUSY. receive_execute() chdirs into
+    // /root/<dfs>-client/eifuzz_root after the restore barrier instead.
     snprintf(cwdbuf, sizeof(cwdbuf), "/root");
   } else if (is_dfs_client) {
     snprintf(cwdbuf, sizeof(cwdbuf), "/root/%s-client", dfs_name);
@@ -3761,7 +3767,8 @@ void write_metadata(int iter) {
     // restore/config error, not an empty metadata snapshot.
     struct stat tmp;
     errno = 0;
-    if ((!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs")) &&
+    if ((!strcmp(dfs_name, "glusterfs") || !strcmp(dfs_name, "nfs") ||
+         !strcmp(dfs_name, "orangefs")) &&
         stat(cwdbuf, &tmp) < 0) {
       fprintf(stderr,
               "executor %lld write_metadata stat %s failed: %s\n",

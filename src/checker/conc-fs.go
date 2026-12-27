@@ -60,7 +60,7 @@ func ConcFSCheck(progs []*prog.Prog, infos []*ipc.ProgInfo,
 	fsType string, cfg_mode string, initIP string, testdirIno uint64,
 	ft *prog.FileTree) (bool, []string) {
 	var glusterfsDiag *glusterfsCSANDiag
-	if fsType == "glusterfs" {
+	if fsType == "glusterfs" || fsType == "orangefs" {
 		glusterfsDiag = newGlusterfsCSANDiag()
 		defer glusterfsDiag.flush()
 	}
@@ -400,11 +400,12 @@ func compareFileMeta(path string, m1 prog.FileMetadata, m2 prog.FileMetadata, fs
 func compareFileMetaWithDiag(path string, m1 prog.FileMetadata, m2 prog.FileMetadata,
 	fsType string, diag *glusterfsCSANDiag) []string {
 	isGlusterfs := fsType == "glusterfs"
+	isOrangefs := fsType == "orangefs"
 	isNfs := fsType == "nfs"
-	strictType := isGlusterfs || isNfs
+	strictType := isGlusterfs || isOrangefs || isNfs
 	// Type mismatch is the strongest cross-node inconsistency signal. HMDFS
 	// compares only the directory bit (its remote view intentionally maps
-	// symlinks to regular inodes); GlusterFS/NFS compare the complete S_IFMT.
+	// symlinks to regular inodes); GlusterFS/OrangeFS/NFS compare the complete S_IFMT.
 	if strictType {
 		if m1.StatMd.Mode&syscall.S_IFMT != m2.StatMd.Mode&syscall.S_IFMT {
 			return []string{fmt.Sprintf("%s: type %o vs %o", path,
@@ -420,8 +421,8 @@ func compareFileMetaWithDiag(path string, m1 prog.FileMetadata, m2 prog.FileMeta
 	if m1.Checksum != m2.Checksum {
 		ics = append(ics, fmt.Sprintf("%s: checksum %d vs %d", path, m1.Checksum, m2.Checksum))
 	}
-	if isGlusterfs {
-		// A-class fields for GlusterFS v1.
+	if isGlusterfs || isOrangefs {
+		// A-class fields for GlusterFS/OrangeFS v1.
 		if m1.StatMd.Mode&0777 != m2.StatMd.Mode&0777 {
 			ics = append(ics, fmt.Sprintf("%s: mode %o vs %o", path,
 				m1.StatMd.Mode&0777, m2.StatMd.Mode&0777))
@@ -492,7 +493,7 @@ func compareFileMetaWithDiag(path string, m1 prog.FileMetadata, m2 prog.FileMeta
 				m1.StatMd.Size, m2.StatMd.Size))
 		}
 	}
-	if isGlusterfs || isNfs {
+	if isGlusterfs || isOrangefs || isNfs {
 		// SymlinkPath is the raw on-wire target payload; the canonical path
 		// relation is resolved by DAG, but the checker compares what
 		// userspace actually observed.
@@ -500,7 +501,7 @@ func compareFileMetaWithDiag(path string, m1 prog.FileMetadata, m2 prog.FileMeta
 			ics = append(ics, fmt.Sprintf("%s: symlink target %q vs %q", path,
 				m1.SymlinkPath, m2.SymlinkPath))
 		}
-		if !xattrCmpUser(m1.Xattr, m2.Xattr) {
+		if !isOrangefs && !xattrCmpUser(m1.Xattr, m2.Xattr) {
 			ics = append(ics, fmt.Sprintf("%s: xattr differ", path))
 		}
 	} else if !xattrCmp(m1.Xattr, m2.Xattr) {

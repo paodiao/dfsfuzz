@@ -42,6 +42,10 @@ def hmdfs_init(init_ip):
 
     c.FSCFG["init_ip"] = init_ip
 
+def orangefs_init(init_ip):
+
+    c.FSCFG["init_ip"] = init_ip
+
 #####################################################################
 #                          GlusterFS                                #
 #####################################################################

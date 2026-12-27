@@ -8,6 +8,7 @@ import (
 
 	"monarch/pkg/glusterfsconfig"
 	"monarch/pkg/nfsconfig"
+	"monarch/pkg/orangefsconfig"
 	"monarch/prog"
 )
 
@@ -24,6 +25,13 @@ func loadGlusterfsConfig(hc *prog.Hmdfs_config, setupParams string, fuzzingVMs, 
 func loadNfsConfig(hc *prog.Hmdfs_config, setupParams string, fuzzingVMs, servNum int, initDir string) error {
 	return loadSharedClientConfig(hc, setupParams, fuzzingVMs, servNum, initDir,
 		nfsconfig.ValidateV1)
+}
+
+// loadOrangefsConfig uses the same client-only manifest loader with the
+// OrangeFS v1 shape validator (3 servers, 3 clients, "3 3").
+func loadOrangefsConfig(hc *prog.Hmdfs_config, setupParams string, fuzzingVMs, servNum int, initDir string) error {
+	return loadSharedClientConfig(hc, setupParams, fuzzingVMs, servNum, initDir,
+		orangefsconfig.ValidateV1)
 }
 
 func loadSharedClientConfig(hc *prog.Hmdfs_config, setupParams string, fuzzingVMs, servNum int, initDir string,

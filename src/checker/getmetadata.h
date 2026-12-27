@@ -101,6 +101,11 @@ int next_name(char *name, int cur_idx) {
 int file_xattr(int file_type, char *fn) {
   xattr_buf[0] = 0;
 
+  /* pvfs2fuse does not implement xattrs (EOPNOTSUPP); skip redundant FUSE
+   * round-trips and noisy stderr logs on every entry. */
+  if (dfs_name && !strcmp(dfs_name, "orangefs"))
+    return 0;
+
   int size = listxattr(fn, 0, 0);
   fprintf(stderr, "executor %lld %s llistxattr returns size %d\n", executor_index, fn,
           size);
@@ -232,12 +237,27 @@ void write_dir_info(char *dn, struct dirent *dent) {
               executor_index, sub_fn);
       continue;
     }
-    if (sub_ent->d_type == DT_DIR) {
+    unsigned char entry_type = sub_ent->d_type;
+    bool probed_stat = false;
+    if (entry_type == DT_UNKNOWN) {
+      errno = 0;
+      if (lstat(sub_fn, &stat_buf) == 0) {
+        probed_stat = true;
+        if (S_ISDIR(stat_buf.st_mode))
+          entry_type = DT_DIR;
+        else if (S_ISLNK(stat_buf.st_mode))
+          entry_type = DT_LNK;
+        else if (S_ISREG(stat_buf.st_mode))
+          entry_type = DT_REG;
+      }
+    }
+    if (entry_type == DT_DIR) {
       write_dir_info(sub_fn, sub_ent);
     } else {
       errno = 0;
-      if (file_stat(sub_ent->d_type, sub_fn, &stat_buf) == 0 &&
-          (xattr_len = file_xattr(sub_ent->d_type, sub_fn)) >= 0) {
+      int stat_ok = probed_stat ? 0 : file_stat(entry_type, sub_fn, &stat_buf);
+      if (stat_ok == 0 &&
+          (xattr_len = file_xattr(entry_type, sub_fn)) >= 0) {
         write_stat(&stat_buf, sub_fn, xattr_len, sub_ent,
                    false); // dent will be ignored in write_stat()
       } else {

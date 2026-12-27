@@ -96,22 +96,22 @@ def emulate(prev_state, call_idx):
 
     # Execute fault syscalls whenenver
     if syscall == "SYS_syz_failure_down":
-        if c.FSTYPE not in ["nfs", "glusterfs", "cephfs", "hmdfs"]:
+        if c.FSTYPE not in ["nfs", "glusterfs", "cephfs", "hmdfs", "orangefs"]:
             exit()
         ret = syz_failure_down(argv, c.CURNODE)
         return ret, state
     elif syscall == "SYS_syz_failure_up":
-        if c.FSTYPE not in ["nfs", "glusterfs", "cephfs", "hmdfs"]:
+        if c.FSTYPE not in ["nfs", "glusterfs", "cephfs", "hmdfs", "orangefs"]:
             exit()
         ret = syz_failure_up(argv, c.CURNODE)
         return ret, state
     elif syscall == "SYS_syz_failure_net_down":
-        if c.FSTYPE not in ["nfs", "glusterfs", "cephfs", "hmdfs"]:
+        if c.FSTYPE not in ["nfs", "glusterfs", "cephfs", "hmdfs", "orangefs"]:
             exit()
         ret = syz_failure_net_down(argv, c.CURNODE)
         return ret, state
     elif syscall == "SYS_syz_failure_net_up":
-        if c.FSTYPE not in ["nfs", "glusterfs", "cephfs", "hmdfs"]:
+        if c.FSTYPE not in ["nfs", "glusterfs", "cephfs", "hmdfs", "orangefs"]:
             exit()
         ret = syz_failure_net_up(argv, c.CURNODE)
         return ret, state
@@ -3381,6 +3381,16 @@ def stat_base(argv, syscall_name, fd):
         # hmdfs remote stat leaves nlink unset and hardcodes mode perms
         # (0660/0751), so only size is comparable.
         buf_data = str(inode.size)
+    elif c.FSTYPE == "orangefs":
+        # pvfs2fuse reports st_nlink=0 for files/symlinks and fixed dir/link
+        # sizes that differ from symsc's synthetic dir/symlink sizes; compare
+        # (mode & MODEMASK)|type always and size only for regular files
+        # (matching checker.py runtime stat masking).
+        mode_type = (inode.mode & c.MODEMASK) | inode.type
+        if inode.type == c.FILE:
+            buf_data = str(mode_type) + str(inode.size)
+        else:
+            buf_data = str(mode_type)
     else:
         buf_data = str(inode.mode | inode.type) + \
                 str(inode.linkcnt) + str(inode.size)

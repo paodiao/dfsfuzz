@@ -15,6 +15,7 @@
 #include "glusterfs_trace.h"
 #include "hmdfs_trace.h"
 #include "nfs_trace.h"
+#include "orangefs_trace.h"
 
 #define GLUSTERFS_FUSE_SO \
 	"/usr/local/lib/glusterfs/11dev/xlator/mount/fuse.so"
@@ -22,6 +23,15 @@
 #define GLUSTERFS_SERVER_ROOT "/root"
 #define GLUSTERFS_RESTORE_BASELINE "/home/baseline/glusterfs/"
 #define GLUSTERFS_RESTORE_TARGET GLUSTERFS_CLIENT_ROOT "/"
+
+#define ORANGEFS_PVFS2FUSE_BIN "/opt/orangefs/bin/pvfs2fuse"
+#define ORANGEFS_UCOV_SO "/usr/local/lib/libucov.so"
+#define ORANGEFS_LIBFUSE_SO "/lib/x86_64-linux-gnu/libfuse.so.2"
+#define ORANGEFS_MOUNT_ROOT "/root/orangefs-client"
+#define ORANGEFS_CLIENT_ROOT ORANGEFS_MOUNT_ROOT "/eifuzz_root"
+#define ORANGEFS_SERVER_ROOT "/root"
+#define ORANGEFS_RESTORE_BASELINE "/home/baseline/orangefs/"
+#define ORANGEFS_RESTORE_TARGET ORANGEFS_CLIENT_ROOT "/"
 
 /* ── HMDFS ─────────────────────────────────────────────────────── */
 
@@ -253,6 +263,98 @@ static bool nfs_post_restore(bool is_client, const char *init_ip,
 	return nfs_run_cmd(cmd) == 0;
 }
 
+/* ── OrangeFS ──────────────────────────────────────────────────── */
+
+static bool orangefs_trace_enabled(bool is_client)
+{
+	/* Both roles emit output: client events, or a count=0 server header. */
+	(void)is_client;
+	return true;
+}
+
+static bool orangefs_init_trace(bool is_client, const char *trace_root)
+{
+	return init_orangefs_trace(ORANGEFS_PVFS2FUSE_BIN, ORANGEFS_UCOV_SO,
+				   ORANGEFS_LIBFUSE_SO, trace_root,
+				   is_client ? 1 : 0) != 0;
+}
+
+static void orangefs_start_trace(void)
+{
+	start_orangefs_trace();
+}
+
+static void orangefs_stop_trace(void)
+{
+	stop_collect_orangefs_trace();
+}
+
+static const char *orangefs_client_cwd(void)
+{
+	return ORANGEFS_CLIENT_ROOT;
+}
+
+static const char *orangefs_server_cwd(void)
+{
+	return ORANGEFS_SERVER_ROOT;
+}
+
+static const char *orangefs_metadata_root(bool is_client)
+{
+	return is_client ? ORANGEFS_CLIENT_ROOT : ORANGEFS_SERVER_ROOT;
+}
+
+static bool orangefs_needs_restore_barrier(void)
+{
+	return true;
+}
+
+/* Client-side logical restore matching GlusterFS: all clients leave the test
+ * root first, then the reset client (executor_index == server_num) rebuilds
+ * /root/orangefs-client/eifuzz_root from /home/baseline/orangefs/. */
+static bool orangefs_restore_initial(bool is_restarting, bool is_client,
+				     bool is_reset_client)
+{
+	if (is_restarting || !is_client)
+		return true;
+	if (chdir(ORANGEFS_SERVER_ROOT) != 0) {
+		fprintf(stderr,
+			"orangefs restore: chdir %s failed: %s\n",
+			ORANGEFS_SERVER_ROOT, strerror(errno));
+		return false;
+	}
+	if (!is_reset_client)
+		return true;
+
+	fprintf(stderr, "orangefs restore: rebuild %s\n",
+		ORANGEFS_CLIENT_ROOT);
+	sync();
+	char cmd[1024];
+	snprintf(cmd, sizeof(cmd), "mountpoint -q %s", ORANGEFS_MOUNT_ROOT);
+	if (system(cmd) != 0) {
+		fprintf(stderr, "orangefs restore: %s is not mounted\n",
+			ORANGEFS_MOUNT_ROOT);
+		return false;
+	}
+	snprintf(cmd, sizeof(cmd),
+		 "mkdir -p %s && timeout 60s find %s -mindepth 1 -delete",
+		 ORANGEFS_CLIENT_ROOT, ORANGEFS_CLIENT_ROOT);
+	if (system(cmd) != 0) {
+		fprintf(stderr, "orangefs restore: clear failed: %s\n", cmd);
+		return false;
+	}
+	snprintf(cmd, sizeof(cmd),
+		 "timeout 60s rsync -a --numeric-ids --delete "
+		 "--one-file-system --checksum %s %s",
+		 ORANGEFS_RESTORE_BASELINE, ORANGEFS_RESTORE_TARGET);
+	if (system(cmd) != 0) {
+		fprintf(stderr, "orangefs restore: rsync failed: %s\n", cmd);
+		return false;
+	}
+	sync();
+	return true;
+}
+
 /* Field order mirrors struct DfsRuntimeOps.  HMDFS keeps the legacy
  * executor paths; GlusterFS fills the D-phase runtime hooks. */
 static const DfsRuntimeOps hmdfs_runtime = {
@@ -315,10 +417,31 @@ static const DfsRuntimeOps nfs_runtime = {
 	nullptr,                    /* node_down_command */
 };
 
+static const DfsRuntimeOps orangefs_runtime = {
+	"orangefs",                 /* name */
+	orangefs_trace_enabled,     /* trace_enabled_for */
+	orangefs_init_trace,        /* init_trace */
+	orangefs_start_trace,       /* start_trace */
+	orangefs_stop_trace,        /* stop_trace */
+	orangefs_restore_initial,   /* restore_initial */
+	nullptr,                    /* needs_startup_barrier */
+	orangefs_needs_restore_barrier, /* needs_restore_barrier */
+	nullptr,                    /* post_restore */
+	orangefs_client_cwd,        /* client_cwd */
+	orangefs_server_cwd,        /* server_cwd */
+	orangefs_metadata_root,     /* metadata_root */
+	nullptr,                    /* client_metadata_enabled */
+	nullptr,                    /* server_metadata_enabled */
+	nullptr,                    /* config_command */
+	nullptr,                    /* node_up_command */
+	nullptr,                    /* node_down_command */
+};
+
 static const DfsRuntimeOps *const runtime_ops[] = {
 	&hmdfs_runtime,
 	&glusterfs_runtime,
 	&nfs_runtime,
+	&orangefs_runtime,
 };
 
 const DfsRuntimeOps *dfs_runtime_ops(const char *dfs_name)

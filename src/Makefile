@@ -95,7 +95,7 @@ ifeq ("$(TARGETOS)", "trusty")
 endif
 
 .PHONY: all clean host target \
-	manager fuzzer executor glusterfs-trace-test \
+	manager fuzzer executor glusterfs-trace-test nfs-trace-test orangefs-trace-test \
 	ci \
 	mutate prog2c trace2syz stress repro upgrade db \
 	usbgen symbolize cover kconf \
@@ -138,6 +138,15 @@ NFS_TRACE_TEST_SRC = executor/nfs_trace_test.cc
 NFS_VMLINUX_H = $(GLUSTERFS_VMLINUX_H)
 NFS_BPF_INC   = -Itools/glusterfs
 
+# === OrangeFS eBPF pvfs2fuse Uprobe Trace (same 5.15 vmlinux.h) ===
+ORANGEFS_BPF_SRC   = executor/orangefs_trace.bpf.c
+ORANGEFS_BPF_OBJ   = executor/orangefs_trace.bpf.o
+ORANGEFS_BPF_SKEL  = executor/orangefs_trace.skel.h
+ORANGEFS_TRACE_SRC = executor/orangefs_trace.cc
+ORANGEFS_TRACE_TEST_SRC = executor/orangefs_trace_test.cc
+ORANGEFS_VMLINUX_H = $(GLUSTERFS_VMLINUX_H)
+ORANGEFS_BPF_INC   = -Itools/glusterfs
+
 # Shared trace dispatch table.
 DFS_RUNTIME_SRC = executor/dfs_runtime.cc
 VMLINUX_H       = $(HMDFS_VMLINUX_H)
@@ -161,6 +170,9 @@ $(GLUSTERFS_BPF_OBJ): $(GLUSTERFS_BPF_SRC) $(GLUSTERFS_VMLINUX_H) executor/glust
 $(NFS_BPF_OBJ): $(NFS_BPF_SRC) $(NFS_VMLINUX_H) executor/nfs_trace.h
 	clang -g -O2 -target bpf -D__TARGET_ARCH_x86 $(NFS_BPF_INC) -c $< -o $@
 
+$(ORANGEFS_BPF_OBJ): $(ORANGEFS_BPF_SRC) $(ORANGEFS_VMLINUX_H) executor/orangefs_trace.h
+	clang -g -O2 -target bpf -D__TARGET_ARCH_x86 $(ORANGEFS_BPF_INC) -c $< -o $@
+
 $(HMDFS_BPF_SKEL): $(HMDFS_BPF_OBJ)
 	bpftool gen skeleton $< > $@.tmp && mv $@.tmp $@
 
@@ -168,6 +180,9 @@ $(GLUSTERFS_BPF_SKEL): $(GLUSTERFS_BPF_OBJ)
 	bpftool gen skeleton $< > $@.tmp && mv $@.tmp $@
 
 $(NFS_BPF_SKEL): $(NFS_BPF_OBJ)
+	bpftool gen skeleton $< > $@.tmp && mv $@.tmp $@
+
+$(ORANGEFS_BPF_SKEL): $(ORANGEFS_BPF_OBJ)
 	bpftool gen skeleton $< > $@.tmp && mv $@.tmp $@
 
 executor: descriptions
@@ -188,9 +203,9 @@ ifneq ("$(NO_CROSS_COMPILER)", "")
 	$(info ************************************************************************************)
 else
 	mkdir -p ./bin/$(TARGETOS)_$(TARGETARCH)
-	$(MAKE) $(HMDFS_BPF_SKEL) $(GLUSTERFS_BPF_SKEL) $(NFS_BPF_SKEL)
+	$(MAKE) $(HMDFS_BPF_SKEL) $(GLUSTERFS_BPF_SKEL) $(NFS_BPF_SKEL) $(ORANGEFS_BPF_SKEL)
 	$(CXX) -o ./bin/$(TARGETOS)_$(TARGETARCH)/syz-executor$(EXE) \
-		executor/executor.cc $(HMDFS_TRACE_SRC) $(GLUSTERFS_TRACE_SRC) $(NFS_TRACE_SRC) $(DFS_RUNTIME_SRC) \
+		executor/executor.cc $(HMDFS_TRACE_SRC) $(GLUSTERFS_TRACE_SRC) $(NFS_TRACE_SRC) $(ORANGEFS_TRACE_SRC) $(DFS_RUNTIME_SRC) \
 		$(ADDCFLAGS) $(CFLAGS) -L/usr/lib64 -lbpf -lz -lelf -g -O0 -DGOOS_$(TARGETOS)=1 -DGOARCH_$(TARGETARCH)=1 \
 		-DHOSTGOOS_$(HOSTOS)=1 -DGIT_REVISION=\"$(REV)\"
 endif
@@ -214,6 +229,15 @@ nfs-trace-test: $(NFS_BPF_SKEL) $(NFS_TRACE_SRC) $(NFS_TRACE_TEST_SRC)
 	mkdir -p ./bin/$(TARGETOS)_$(TARGETARCH)
 	$(CXX) -o ./bin/$(TARGETOS)_$(TARGETARCH)/nfs-trace-test \
 		$(NFS_TRACE_TEST_SRC) \
+		$(ADDCFLAGS) $(CFLAGS) -L/usr/lib64 -lbpf -lz -lelf -g -O0 \
+		-DGOOS_$(TARGETOS)=1 -DGOARCH_$(TARGETARCH)=1 \
+		-DHOSTGOOS_$(HOSTOS)=1 -DGIT_REVISION=\"$(REV)\"
+
+# Standalone OrangeFS pvfs2fuse uprobe tracer harness.
+orangefs-trace-test: $(ORANGEFS_BPF_SKEL) $(ORANGEFS_TRACE_SRC) $(ORANGEFS_TRACE_TEST_SRC)
+	mkdir -p ./bin/$(TARGETOS)_$(TARGETARCH)
+	$(CXX) -o ./bin/$(TARGETOS)_$(TARGETARCH)/orangefs-trace-test \
+		$(ORANGEFS_TRACE_TEST_SRC) \
 		$(ADDCFLAGS) $(CFLAGS) -L/usr/lib64 -lbpf -lz -lelf -g -O0 \
 		-DGOOS_$(TARGETOS)=1 -DGOARCH_$(TARGETARCH)=1 \
 		-DHOSTGOOS_$(HOSTOS)=1 -DGIT_REVISION=\"$(REV)\"
@@ -454,8 +478,9 @@ clean:
 		executor/hmdfs_trace.skel.h executor/hmdfs_trace.bpf.o \
 		executor/glusterfs_trace.skel.h executor/glusterfs_trace.bpf.o \
 		executor/nfs_trace.skel.h executor/nfs_trace.bpf.o \
+		executor/orangefs_trace.skel.h executor/orangefs_trace.bpf.o \
 		executor/hmdfs_trace.skel.h.tmp executor/glusterfs_trace.skel.h.tmp \
-		executor/nfs_trace.skel.h.tmp
+		executor/nfs_trace.skel.h.tmp executor/orangefs_trace.skel.h.tmp
 	find sys/*/gen -type f -not -name empty.go -delete
 
 # For a tupical Ubuntu/Debian distribution.

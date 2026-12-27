@@ -708,7 +708,7 @@ func (inst *instance) boot(index int) error {
 		// ipconfig may pick instead of eth0, falling back to DHCP/RARP.
 		ipArg := "ip=" + inst.ip
 		if inst.cfg.DFSName == "hmdfs" || inst.cfg.DFSName == "glusterfs" ||
-			inst.cfg.DFSName == "nfs" {
+			inst.cfg.DFSName == "nfs" || inst.cfg.DFSName == "orangefs" {
 			ipArg = "ip=" + inst.ip + ":::::eth0:off"
 		}
 		cmdline = append(cmdline, inst.cfg.Cmdline, ipArg, "quiet", "nokaslr") //Guest ip start from 192.160.0.2

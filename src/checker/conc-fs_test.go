@@ -220,3 +220,46 @@ func TestCompareFileMetaGlusterfs(t *testing.T) {
 		t.Fatalf("B-class nlink/mtime became hard failures: %v", got)
 	}
 }
+
+func TestCompareFileMetaOrangefs(t *testing.T) {
+	file := func() prog.FileMetadata {
+		return prog.FileMetadata{
+			StatMd: syscall.Stat_t{
+				Mode:  syscall.S_IFREG | 0644,
+				Size:  5,
+				Nlink: 0, // pvfs2fuse reports st_nlink=0 for regular files
+				Mtim:  syscall.Timespec{Sec: 100},
+			},
+			Checksum: 42,
+		}
+	}
+	m1 := file()
+	m2 := file()
+	if got := compareFileMeta("f1", m1, m2, "orangefs"); len(got) != 0 {
+		t.Fatalf("equal orangefs metadata reported: %v", got)
+	}
+
+	changedType := file()
+	changedType.StatMd.Mode = syscall.S_IFLNK | 0777
+	if got := compareFileMeta("f1", m1, changedType, "orangefs"); len(got) == 0 {
+		t.Fatal("orangefs full S_IFMT mismatch was not reported")
+	}
+
+	changedSymlink := file()
+	changedSymlink.StatMd.Mode = syscall.S_IFLNK | 0777
+	changedSymlink.SymlinkPath = "target-a"
+	changedSymlink2 := changedSymlink
+	changedSymlink2.SymlinkPath = "target-b"
+	if got := compareFileMeta("s1", changedSymlink, changedSymlink2, "orangefs"); len(got) == 0 {
+		t.Fatal("orangefs symlink target mismatch was not reported")
+	}
+
+	// B-class nlink/mtime and ignored xattrs must not hard-fail orangefs.
+	diagOnly := file()
+	diagOnly.StatMd.Nlink = 1
+	diagOnly.StatMd.Mtim = syscall.Timespec{Sec: 250}
+	diagOnly.Xattr = map[string]string{"user.pvfs2.dist_name": "simple_stripe"}
+	if got := compareFileMeta("f1", m1, diagOnly, "orangefs"); len(got) != 0 {
+		t.Fatalf("orangefs B-class nlink/mtime/xattr became hard failures: %v", got)
+	}
+}

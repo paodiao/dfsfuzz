@@ -194,7 +194,7 @@ func debug_output(info []byte) {
 //tao end
 
 func defaultMetadataDelayMs(dfsName string) int {
-	if dfsName == "glusterfs" {
+	if dfsName == "glusterfs" || dfsName == "orangefs" {
 		return 10000
 	} else if dfsName == "nfs" {
 		return 15000
@@ -256,7 +256,11 @@ func main() {
 		dagDiagDir = logDir
 		csanBugDir = bugDir
 		ipc.SetDiagLogDir(logDir)
-		os.Setenv("GLUSTERFS_CSAN_LOG", filepath.Join(logDir, "glusterfs-csan.log"))
+		csanLogName := "glusterfs-csan.log"
+		if *dfsName == "orangefs" {
+			csanLogName = "orangefs-csan.log"
+		}
+		os.Setenv("GLUSTERFS_CSAN_LOG", filepath.Join(logDir, csanLogName))
 		log.Logf(0, "diagnostic logs: %v; csan dumps: %v", logDir, bugDir)
 	}
 	outputType := parseOutputType(*flagOutput)

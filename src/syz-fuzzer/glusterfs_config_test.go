@@ -61,3 +61,29 @@ func TestLoadGlusterfsConfigRequiresThreeClients(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadOrangefsConfigRequiresThreeByThree(t *testing.T) {
+	hc := &prog.Hmdfs_config{}
+	if err := loadOrangefsConfig(hc, "3 3", 6, 3, ""); err != nil {
+		t.Fatalf("valid orangefs params rejected: %v", err)
+	}
+	if hc.ClientNum != 3 || hc.Node_num != 3 || hc.Serv_num != 3 || hc.RootProgIdx != 3 {
+		t.Fatalf("unexpected orangefs config layout: %+v", hc)
+	}
+	for _, tc := range []struct {
+		params  string
+		servNum int
+		vms     int
+	}{
+		{"3 1", 3, 6},
+		{"3 3 'replica 3'", 3, 6},
+		{"3 3", 1, 6},
+		{"3 3", 3, 4},
+	} {
+		hc2 := &prog.Hmdfs_config{}
+		if err := loadOrangefsConfig(hc2, tc.params, tc.vms, tc.servNum, ""); err == nil {
+			t.Fatalf("loadOrangefsConfig(%q, %d, %d) succeeded, want error",
+				tc.params, tc.vms, tc.servNum)
+		}
+	}
+}

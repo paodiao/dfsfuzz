@@ -215,3 +215,28 @@ func TestParseHmdfsTraceEventsUnchanged(t *testing.T) {
 		t.Fatalf("HMDFS parser filled GlusterFS fields: %+v", got)
 	}
 }
+
+func TestParseTraceEventsRoutesOrangefsTo1228ByteFormat(t *testing.T) {
+	e := glusterfsEvent(t, glusterfsEventSpec{
+		timestamp: 5000,
+		entryTS:   4000,
+		funcID:    17, // SYMLINK
+		ret:       0,
+		mode:      0xA000,
+		path:      "dir/s1",
+		path2:     "../target",
+	})
+	data := append(glusterfsTraceHeader(1), e...)
+	out := data
+	env := &Env{config: &Config{DFSName: "orangefs"}}
+	events, ratio, tscOffset := env.parseTraceEvents(&out)
+	if len(out) != 0 {
+		t.Fatalf("orangefs parser left %d trailing bytes", len(out))
+	}
+	if len(events) != 1 || ratio != 1.0 || tscOffset != 0x1234 {
+		t.Fatalf("orangefs parser: events=%d ratio=%v off=%#x", len(events), ratio, tscOffset)
+	}
+	if events[0].FuncID != 17 || events[0].Path != "dir/s1" || events[0].Path2 != "../target" {
+		t.Fatalf("orangefs parsed event = %+v", events[0])
+	}
+}

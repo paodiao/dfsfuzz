@@ -324,8 +324,8 @@ const cellMissThreshold = 4
 // path (freshSameForms in directed_plan.go). That table is a construction
 // channel independent of the root/variant class rules, so those combos stay
 // in the grid even when the class predicate below would exclude them.
-func freshSameCombo(root, variant string) bool {
-	for _, fp := range freshSameForms {
+func freshSameCombo(profile *DFSProfile, root, variant string) bool {
+	for _, fp := range freshSameFormsFor(profile) {
 		if fp.root == root && fp.variant == variant {
 			return true
 		}
@@ -360,10 +360,10 @@ func comboStaticallyUnreachableFor(profile *DFSProfile, root, variant string, re
 	case PathSame:
 		rRoot, rVar := profile.TargetConstraint(root), profile.TargetConstraint(variant)
 		if rRoot == relTargetFile {
-			return rVar == relTargetDir && !freshSameCombo(root, variant)
+			return rVar == relTargetDir && !freshSameCombo(profile, root, variant)
 		}
 		if rRoot == relTargetDir {
-			return rVar == relTargetFile && !freshSameCombo(root, variant)
+			return rVar == relTargetFile && !freshSameCombo(profile, root, variant)
 		}
 		return false
 	case PathParent:
