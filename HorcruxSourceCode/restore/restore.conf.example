@@ -103,6 +103,18 @@ GLUSTER_DELETE_TIMEOUT_SEC=60
 GLUSTER_RSYNC_TIMEOUT_SEC=60
 
 # ============================================================
+# OrangeFS: one client-side logical restore, no unmount
+#
+# ORANGEFS_BASELINE contains the same content as the fuzzer TOP.
+# By default TOP is the first path in HORCRUX_MOUNTS.
+# ============================================================
+
+ORANGEFS_BASELINE="<FILL_ORANGEFS_BASELINE>"
+ORANGEFS_TOP_OVERRIDE=""
+ORANGEFS_DELETE_TIMEOUT_SEC=60
+ORANGEFS_RSYNC_TIMEOUT_SEC=60
+
+# ============================================================
 # NFS: server-side export-directory restore, no client unmount
 #
 # NFS_SERVER="local" when the NFS server and the fuzzer clients run

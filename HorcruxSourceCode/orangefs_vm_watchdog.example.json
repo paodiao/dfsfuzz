@@ -1,0 +1,67 @@
+{
+  "name": "orangefs-vm1",
+  "host_log_dir": "/home/user/horcrux-vm-watchdog/orangefs-vm1",
+  "qemu": {
+    "workdir": "/home/user/trixie/orangefs_image",
+    "image": "/home/user/trixie/orangefs_image/focal_horcrux.qcow2",
+    "pid_file": "/run/horcrux-orangefs-vm1.pid",
+    "lock_file": "/run/horcrux-orangefs-vm1.lock",
+    "serial_log_dir": "/home/user/trixie/orangefs_image/logs/orangefs-vm1",
+    "launch_argv": [
+      "qemu-system-x86_64",
+      "-m", "10240",
+      "-smp", "8",
+      "-chardev", "socket,id=SOCKSYZ,server=on,wait=off,host=localhost,port=26502",
+      "-mon", "chardev=SOCKSYZ,mode=control",
+      "-display", "none",
+      "-serial", "file:{serial_log}",
+      "-name", "ORANGEFS-VM-1",
+      "-device", "virtio-rng-pci",
+      "-enable-kvm",
+      "-cpu", "host,migratable=off",
+      "-netdev", "bridge,id=hn62",
+      "-device", "virtio-net,netdev=hn62,mac=e6:c8:ff:09:76:3e",
+      "-hda", "{image}",
+      "-kernel", "bzImage",
+      "-append", "root=/dev/sda console=ttyS0 net.ifnames=0 ip=192.168.0.62:::::eth0:off nokaslr"
+    ]
+  },
+  "ssh": {
+    "host": "192.168.0.62",
+    "port": 22,
+    "user": "root",
+    "password": "<VM_ROOT_PASSWORD>",
+    "options": []
+  },
+  "campaign": {
+    "run_dir": "/mnt/tbdisk/horcrux-runs/orangefs_campaign1",
+    "feedback_dir": "/mnt/tbdisk/horcrux-runs/orangefs_campaign1",
+    "fuzzer_config": "/home/HorcruxSourceCode/restore/ofs_campaign1.fuzzer.json",
+    "mounts": ["/mnt/ofsA", "/mnt/ofsB", "/mnt/ofsC"],
+    "fifos": ["/root/shmID-tid-A", "/root/shmID-tid-B", "/root/shmID-tid-C"],
+    "servers": ["127.0.0.2", "127.0.0.3", "127.0.0.4"],
+    "port": 3334,
+    "fs_name": "orangefs",
+    "server_root": "/var/lib/horcrux-orangefs",
+    "server_bin": "/opt/orangefs/sbin/pvfs2-server",
+    "fuse_bin": "/opt/orangefs/bin/pvfs2fuse",
+    "top_marker": "test_dfs_fuzzer",
+    "segment_sec": "10m",
+    "total_fuzz_sec": "72h",
+    "hard_mount_age_sec": 720,
+    "stall_timeout_sec": 300,
+    "fuzz_checkpoint_interval_sec": 10,
+    "recover_reset_ucov": "on-ucov-failure"
+  },
+  "probe": {
+    "interval_sec": 60,
+    "timeout_sec": 8,
+    "failure_threshold": 3,
+    "boot_timeout_sec": 120
+  },
+  "recovery": {
+    "command_timeout_sec": 900,
+    "max_attempts": 3,
+    "retry_delay_sec": 30
+  }
+}

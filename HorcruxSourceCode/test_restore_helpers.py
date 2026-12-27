@@ -21,6 +21,9 @@ START_NFS = os.path.join(RESTORE_DIR, "start_nfs_server.sh")
 INIT_GLUSTER = os.path.join(RESTORE_DIR, "init_glusterfs_volume.sh")
 GUEST_RECOVER = os.path.join(HERE, "nfs_vm_guest_recover.sh")
 HMDFS_GUEST_RECOVER = os.path.join(HERE, "hmdfs_vm_guest_recover.sh")
+ORANGEFS_GUEST_RECOVER = os.path.join(HERE, "orangefs_vm_guest_recover.sh")
+GLUSTERFS_GUEST_RECOVER = os.path.join(HERE, "glusterfs_vm_guest_recover.sh")
+RESTORE_ORANGEFS = os.path.join(RESTORE_DIR, "restore_orangefs.sh")
 BASH = shutil.which("bash")
 REAL_CAT = shutil.which("cat") or "/bin/cat"
 REAL_SLEEP = shutil.which("sleep") or "/bin/sleep"
@@ -1597,6 +1600,768 @@ if os.path.exists(os.path.join(os.environ["STATE"], "fail_setup")):
         result = self._run_recover()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("HMDFS_SOURCES[1] is empty", result.stderr)
+
+
+@unittest.skipUnless(POSIX_BASH and os.path.exists("/proc/self/stat") and
+                     REAL_FLOCK is not None and REAL_REALPATH is not None,
+                     "requires Linux POSIX bash, /proc, flock and realpath")
+class OrangefsGuestRecoverScriptTests(ShellTestBase):
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.root, "repo")
+        self.restore_dir = os.path.join(self.repo, "restore")
+        os.makedirs(self.restore_dir, exist_ok=True)
+        self.run_dir = os.path.join(self.root, "run")
+        self.feedback_dir = os.path.join(self.root, "feedback")
+        self.mounts = [os.path.join(self.root, "mnt", "ofs%d" % i) for i in range(3)]
+        self.fifos = [os.path.join(self.root, "fifos", "f%d" % i) for i in range(3)]
+        self.servers = ["127.0.0.2", "127.0.0.3", "127.0.0.4"]
+        self.server_root = os.path.join(self.root, "server_root")
+        self.baseline = os.path.join(self.root, "baseline")
+        os.makedirs(self.baseline, exist_ok=True)
+        self.fuzzer_config = os.path.join(self.root, "ofs_fuzzer.json")
+        self.restore_conf = os.path.join(self.root, "restore.conf")
+        self._write_restore_conf(self.restore_conf)
+        self._write_fuzzer_config(self.fuzzer_config, self.restore_conf)
+        self._write_repo_files()
+        self.write_exec("sleep", "#!/bin/sh\nexit 0\n")
+        self._running_pids = []
+
+    def tearDown(self):
+        for pid in self._running_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        super().tearDown()
+
+    def _write_restore_conf(self, path, *, baseline=None):
+        val = self.baseline if baseline is None else baseline
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write('TOP_GUARD_MARKER="test_dfs_fuzzer"\n')
+            handle.write('ORANGEFS_BASELINE="%s"\n' % val)
+
+    def _write_fuzzer_config(self, path, restore_conf, *, restore_cmd=None):
+        cmd = (restore_cmd if restore_cmd is not None
+               else "bash %s/restore_orangefs.sh" % self.restore_dir)
+        payload = {
+            "fuzzer": os.path.join(self.repo, "dfsFuzzer.py"),
+            "args": [
+                "--dfs-type", "orangefs",
+                "--initial-tree", "generated",
+                "--collect-feedback",
+                "--trace-bin", "/bin/true",
+                "--restore-cmd", cmd,
+                "--restore-conf", restore_conf,
+            ],
+        }
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle)
+
+    def _write_repo_files(self):
+        self.write_exec("dfsFuzzer.py", "#!/bin/sh\nexit 0\n", target_dir=self.repo)
+        self.write_exec("config.py", """def parse_duration(v):
+    s = str(v).strip().lower()
+    if s.endswith('h'): return int(float(s[:-1]) * 3600)
+    if s.endswith('m'): return int(float(s[:-1]) * 60)
+    if s.endswith('s'): return int(float(s[:-1]))
+    return int(float(s))
+""", target_dir=self.repo)
+        self.write_exec("run_orangefs_campaign.py", """#!/usr/bin/env python3
+import json, os, sys, time, types
+DEFAULT_TRACE_ROOT = 'test_dfs_fuzzer'
+ofs_setup = types.SimpleNamespace(DEFAULT_FUSE_BIN='/opt/orangefs/bin/pvfs2fuse')
+def _parse_args(argv):
+    def val(flag, default=''):
+        return argv[argv.index(flag) + 1] if flag in argv else default
+    return types.SimpleNamespace(
+        fuzzer_config=val('--fuzzer-config'),
+        fuse_bin=val('--fuse-bin', '/opt/orangefs/bin/pvfs2fuse'),
+    )
+def _load_fuzzer_config(path):
+    with open(path, 'r', encoding='utf-8') as h:
+        d = json.load(h)
+    args = d['args']
+    def val(k):
+        return args[args.index(k) + 1] if k in args else None
+    return {
+        'restore_cmd': val('--restore-cmd') or '',
+        'restore_conf': val('--restore-conf') or '',
+        'top_marker': val('--top-marker'),
+        'orangefs_fuse_bin': val('--orangefs-fuse-bin'),
+        'orangefs_trace_root': val('--orangefs-trace-root'),
+    }
+if __name__ == '__main__':
+    with open(os.path.join(os.environ['STATE'], 'runner.log'), 'a', encoding='utf-8') as h:
+        h.write(' '.join(sys.argv[1:]) + '\\n')
+    if os.path.exists(os.path.join(os.environ['STATE'], 'fail_runner')):
+        print('simulated runner crash', flush=True)
+        sys.exit(2)
+    if os.path.exists(os.path.join(os.environ['STATE'], 'exit_zero_runner')):
+        sys.exit(0)
+    time.sleep(30)
+""", target_dir=self.repo)
+        self.write_exec("setup_orangefs.py", """#!/usr/bin/env python3
+import os, sys
+with open(os.path.join(os.environ['STATE'], 'setup.log'), 'a', encoding='utf-8') as h:
+    h.write(' '.join(sys.argv[1:]) + '\\n')
+""", target_dir=self.restore_dir)
+        self.write_exec("restore_orangefs.sh", """#!/usr/bin/env bash
+printf 'conf=%s dry=%s mounts=%s\\n' "${HORCRUX_RESTORE_CONF:-}" "${HORCRUX_RESTORE_DRY_RUN:-}" "${HORCRUX_MOUNTS:-}" >> "$STATE/restore.log"
+""", target_dir=self.restore_dir)
+
+    def _args(self, total_fuzz_sec="72h"):
+        return [
+            self.run_dir, self.feedback_dir, self.fuzzer_config,
+            "test_dfs_fuzzer", "orangefs", "3334", self.server_root,
+            "/opt/orangefs/sbin/pvfs2-server", "/opt/orangefs/bin/pvfs2fuse",
+            "10m", total_fuzz_sec, "720", "300", "10", "on-ucov-failure",
+            *self.mounts, *self.fifos, *self.servers,
+        ]
+
+    def _run_recover(self, args=None, env_extra=None):
+        env = {"HORCRUX_VM_REPO_ROOT": self.repo}
+        if env_extra:
+            env.update(env_extra)
+        res = self.run_script(
+            ORANGEFS_GUEST_RECOVER,
+            args=self._args() if args is None else args,
+            env_extra=env)
+        for line in res.stdout.splitlines():
+            if line.startswith("run_pid="):
+                pid = int(line.split("=", 1)[1])
+                if pid not in self._running_pids:
+                    self._running_pids.append(pid)
+        return res
+
+    def _write_state(self, payload):
+        cdir = os.path.join(self.run_dir, "campaign")
+        os.makedirs(cdir, exist_ok=True)
+        with open(os.path.join(cdir, "campaign_state.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump(payload, handle)
+
+    def test_wrong_arg_count_and_bad_restore_cmd_rejected(self):
+        res = self._run_recover(args=self._args()[:-1])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("expected 24 arguments", res.stderr)
+
+        self._write_fuzzer_config(
+            self.fuzzer_config, self.restore_conf,
+            restore_cmd="bash /home/HorcruxSourceCode/restore/restore_glusterfs.sh")
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("restore_orangefs.sh", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+    def test_restore_conf_env_isolation_and_missing_baseline_rejected(self):
+        with open(self.restore_conf, "w", encoding="utf-8", newline="\n") as h:
+            h.write('TOP_GUARD_MARKER="test_dfs_fuzzer"\n')
+        res = self._run_recover(env_extra={"ORANGEFS_BASELINE": self.baseline})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ORANGEFS_BASELINE", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        self._write_restore_conf(
+            self.restore_conf, baseline=os.path.join(self.root, "no-such-dir"))
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        # Explicit empty TOP_GUARD_MARKER="" must be rejected before setup.
+        with open(self.restore_conf, "w", encoding="utf-8", newline="\n") as h:
+            h.write('TOP_GUARD_MARKER=""\n')
+            h.write('ORANGEFS_BASELINE="%s"\n' % self.baseline)
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("TOP_GUARD_MARKER", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        # ORANGEFS_BASELINE overlapping server_root must be rejected before setup.
+        os.makedirs(self.server_root, exist_ok=True)
+        nested = os.path.join(self.server_root, "base")
+        os.makedirs(nested, exist_ok=True)
+        self._write_restore_conf(self.restore_conf, baseline=nested)
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("server_root", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        # Omitted --orangefs-fuse-bin with custom --fuse-bin must fail preflight.
+        self._write_restore_conf(self.restore_conf)
+        custom_args = list(self._args())
+        custom_args[8] = "/custom/pvfs2fuse"
+        res = self._run_recover(args=custom_args)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("orangefs-fuse-bin", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+    def test_already_complete_and_pending_override(self):
+        self._write_state({"total_fuzz_sec": 72 * 3600 + 5, "coverage_epoch": 1})
+        res = self._run_recover()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("status=already_complete", res.stdout)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        # With recovery_pending.json present, bypasses already_complete and
+        # hands off directly to run_orangefs_campaign.py without rebootstrap.
+        with open(os.path.join(self.run_dir, "campaign", "recovery_pending.json"),
+                  "w", encoding="utf-8") as h:
+            json.dump({"reason": "bug"}, h)
+        res2 = self._run_recover()
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("status=started", res2.stdout)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+    def test_fresh_reboot_runs_rebootstrap_reset_ucov_bumps_epoch_and_restore(self):
+        self._write_state({"total_fuzz_sec": 120.0, "coverage_epoch": 2})
+        res = self._run_recover(env_extra={"HORCRUX_RESTORE_DRY_RUN": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("status=started", res.stdout)
+        setup_log = self.read_state("setup.log")
+        self.assertIn("--rebootstrap", setup_log)
+        self.assertIn("--reset-ucov", setup_log)
+        restore_log = self.read_state("restore.log")
+        self.assertIn(self.restore_conf, restore_log)
+        self.assertIn("dry=0", restore_log)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.run_dir, "campaign", "watchdog-setup.log")))
+        with open(os.path.join(self.run_dir, "campaign", "campaign_state.json"),
+                  "r", encoding="utf-8") as h:
+            st = json.load(h)
+        self.assertEqual(st["coverage_epoch"], 3)
+
+    def test_early_runner_crash_tails_resume_log(self):
+        with open(os.path.join(self.state, "fail_runner"), "w",
+                  encoding="utf-8") as h:
+            h.write("1")
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("simulated runner crash", res.stderr)
+
+
+@unittest.skipUnless(POSIX_BASH and os.path.exists("/proc/self/stat") and
+                     REAL_FLOCK is not None and REAL_REALPATH is not None,
+                     "requires Linux POSIX bash, /proc, flock and realpath")
+class GlusterfsGuestRecoverScriptTests(ShellTestBase):
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.root, "repo")
+        self.restore_dir = os.path.join(self.repo, "restore")
+        os.makedirs(self.restore_dir, exist_ok=True)
+        self.run_dir = os.path.join(self.root, "run")
+        self.feedback_dir = os.path.join(self.root, "feedback")
+        self.mounts = [os.path.join(self.root, "mnt", "gfs%d" % i) for i in range(3)]
+        self.fifos = [os.path.join(self.root, "fifos", "f%d" % i) for i in range(3)]
+        self.baseline = os.path.join(self.root, "baseline")
+        os.makedirs(self.baseline, exist_ok=True)
+        self.fuzzer_config = os.path.join(self.root, "gfs_fuzzer.json")
+        self.restore_conf = os.path.join(self.root, "restore.conf")
+        self._write_restore_conf(self.restore_conf)
+        self._write_fuzzer_config(self.fuzzer_config, self.restore_conf)
+        self._write_repo_files()
+        self.write_exec("sleep", """#!/bin/sh
+if [ -n "${FAKE_SLEEP_SEC:-}" ]; then
+  %s "$FAKE_SLEEP_SEC"
+fi
+exit 0
+""" % REAL_SLEEP)
+        self.write_exec("flock", """#!/bin/sh
+if [ -f "$STATE/fail_flock" ]; then
+  case "$*" in
+    *campaign.lock*) exit 1 ;;
+  esac
+fi
+if [ -f "$STATE/fail_recovery_flock" ]; then
+  case "$*" in
+    *" 9") exit 1 ;;
+  esac
+fi
+exec %s "$@"
+""" % REAL_FLOCK)
+        # Stub findmnt/rsync so minimal Linux hosts without rsync still run.
+        self.write_exec("findmnt", "#!/bin/sh\nexit 0\n")
+        self.write_exec("rsync", "#!/bin/sh\nexit 0\n")
+        self._running_pids = []
+
+    def tearDown(self):
+        for pid in self._running_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.time() + 2.0
+        for pid in self._running_pids:
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.02)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        super().tearDown()
+
+    def _write_restore_conf(self, path, *, baseline=None, marker="test_dfs_fuzzer",
+                            top_override=None, readonly_baseline=False,
+                            extra_stdout=False):
+        val = self.baseline if baseline is None else baseline
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            if extra_stdout:
+                handle.write('echo "stray stdout from restore.conf"\n')
+            if marker is not None:
+                handle.write('TOP_GUARD_MARKER="%s"\n' % marker)
+            if readonly_baseline:
+                handle.write('readonly GLUSTER_BASELINE="%s"\n' % val)
+            else:
+                handle.write('GLUSTER_BASELINE="%s"\n' % val)
+            if top_override is not None:
+                handle.write('GLUSTER_TOP_OVERRIDE="%s"\n' % top_override)
+
+    def _write_fuzzer_config(self, path, restore_conf, *, restore_cmd=None,
+                             trace_root=None, include_trace_bin=True,
+                             top_marker=None):
+        cmd = (restore_cmd if restore_cmd is not None
+               else "bash %s/restore_glusterfs.sh" % self.restore_dir)
+        args = [
+            "--dfs-type", "glusterfs",
+            "--initial-tree", "generated",
+            "--collect-feedback",
+            "--restore-cmd", cmd,
+        ]
+        if include_trace_bin:
+            args.extend(["--trace-bin", "/bin/true"])
+        if restore_conf is not None:
+            args.extend(["--restore-conf", restore_conf])
+        if trace_root is not None:
+            args.extend(["--glusterfs-trace-root", trace_root])
+        if top_marker is not None:
+            args.extend(["--top-marker", top_marker])
+        payload = {
+            "fuzzer": os.path.join(self.repo, "dfsFuzzer.py"),
+            "args": args,
+        }
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle)
+
+    def _write_repo_files(self):
+        self.write_exec("dfsFuzzer.py", "#!/bin/sh\nexit 0\n", target_dir=self.repo)
+        self.write_exec("config.py", """def parse_duration(v):
+    s = str(v).strip().lower()
+    if s.endswith('h'): return int(float(s[:-1]) * 3600)
+    if s.endswith('m'): return int(float(s[:-1]) * 60)
+    if s.endswith('s'): return int(float(s[:-1]))
+    return int(float(s))
+""", target_dir=self.repo)
+        self.write_exec("run_glusterfs_campaign.py", """#!/usr/bin/env python3
+import json, os, sys, time, types
+def _option_value(args, opt):
+    val = None
+    i = 0
+    while i < len(args):
+        if args[i] == opt:
+            if i + 1 >= len(args):
+                raise RuntimeError('%s needs a value' % opt)
+            val = args[i + 1]
+            i += 2
+            continue
+        if args[i].startswith(opt + '='):
+            val = args[i].split('=', 1)[1]
+        i += 1
+    return val
+def _parse_args(argv):
+    return types.SimpleNamespace(
+        fuzzer_config=_option_value(argv, '--fuzzer-config') or '',
+    )
+def _load_fuzzer_config(path):
+    with open(path, 'r', encoding='utf-8') as h:
+        d = json.load(h)
+    args = d['args']
+    return {
+        'args': list(args),
+        'restore_cmd': _option_value(args, '--restore-cmd') or '',
+        'restore_conf': _option_value(args, '--restore-conf') or '',
+        'top_marker': _option_value(args, '--top-marker'),
+    }
+if __name__ == '__main__':
+    fd9_open = True
+    try:
+        os.fstat(9)
+    except OSError:
+        fd9_open = False
+    with open(os.path.join(os.environ['STATE'], 'runner_meta.json'), 'w', encoding='utf-8') as h:
+        json.dump({'argv': sys.argv[1:], 'path': os.environ.get('PATH', ''), 'fd9_open': fd9_open}, h)
+    with open(os.path.join(os.environ['STATE'], 'runner.log'), 'a', encoding='utf-8') as h:
+        h.write(' '.join(sys.argv[1:]) + '\\n')
+    if os.path.exists(os.path.join(os.environ['STATE'], 'fail_runner')):
+        print('simulated gluster runner crash', flush=True)
+        sys.exit(2)
+    if os.path.exists(os.path.join(os.environ['STATE'], 'exit_zero_runner')):
+        sys.exit(0)
+    time.sleep(30)
+""", target_dir=self.repo)
+        self.write_exec("setup_glusterfs.py", """#!/usr/bin/env python3
+import json, os, sys
+fd9_open = True
+try:
+    os.fstat(9)
+except OSError:
+    fd9_open = False
+with open(os.path.join(os.environ['STATE'], 'setup_meta.json'), 'w', encoding='utf-8') as h:
+    json.dump({'argv': sys.argv[1:], 'path': os.environ.get('PATH', ''), 'fd9_open': fd9_open}, h)
+with open(os.path.join(os.environ['STATE'], 'setup.log'), 'a', encoding='utf-8') as h:
+    h.write(' '.join(sys.argv[1:]) + '\\n')
+if os.path.exists(os.path.join(os.environ['STATE'], 'fail_setup')):
+    print('simulated setup failure detail', file=sys.stderr)
+    sys.exit(1)
+""", target_dir=self.restore_dir)
+        self.write_exec("restore_glusterfs.sh", """#!/usr/bin/env bash
+fd9_open=1
+if ! { true >&9; } 2>/dev/null; then fd9_open=0; fi
+printf 'conf=%s dfs=%s dry=%s fd9=%s mounts=%s\\n' \
+  "${HORCRUX_RESTORE_CONF:-}" "${HORCRUX_DFS_TYPE:-}" \
+  "${HORCRUX_RESTORE_DRY_RUN:-}" "$fd9_open" "${HORCRUX_MOUNTS:-}" >> "$STATE/restore.log"
+if [ -f "$STATE/fail_restore" ]; then
+  echo "simulated restore failure" >&2
+  exit 1
+fi
+""", target_dir=self.restore_dir)
+
+    def _args(self, total_fuzz_sec="72h", top_marker="test_dfs_fuzzer"):
+        return [
+            self.run_dir, self.feedback_dir, self.fuzzer_config,
+            top_marker, "127.0.0.1", "horcrux-test-volume",
+            "6m", total_fuzz_sec, "510", "5", "on-ucov-failure",
+            *self.mounts, *self.fifos,
+        ]
+
+    def _run_recover(self, args=None, env_extra=None):
+        env = {"HORCRUX_VM_REPO_ROOT": self.repo}
+        if env_extra:
+            env.update(env_extra)
+        res = self.run_script(
+            GLUSTERFS_GUEST_RECOVER,
+            args=self._args() if args is None else args,
+            env_extra=env)
+        for line in res.stdout.splitlines():
+            if line.startswith("run_pid="):
+                pid = int(line.split("=", 1)[1])
+                if pid not in self._running_pids:
+                    self._running_pids.append(pid)
+        return res
+
+    def _wait_state(self, name, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            val = self.read_state(name)
+            if val.strip():
+                return val
+            time.sleep(0.02)
+        return self.read_state(name)
+
+    def _write_state(self, payload):
+        cdir = os.path.join(self.run_dir, "campaign")
+        os.makedirs(cdir, exist_ok=True)
+        with open(os.path.join(cdir, "campaign_state.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump(payload, handle)
+
+    def test_wrong_arg_count_bad_restore_cmd_top_marker_and_trace_root(self):
+        res = self._run_recover(args=self._args()[:-1])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("expected 17 arguments", res.stderr)
+
+        self._write_fuzzer_config(
+            self.fuzzer_config, self.restore_conf,
+            restore_cmd="bash /home/HorcruxSourceCode/restore/restore_orangefs.sh")
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("restore_glusterfs.sh", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        self._write_fuzzer_config(
+            self.fuzzer_config, self.restore_conf, top_marker="wrong_marker")
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--top-marker", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        self._write_fuzzer_config(
+            self.fuzzer_config, self.restore_conf, trace_root="other_root")
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--glusterfs-trace-root", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        # Without --trace-bin, custom top_marker without --glusterfs-trace-root is allowed.
+        self._write_restore_conf(self.restore_conf, marker="custom_top")
+        self._write_fuzzer_config(
+            self.fuzzer_config, self.restore_conf, include_trace_bin=False)
+        res = self._run_recover(args=self._args(top_marker="custom_top"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("status=started", res.stdout)
+
+    def test_restore_conf_env_isolation_guard_paths_and_overlap(self):
+        with open(self.restore_conf, "w", encoding="utf-8", newline="\n") as h:
+            h.write('TOP_GUARD_MARKER="test_dfs_fuzzer"\n')
+        res = self._run_recover(env_extra={"GLUSTER_BASELINE": self.baseline})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("GLUSTER_BASELINE", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        # Explicit empty TOP_GUARD_MARKER="" would disable guard_top -> rejected.
+        self._write_restore_conf(self.restore_conf, marker="")
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("TOP_GUARD_MARKER", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        # Relative or .. GLUSTER_BASELINE rejected before rebootstrap.
+        for bad_base in ("relative/dir", os.path.join(self.root, "x", "..", "baseline")):
+            self._write_restore_conf(self.restore_conf, baseline=bad_base)
+            res = self._run_recover()
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("absolute path without ..", res.stderr)
+            self.assertEqual(self.read_state("setup.log"), "")
+
+        # Baseline overlapping mount rejected before rebootstrap.
+        overlap_dir = os.path.join(self.mounts[0], "nested_base")
+        os.makedirs(overlap_dir, exist_ok=True)
+        self._write_restore_conf(self.restore_conf, baseline=overlap_dir)
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("overlaps mount", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        # GLUSTER_TOP_OVERRIDE mismatch or .. rejected.
+        self._write_restore_conf(
+            self.restore_conf,
+            top_override=os.path.join(self.mounts[1], "test_dfs_fuzzer"))
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("GLUSTER_TOP_OVERRIDE", res.stderr)
+
+        # Omitted TOP_GUARD_MARKER + readonly GLUSTER_BASELINE + stray stdout succeeds.
+        self._write_restore_conf(
+            self.restore_conf, marker=None, readonly_baseline=True,
+            extra_stdout=True)
+        res = self._run_recover()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("status=started", res.stdout)
+
+    def test_campaign_and_recovery_locks(self):
+        os.makedirs(self.run_dir, exist_ok=True)
+        lock_path = os.path.join(self.run_dir, "campaign.lock")
+        handle = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            res = self._run_recover()
+        finally:
+            handle.close()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("status=already_running", res.stdout)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        self.touch_state("fail_flock")
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("status=already_running", res.stdout)
+        os.unlink(os.path.join(self.state, "fail_flock"))
+
+        cdir = os.path.join(self.run_dir, "campaign")
+        os.makedirs(cdir, exist_ok=True)
+        rlock = os.path.join(cdir, "watchdog-recovery.lock")
+        rhandle = open(rlock, "a+", encoding="utf-8")
+        fcntl.flock(rhandle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            res = self._run_recover()
+        finally:
+            rhandle.close()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("watchdog-recovery.lock", res.stderr)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        self.touch_state("fail_recovery_flock")
+        res = self._run_recover()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+    def test_already_complete_pending_override_and_exit_zero_runner(self):
+        self._write_state({"total_fuzz_sec": 72 * 3600 + 5, "coverage_epoch": 1})
+        res = self._run_recover()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("status=already_complete", res.stdout)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        with open(os.path.join(self.run_dir, "campaign", "recovery_pending.json"),
+                  "w", encoding="utf-8") as h:
+            json.dump({"reason": "asan"}, h)
+        res2 = self._run_recover()
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("status=started", res2.stdout)
+        self.assertEqual(self.read_state("setup.log"), "")
+
+        self.touch_state("exit_zero_runner")
+        res3 = self._run_recover(env_extra={"FAKE_SLEEP_SEC": "0.5"})
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        self.assertIn("status=already_complete", res3.stdout)
+
+    def test_fresh_reboot_path_fd9_epoch_restore_and_failure_gates(self):
+        self._write_state({"total_fuzz_sec": 120.0, "coverage_epoch": 2})
+
+        # Setup failure must not bump coverage_epoch or run restore, and tails setup log.
+        self.touch_state("fail_setup")
+        fail_res = self._run_recover()
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertIn("simulated setup failure detail", fail_res.stderr)
+        self.assertEqual(self.read_state("restore.log"), "")
+        with open(os.path.join(self.run_dir, "campaign", "campaign_state.json"),
+                  "r", encoding="utf-8") as h:
+            self.assertEqual(json.load(h)["coverage_epoch"], 2)
+        os.unlink(os.path.join(self.state, "fail_setup"))
+
+        # Restore failure must not launch runner.
+        self.touch_state("fail_restore")
+        fail_rest = self._run_recover()
+        self.assertNotEqual(fail_rest.returncode, 0)
+        self.assertIn("restore_glusterfs.sh failed", fail_rest.stderr)
+        self.assertEqual(self.read_state("runner.log"), "")
+        os.unlink(os.path.join(self.state, "fail_restore"))
+
+        # Reset epoch to 2 and test clean full recovery with minimal SSH PATH + DRY_RUN=1.
+        self._write_state({"total_fuzz_sec": 120.0, "coverage_epoch": 2})
+        minimal_path = "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin
+        res = self._run_recover(env_extra={
+            "PATH": minimal_path,
+            "HORCRUX_RESTORE_DRY_RUN": "1",
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("status=started", res.stdout)
+
+        setup_meta = json.loads(self.read_state("setup_meta.json"))
+        self.assertFalse(setup_meta["fd9_open"])
+        setup_parts = setup_meta["path"].split(":")
+        self.assertEqual(setup_parts[0], self.bin)
+        self.assertLess(setup_parts.index("/usr/local/sbin"),
+                        setup_parts.index("/usr/sbin"))
+        self.assertIn("--rebootstrap", setup_meta["argv"])
+        self.assertIn("--reset-ucov", setup_meta["argv"])
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.run_dir, "campaign", "watchdog-setup.log")))
+
+        restore_log = self.read_state("restore.log")
+        self.assertIn(self.restore_conf, restore_log)
+        self.assertIn("dfs=glusterfs", restore_log)
+        self.assertIn("dry=0", restore_log)
+        self.assertIn("fd9=0", restore_log)
+
+        runner_meta = json.loads(self._wait_state("runner_meta.json"))
+        self.assertFalse(runner_meta["fd9_open"])
+        runner_parts = runner_meta["path"].split(":")
+        self.assertLess(runner_parts.index("/usr/local/sbin"),
+                        runner_parts.index("/usr/sbin"))
+
+        with open(os.path.join(self.run_dir, "campaign", "campaign_state.json"),
+                  "r", encoding="utf-8") as h:
+            self.assertEqual(json.load(h)["coverage_epoch"], 3)
+
+    def test_early_runner_crash_tails_resume_log_and_ssh_stdin_works(self):
+        self.touch_state("fail_runner")
+        res = self._run_recover(env_extra={"FAKE_SLEEP_SEC": "0.5"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("simulated gluster runner crash", res.stderr)
+        os.unlink(os.path.join(self.state, "fail_runner"))
+
+        # Verify streaming over stdin (`bash -s -- <args> < script`) works identically.
+        env = os.environ.copy()
+        env["PATH"] = self.bin + os.pathsep + env.get("PATH", "")
+        env["STATE"] = self.state
+        env["HORCRUX_VM_REPO_ROOT"] = self.repo
+        with open(GLUSTERFS_GUEST_RECOVER, "r", encoding="utf-8") as handle:
+            script_text = handle.read()
+        proc = subprocess.run(
+            [BASH, "-s", "--", *self._args()],
+            input=script_text, text=True, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        for line in proc.stdout.splitlines():
+            if line.startswith("run_pid="):
+                self._running_pids.append(int(line.split("=", 1)[1]))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("status=started", proc.stdout)
+
+
+@unittest.skipUnless(POSIX_BASH and REAL_REALPATH,
+                     "requires Linux bash and realpath")
+class OrangefsRestoreScriptTests(ShellTestBase):
+    def setUp(self):
+        super().setUp()
+        self.baseline = os.path.join(self.root, "baseline")
+        self.mount_a = os.path.join(self.root, "mntA")
+        self.mount_b = os.path.join(self.root, "mntB")
+        self.top_a = os.path.join(self.mount_a, "test_dfs_fuzzer")
+        self.top_b = os.path.join(self.mount_b, "test_dfs_fuzzer")
+        for d in (self.baseline, self.top_a, self.top_b):
+            os.makedirs(d, exist_ok=True)
+        self.conf = os.path.join(self.root, "restore.conf")
+        with open(self.conf, "w", encoding="utf-8", newline="\n") as h:
+            h.write('TOP_GUARD_MARKER="test_dfs_fuzzer"\n')
+            h.write('ORANGEFS_BASELINE="%s"\n' % self.baseline)
+        self.write_exec("id", "#!/bin/sh\necho 0\n")
+        self.write_exec("rsync", """#!/bin/sh
+echo "rsync $*" >> "$STATE/rsync.log"
+exit 0
+""")
+        self.write_exec("sync", "#!/bin/sh\nexit 0\n")
+
+    def _write_findmnt(self, fstype, source):
+        self.write_exec("findmnt", """#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "FSTYPE" ]; then echo "%s"; exit 0; fi
+  if [ "$a" = "SOURCE" ]; then echo "%s"; exit 0; fi
+done
+exit 1
+""" % (fstype, source))
+
+    def test_rejects_non_pvfs2fuse_and_malformed_source(self):
+        self._write_findmnt("ext4", "/dev/sda1")
+        res = self.run_script(
+            RESTORE_ORANGEFS,
+            env_extra={
+                "HORCRUX_DFS_TYPE": "orangefs",
+                "HORCRUX_RESTORE_CONF": self.conf,
+                "HORCRUX_MOUNTS": "%s\n%s" % (self.top_a, self.top_b),
+            })
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("not on an active pvfs2fuse mount", res.stderr)
+
+        self._write_findmnt("fuse", "pvfs2fuse#no-slash-fsname")
+        res2 = self.run_script(
+            RESTORE_ORANGEFS,
+            env_extra={
+                "HORCRUX_DFS_TYPE": "orangefs",
+                "HORCRUX_RESTORE_CONF": self.conf,
+                "HORCRUX_MOUNTS": "%s\n%s" % (self.top_a, self.top_b),
+            })
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("cannot determine OrangeFS filesystem name", res2.stderr)
+
+    def test_succeeds_on_valid_pvfs2fuse_mount(self):
+        self._write_findmnt("fuse", "pvfs2fuse#tcp://127.0.0.2:3334/orangefs")
+        leftover = os.path.join(self.top_a, "old.txt")
+        with open(leftover, "w", encoding="utf-8") as h:
+            h.write("stale")
+        res = self.run_script(
+            RESTORE_ORANGEFS,
+            env_extra={
+                "HORCRUX_DFS_TYPE": "orangefs",
+                "HORCRUX_RESTORE_CONF": self.conf,
+                "HORCRUX_MOUNTS": "%s\n%s" % (self.top_a, self.top_b),
+            })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(os.path.exists(leftover))
+        self.assertIn("--numeric-ids", self.read_state("rsync.log"))
 
 
 if __name__ == "__main__":

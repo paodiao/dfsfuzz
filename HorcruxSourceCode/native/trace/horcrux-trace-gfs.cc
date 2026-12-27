@@ -752,6 +752,17 @@ out:
 }
 
 /* ── Attach ───────────────────────────────────────────────────── */
+static long bpf_ptr_err(const void *p)
+{
+	if (!p)
+		return errno ? -errno : -EINVAL;
+#if defined(LIBBPF_MAJOR_VERSION) && LIBBPF_MAJOR_VERSION >= 1
+	return 0;
+#else
+	return libbpf_get_error(p);
+#endif
+}
+
 static struct bpf_link *attach_one(struct bpf_program *prog, bool ret,
 				   const char *path, uint64_t offset)
 {
@@ -762,11 +773,12 @@ static struct bpf_link *attach_one(struct bpf_program *prog, bool ret,
 		return nullptr;
 	}
 	link = bpf_program__attach_uprobe(prog, ret, -1, path, offset);
-	if (!link) {
+	long err = bpf_ptr_err(link);
+	if (err) {
 		fprintf(stderr,
 			"glusterfs_trace: attach %s ret=%d off=0x%llx failed: %s\n",
 			path, ret ? 1 : 0, (unsigned long long)offset,
-			strerror(errno));
+			strerror((int)-err));
 		return nullptr;
 	}
 	fprintf(stderr,
@@ -845,8 +857,17 @@ int init_glusterfs_trace(const char *fuse_so, const char *trace_root, int attach
 		return 0;
 	}
 	g_obj = bpf_object__open_file(g_bpf_path, nullptr);
-	if (!g_obj || bpf_object__load(g_obj)) {
-		fprintf(stderr, "glusterfs_trace: BPF load failed\n");
+	long obj_err = bpf_ptr_err(g_obj);
+	if (obj_err) {
+		g_obj = nullptr;
+		fprintf(stderr, "glusterfs_trace: BPF open failed: %s\n",
+			strerror((int)-obj_err));
+		destroy_attach();
+		return 0;
+	}
+	if (bpf_object__load(g_obj) != 0) {
+		fprintf(stderr, "glusterfs_trace: BPF load failed: %s\n",
+			strerror(errno));
 		destroy_attach();
 		return 0;
 	}
@@ -859,9 +880,15 @@ int init_glusterfs_trace(const char *fuse_so, const char *trace_root, int attach
 	}
 	ctl_rb = ring_buffer__new(bpf_map__fd(g_ctl_map),
 				  handle_ctl, nullptr, nullptr);
+	long ctl_err = bpf_ptr_err(ctl_rb);
+	if (ctl_err)
+		ctl_rb = nullptr;
 	path_rb = ring_buffer__new(bpf_map__fd(g_path_map),
 				   handle_path, nullptr, nullptr);
-	if (!ctl_rb || !path_rb) {
+	long path_err = bpf_ptr_err(path_rb);
+	if (path_err)
+		path_rb = nullptr;
+	if (ctl_err || path_err) {
 		fprintf(stderr, "glusterfs_trace: ring buffer creation failed\n");
 		destroy_attach();
 		return 0;

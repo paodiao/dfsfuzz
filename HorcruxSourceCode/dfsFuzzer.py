@@ -2021,16 +2021,16 @@ class Execute_Program(multiprocessing.Process):
                 _set_workload_comm()
             ucov = None
             operation_error = None
-            if dfs_type == "glusterfs":
+            if dfs_type in ("glusterfs", "orangefs"):
                 ucov = UcovClient(client, round_dir, round_id=round_id)
                 if not ucov.start():
                     raise RuntimeError(
                         "ucov client start failed: %s" %
                         "; ".join(ucov.diag))
-            # GlusterFS client coverage is userspace ucov only, matching
-            # EIFuzz/Monarch in_userspace=1.  NFS/HMDFS keep client KCOV.
+            # GlusterFS/OrangeFS FUSE client coverage is userspace ucov only,
+            # matching EIFuzz/Monarch in_userspace=1. NFS/HMDFS keep client KCOV.
             kcov = None
-            if dfs_type != "glusterfs":
+            if dfs_type not in ("glusterfs", "orangefs"):
                 kcov = KcovSampler()
                 try:
                     kcov.__enter__()
@@ -2799,6 +2799,10 @@ def run_fuzzing(config):
             trace_bpf=getattr(config, "trace_bpf", ""),
             glusterfs_fuse_so=getattr(config, "glusterfs_fuse_so", ""),
             glusterfs_trace_root=getattr(config, "glusterfs_trace_root", ""),
+            orangefs_fuse_bin=getattr(config, "orangefs_fuse_bin", ""),
+            orangefs_ucov_so=getattr(config, "orangefs_ucov_so", ""),
+            orangefs_libfuse_so=getattr(config, "orangefs_libfuse_so", ""),
+            orangefs_trace_root=getattr(config, "orangefs_trace_root", ""),
             trace_drain_ms=getattr(config, "trace_drain_ms", 100),
             skip_root=config.skip_root,
             warn=driver_log.warning,

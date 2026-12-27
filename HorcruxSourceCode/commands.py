@@ -43,6 +43,8 @@ _ACTIVE_DFS = None
 _DISABLED_BY_DFS = {
     # HMDFS profile enables neither link nor symlink/readlink.
     "hmdfs": frozenset(("symlink", "hardlink")),
+    # OrangeFS (pvfs2fuse) does not support hard links.
+    "orangefs": frozenset(("hardlink",)),
 }
 
 

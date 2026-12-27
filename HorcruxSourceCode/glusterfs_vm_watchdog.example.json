@@ -1,0 +1,62 @@
+{
+  "name": "glusterfs-vm1",
+  "host_log_dir": "/home/user/horcrux-vm-watchdog/glusterfs-vm1",
+  "qemu": {
+    "workdir": "/home/user/trixie/glusterfs_image",
+    "image": "/home/user/trixie/glusterfs_image/focal_horcrux.qcow2",
+    "pid_file": "/run/horcrux-glusterfs-vm1.pid",
+    "lock_file": "/run/horcrux-glusterfs-vm1.lock",
+    "serial_log_dir": "/home/user/trixie/glusterfs_image/logs/glusterfs-vm1",
+    "launch_argv": [
+      "qemu-system-x86_64",
+      "-m", "10240",
+      "-smp", "8",
+      "-chardev", "socket,id=SOCKSYZ,server=on,wait=off,host=localhost,port=26503",
+      "-mon", "chardev=SOCKSYZ,mode=control",
+      "-display", "none",
+      "-serial", "file:{serial_log}",
+      "-name", "GLUSTERFS-VM-1",
+      "-device", "virtio-rng-pci",
+      "-enable-kvm",
+      "-cpu", "host,migratable=off",
+      "-netdev", "bridge,id=hn59",
+      "-device", "virtio-net,netdev=hn59,mac=e6:c8:ff:09:76:3f",
+      "-hda", "{image}",
+      "-kernel", "bzImage",
+      "-append", "root=/dev/sda console=ttyS0 net.ifnames=0 ip=192.168.0.59:::::eth0:off nokaslr"
+    ]
+  },
+  "ssh": {
+    "host": "192.168.0.59",
+    "port": 22,
+    "user": "root",
+    "password": "<VM_ROOT_PASSWORD>",
+    "options": []
+  },
+  "campaign": {
+    "run_dir": "/root/horcrux-runs/gfs_campaign1",
+    "feedback_dir": "/root/horcrux-runs/gfs_campaign1",
+    "fuzzer_config": "/home/HorcruxSourceCode/restore/gfs_campaign1.fuzzer.json",
+    "mounts": ["/mnt/gfsA", "/mnt/gfsB", "/mnt/gfsC"],
+    "fifos": ["/root/shmID-tid-A", "/root/shmID-tid-B", "/root/shmID-tid-C"],
+    "setup_server": "127.0.0.1",
+    "setup_volume": "horcrux-test-volume",
+    "top_marker": "test_dfs_fuzzer",
+    "segment_sec": "6m",
+    "total_fuzz_sec": "72h",
+    "hard_mount_age_sec": 510,
+    "health_interval_sec": 5,
+    "recover_reset_ucov": "on-ucov-failure"
+  },
+  "probe": {
+    "interval_sec": 60,
+    "timeout_sec": 8,
+    "failure_threshold": 3,
+    "boot_timeout_sec": 120
+  },
+  "recovery": {
+    "command_timeout_sec": 900,
+    "max_attempts": 3,
+    "retry_delay_sec": 30
+  }
+}

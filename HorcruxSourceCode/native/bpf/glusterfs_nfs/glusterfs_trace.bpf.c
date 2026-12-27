@@ -371,7 +371,7 @@ int gf_send_entry(struct pt_regs *ctx)
 }
 
 /* S return: only take the timestamp; error/finh were captured at entry. */
-SEC("uprobe/gf_send_ret")
+SEC("uretprobe/gf_send_ret")
 int gf_send_ret(struct pt_regs *ctx)
 {
 	struct gf_send_key key = {0};

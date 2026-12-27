@@ -114,6 +114,10 @@ class FeedbackSession:
         trace_bpf: str = "",
         glusterfs_fuse_so: str = "",
         glusterfs_trace_root: str = "",
+        orangefs_fuse_bin: str = "",
+        orangefs_ucov_so: str = "",
+        orangefs_libfuse_so: str = "",
+        orangefs_trace_root: str = "",
         trace_drain_ms: int = 100,
         skip_root: bool = False,
         warn: Optional[Callable[[str], None]] = None,
@@ -151,19 +155,27 @@ class FeedbackSession:
         self.trace_bpf = trace_bpf
         self.glusterfs_fuse_so = glusterfs_fuse_so
         self.glusterfs_trace_root = glusterfs_trace_root
+        self.orangefs_fuse_bin = orangefs_fuse_bin
+        self.orangefs_ucov_so = orangefs_ucov_so
+        self.orangefs_libfuse_so = orangefs_libfuse_so
+        self.orangefs_trace_root = orangefs_trace_root
         self.trace_drain_ms = int(trace_drain_ms or 0)
         self.trace = TraceDaemon(
             trace_bin, dfs_type,
             fuse_so=glusterfs_fuse_so,
             bpf_path=trace_bpf,
             trace_root=glusterfs_trace_root,
+            orangefs_fuse_bin=orangefs_fuse_bin,
+            orangefs_ucov_so=orangefs_ucov_so,
+            orangefs_libfuse_so=orangefs_libfuse_so,
+            orangefs_trace_root=orangefs_trace_root,
         )
         self.root = os.path.join(run_dir, "feedback")
         self.tmp_root = os.path.join(run_dir, "feedback_tmp")
         self.server_cov = ServerCovDaemon(server_cov_bin, server_cov_socket)
-        self.ucov_server = UcovServer() if (enabled and dfs_type == "glusterfs") else None
-        self.ucov_clients = (UcovClientPool()
-                             if (enabled and dfs_type == "glusterfs") else None)
+        uses_ucov = enabled and dfs_type in ("glusterfs", "orangefs")
+        self.ucov_server = UcovServer() if uses_ucov else None
+        self.ucov_clients = UcovClientPool() if uses_ucov else None
         self.skip_root = bool(skip_root)
         self.manager_log_path = os.path.join(run_dir, "manager.log")
         self._stats_lock = threading.Lock()
@@ -236,14 +248,14 @@ class FeedbackSession:
             try:
                 if self.ucov_server is not None and not self.ucov_server.start():
                     raise RuntimeError(
-                        "GlusterFS ucov server pool unavailable: %s; run "
-                        "native/ucov/bootstrap.py before glusterd" %
-                        "; ".join(self.ucov_server.diag))
+                        "%s ucov server pool unavailable: %s; run "
+                        "native/ucov/bootstrap.py before starting servers" %
+                        (self.dfs_type, "; ".join(self.ucov_server.diag)))
                 if self.ucov_clients is not None and not self.ucov_clients.start():
                     raise RuntimeError(
-                        "GlusterFS ucov client pool unavailable: %s; run "
-                        "native/ucov/bootstrap.py before glusterd" %
-                        "; ".join(self.ucov_clients.diag))
+                        "%s ucov client pool unavailable: %s; run "
+                        "native/ucov/bootstrap.py before starting clients" %
+                        (self.dfs_type, "; ".join(self.ucov_clients.diag)))
             except Exception:
                 if self.ucov_server is not None:
                     self.ucov_server.close()
@@ -595,7 +607,7 @@ class FeedbackSession:
             self._clear_env()
             return None
         self.round_dir = round_dir
-        if self.dfs_type == "glusterfs":
+        if self.dfs_type in ("glusterfs", "orangefs"):
             for label, pool in (("ucov clients reset", self.ucov_clients),
                                 ("ucov server reset", self.ucov_server)):
                 if pool is not None:
@@ -1108,7 +1120,7 @@ class FeedbackSession:
         for name in names:
             if not name.endswith((".kcov.jsonl", ".ucov.jsonl")):
                 continue
-            if self.dfs_type == "glusterfs" and name.endswith(".kcov.jsonl"):
+            if self.dfs_type in ("glusterfs", "orangefs") and name.endswith(".kcov.jsonl"):
                 continue
             parse_diags: List[str] = []
             rows = read_jsonl(os.path.join(final_dir, name), parse_diags)

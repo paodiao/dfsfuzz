@@ -1,13 +1,19 @@
-# Horcrux host-side VM watchdog：通用引擎、NFS 与 HMDFS 实现
+# Horcrux host-side VM watchdog：通用引擎与 NFS / HMDFS / OrangeFS / GlusterFS 实现
 
 > 状态：当前设计/操作规格（通用引擎 `HorcruxSourceCode/vm_watchdog_core.py`、
 > NFS backend/CLI `HorcruxSourceCode/nfs_vm_watchdog.py` +
 > `HorcruxSourceCode/nfs_vm_guest_recover.sh`、HMDFS backend/CLI
 > `HorcruxSourceCode/hmdfs_vm_watchdog.py` +
-> `HorcruxSourceCode/hmdfs_vm_guest_recover.sh`、示例配置及配套脚本已落地）。
-> 最后核对：2026-12-25。
+> `HorcruxSourceCode/hmdfs_vm_guest_recover.sh`、OrangeFS backend/CLI
+> `HorcruxSourceCode/orangefs_vm_watchdog.py` +
+> `HorcruxSourceCode/orangefs_vm_guest_recover.sh`、GlusterFS backend/CLI
+> `HorcruxSourceCode/glusterfs_vm_watchdog.py` +
+> `HorcruxSourceCode/glusterfs_vm_guest_recover.sh`、示例配置及配套脚本已落地）。
+> 最后核对：2026-12-27。
 > 相关文档：[`../HorcruxSourceCode/restore/NFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/NFS_CAMPAIGN.md)、
 > [`../HorcruxSourceCode/restore/HMDFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/HMDFS_CAMPAIGN.md)、
+> [`../HorcruxSourceCode/restore/ORANGEFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/ORANGEFS_CAMPAIGN.md)、
+> [`../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md)、
 > [`../HorcruxSourceCode/restore/README.md`](../HorcruxSourceCode/restore/README.md)、
 > [`README.md`](README.md)。
 >
@@ -62,6 +68,12 @@ HorcruxSourceCode/nfs_vm_watchdog.example.json    # NFS 示例配置
 HorcruxSourceCode/hmdfs_vm_watchdog.py            # HMDFS local3 backend + CLI
 HorcruxSourceCode/hmdfs_vm_guest_recover.sh       # HMDFS guest 恢复脚本（SSH stdin 推送）
 HorcruxSourceCode/hmdfs_vm_watchdog.example.json  # HMDFS 示例配置
+HorcruxSourceCode/orangefs_vm_watchdog.py         # OrangeFS backend + CLI
+HorcruxSourceCode/orangefs_vm_guest_recover.sh    # OrangeFS guest 恢复脚本（SSH stdin 推送）
+HorcruxSourceCode/orangefs_vm_watchdog.example.json # OrangeFS 示例配置
+HorcruxSourceCode/glusterfs_vm_watchdog.py        # GlusterFS backend + CLI
+HorcruxSourceCode/glusterfs_vm_guest_recover.sh   # GlusterFS guest 恢复脚本（SSH stdin 推送）
+HorcruxSourceCode/glusterfs_vm_watchdog.example.json # GlusterFS 示例配置
 HorcruxSourceCode/config.py                       # 共用时长解析依赖（config.parse_duration）
 ```
 
@@ -971,8 +983,10 @@ VM 内日志：
   watchdog 不会继续监控或重试。
 - 一次崩溃事件最多尝试 `recovery.max_attempts` 次恢复；耗尽后 watchdog
   非零退出，不再无限重启。
-- 若 QEMU 整个 VM 冻结，最后一次 campaign_state checkpoint 之后最多 10 秒
-  的 fuzz 时间会丢失（`--fuzz-checkpoint-interval-sec 10`）。
+- 若 QEMU 整个 VM 冻结，NFS/HMDFS/OrangeFS 最后一次 campaign_state checkpoint
+  之后最多 10 秒的 fuzz 时间会丢失（`--fuzz-checkpoint-interval-sec 10`）；
+  GlusterFS 的 `run_glusterfs_campaign.py` 按 segment 记账（无周期 checkpoint），
+  硬崩溃最多未计入当前正在运行的 1 个 segment（默认 6 分钟）。
 - watchdog 只保存 serial/QEMU 日志，不解析 panic、不自动生成 bug 记录。
 - 日志不做轮转/清理；每轮启动新增 serial/QEMU 日志，长时间运行需监控
   host 磁盘空间。
@@ -995,6 +1009,12 @@ HorcruxSourceCode/nfs_vm_watchdog.example.json    # NFS 示例配置
 HorcruxSourceCode/hmdfs_vm_watchdog.py            # HMDFS local3 backend/CLI
 HorcruxSourceCode/hmdfs_vm_guest_recover.sh       # HMDFS guest 恢复脚本（SSH stdin 推送）
 HorcruxSourceCode/hmdfs_vm_watchdog.example.json  # HMDFS 示例配置
+HorcruxSourceCode/orangefs_vm_watchdog.py         # OrangeFS backend/CLI
+HorcruxSourceCode/orangefs_vm_guest_recover.sh    # OrangeFS guest 恢复脚本（SSH stdin 推送）
+HorcruxSourceCode/orangefs_vm_watchdog.example.json # OrangeFS 示例配置
+HorcruxSourceCode/glusterfs_vm_watchdog.py        # GlusterFS backend/CLI
+HorcruxSourceCode/glusterfs_vm_guest_recover.sh   # GlusterFS guest 恢复脚本（SSH stdin 推送）
+HorcruxSourceCode/glusterfs_vm_watchdog.example.json # GlusterFS 示例配置
 HorcruxSourceCode/run_hmdfs_campaign.py           # HMDFS 分段 campaign runner
 HorcruxSourceCode/restore/setup_hmdfs.py          # HMDFS local3 挂载/agent/peer 检查与重建助手
 HorcruxSourceCode/restore/hmdfs_campaign1.fuzzer.json
@@ -1009,15 +1029,17 @@ HorcruxSourceCode/restore/init_glusterfs_volume.sh
 HorcruxSourceCode/test_vm_watchdog_core.py        # 通用引擎 + 最小 fake invocation 测试
 HorcruxSourceCode/test_nfs_vm_watchdog.py         # NFS 配置/参数/CLI 测试
 HorcruxSourceCode/test_hmdfs_vm_watchdog.py       # HMDFS 配置/参数/CLI 测试
+HorcruxSourceCode/test_orangefs_vm_watchdog.py    # OrangeFS 配置/参数/CLI 测试
+HorcruxSourceCode/test_glusterfs_vm_watchdog.py   # GlusterFS 配置/参数/CLI 测试
 HorcruxSourceCode/test_hmdfs_campaign.py          # HMDFS 分段 campaign 测试
 HorcruxSourceCode/test_setup_hmdfs.py             # HMDFS setup/health/remount 测试
 HorcruxSourceCode/test_restore_helpers.py
-  # 启动脚本与 NFS/HMDFS guest recovery 脚本测试（需 Linux/POSIX bash、/proc、flock、realpath；其他主机跳过）
+  # 启动脚本与 NFS/HMDFS/OrangeFS/GlusterFS guest recovery 脚本测试（需 Linux/POSIX bash、/proc、flock、realpath；其他主机跳过）
 ```
 
-`init_glusterfs_volume.sh` 只负责 GlusterFS volume 初始化，不在此 NFS/HMDFS
-watchdog 的恢复路径中；GlusterFS campaign 恢复仍走
-`setup_glusterfs.py --rebootstrap`。
+`init_glusterfs_volume.sh` 只负责 GlusterFS volume 首次初始化，不在各
+watchdog 的恢复路径中；GlusterFS VM 恢复仍走 `setup_glusterfs.py --rebootstrap`
+（见 §15）。
 
 ## 13. HMDFS backend 与运行流程（单机 3-source / 3-`hmdfs_agent_local3`）
 
@@ -1102,3 +1124,96 @@ QEMU 启动、SSH 等待、重试与日志/锁逻辑；差异仅在 `campaign` �
   3. 后台启动 resume `run_hmdfs_campaign.py`（日志追加到
      `<run_dir>/campaign/watchdog-resume.log`），3 秒存活确认后按相同契约输出
      `status=started` / `run_pid=<pid>`（或 `status=already_complete`）。
+
+## 14. OrangeFS 后端说明（单机 3-server / 3-`pvfs2fuse`）
+
+OrangeFS 后端复用未修改的 `vm_watchdog_core.py`，新增：
+
+- 宿主机入口：`HorcruxSourceCode/orangefs_vm_watchdog.py`
+- Guest 恢复脚本：`HorcruxSourceCode/orangefs_vm_guest_recover.sh`（24 参数）
+- 配置模板：`HorcruxSourceCode/orangefs_vm_watchdog.example.json`
+- Campaign 运行与配置见 [`../HorcruxSourceCode/restore/ORANGEFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/ORANGEFS_CAMPAIGN.md)
+
+### 14.1 关键约束与恢复顺序
+
+- `campaign` 共 18 个必填字段：`run_dir`、`feedback_dir`、`fuzzer_config`、
+  `mounts[0..2]`、`fifos[0..2]`、`servers[0..2]`（3 个不同 IPv4，默认
+  `127.0.0.2/3/4`）、`port`（`1..65535`，默认 `3334`）、`fs_name`、
+  `server_root`、`server_bin`、`fuse_bin`、`top_marker`、`segment_sec`、
+  `total_fuzz_sec`、`hard_mount_age_sec`、`stall_timeout_sec`、
+  `fuzz_checkpoint_interval_sec`、`recover_reset_ucov`（`on-ucov-failure|always`，
+  禁止 `never`，因 VM 重启后原 SysV ucov shmid 必然失效）；
+- `mounts`、`server_root`、`fifos` 之间两两互不重叠；`run_dir` 与 `feedback_dir`
+  可相同（与示例配置一致），但二者以及 `fuzzer_config` 均不得与 `mounts`、
+  `server_root`、`fifos` 或保留 ucov 路径（`/root/horcrux-ucov-pool.json`、
+  `/root/areas`、`/root/areas-collect`）重叠，且 `mounts` / `server_root` /
+  `fifos` 也不得与保留 ucov 路径重叠；
+- Guest 恢复脚本（`orangefs_vm_guest_recover.sh`）先补齐非交互 SSH 的标准 `PATH`，
+  获取 `watchdog-recovery.lock`（`exec 9>>`）并持锁后复检 `campaign.lock` 与完成守卫；
+  preflight 校验 `--orangefs-fuse-bin`（省略时按默认 `/opt/orangefs/bin/pvfs2fuse`
+  比对 `--fuse-bin`）和 `--orangefs-trace-root`，并在隔离环境下校验 `restore.conf`
+  中的 `ORANGEFS_BASELINE`（绝对路径、无 `..`、非 `/`、不与 `mounts`/`server_root`
+  重叠；仅规范化 FUSE 挂点父目录避免死挂点阻塞）、`TOP_GUARD_MARKER`（禁止显式置空
+  `""`）与 `ORANGEFS_TOP_OVERRIDE`；
+- Guest 重启后若不存在 `recovery_pending.json`，由于重启前 SysV shm 池已清空，
+  `orangefs_vm_guest_recover.sh` 先执行 `setup_orangefs.py --rebootstrap --reset-ucov`
+  （日志写入 `<run_dir>/campaign/watchdog-setup.log`，重建 ucov 池、启动 broker、
+  格式化并启动 3 个 `pvfs2-server`、挂载 3 个 `pvfs2fuse` 并校验 `SYSV` 映射），
+  推进 `coverage_epoch`，再以 `HORCRUX_RESTORE_DRY_RUN=0` 执行 `restore_orangefs.sh`
+  恢复 baseline，最后后台脱离拉起 `run_orangefs_campaign.py`。
+
+## 15. GlusterFS 后端说明（单机 1-`glusterd` / 3-brick / 3-FUSE）
+
+GlusterFS 后端同样复用未修改的 `vm_watchdog_core.py`，新增：
+
+- 宿主机入口：`HorcruxSourceCode/glusterfs_vm_watchdog.py`
+- Guest 恢复脚本：`HorcruxSourceCode/glusterfs_vm_guest_recover.sh`（17 参数）
+- 配置模板：`HorcruxSourceCode/glusterfs_vm_watchdog.example.json`
+- Campaign 运行与配置见 [`../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md`](../HorcruxSourceCode/restore/GLUSTERFS_CAMPAIGN.md)
+
+### 15.1 关键约束与恢复顺序
+
+- `campaign` 共 13 个必填字段：`run_dir`、`feedback_dir`、`fuzzer_config`、
+  `mounts[0..2]`、`fifos[0..2]`、`setup_server`（合法主机名或 IPv4，单机客户端
+  挂载允许 `127.0.0.1`）、`setup_volume`、`top_marker`、`segment_sec`、
+  `total_fuzz_sec`、`hard_mount_age_sec`、`health_interval_sec`、
+  `recover_reset_ucov`（`on-ucov-failure|always`，禁止 `never`，因 VM 重启后
+  原 SysV ucov shmid 必然失效）；
+- 必须满足 `0 < segment_sec < hard_mount_age_sec < 600`（与
+  `run_glusterfs_campaign.py` 一致，避免触碰 GlusterFS ASan build 的 600s
+  synctask idle-worker CHECK），且 `health_interval_sec > 0`；
+- `mounts`、`fifos` 两两互不重叠；`run_dir` 与 `feedback_dir` 可相同（与示例配置
+  一致），但二者以及 `fuzzer_config` 均不得与 `mounts`、`fifos` 或保留 ucov 路径
+  （`/root/horcrux-ucov-pool.json`、`/root/areas`、`/root/areas-collect`）重叠，
+  且 `mounts` / `fifos` 也不得与保留 ucov 路径重叠；
+- 前提条件：VM 内已按 `GLUSTERFS_MANUAL_SETUP.md` 部署插桩版 GlusterFS
+  （`/usr/local/sbin`）、Horcrux `libucov.so` 及 `glusterd` 的 `UCOV_ROLE=server`
+  systemd drop-in，且 1x3 volume 已初始化；`fuzzer_config` 路径须与实际编辑的
+  配置一致（示例指向 `/home/HorcruxSourceCode/restore/gfs_campaign1.fuzzer.json`）；
+- 启动与接管：首次用 `glusterfs_vm_watchdog.py --config <cfg> --launch-vm-only`
+  冷启动 VM，SSH 登录后按 `GLUSTERFS_CAMPAIGN.md` 启动首次 campaign，待
+  `campaign_state.json` 生成后在 host 运行 `glusterfs_vm_watchdog.py --config <cfg>`；
+- Guest 重启后的恢复顺序（`glusterfs_vm_guest_recover.sh`）：
+  1. 补齐非交互 SSH 的 `PATH`（确保 `/usr/local/sbin` 位于 `/usr/sbin` 之前并
+     `export PATH`，使 `setup_glusterfs.py` 与后台 runner 都能命中插桩版二进制）；
+  2. 校验 17 参数非空与脚本存在、`campaign.lock` 已运行保护、
+     `recovery_pending.json` 优先的完成保护、获取 `watchdog-recovery.lock`
+     （`exec 9>>` 追加打开，所有子进程和后台 runner 均关闭 `9>&-`）并在持锁后
+     复检 `campaign.lock` 与完成守卫；
+  3. 以 `run_glusterfs_campaign._parse_args` / `_load_fuzzer_config` preflight
+     校验全部参数、`--top-marker`（及启用 `--trace-bin` 时的
+     `--glusterfs-trace-root`）一致、以及 `--restore-cmd` 调用
+     `restore_glusterfs.sh`；在隔离环境下校验 `restore.conf` 中的
+     `GLUSTER_BASELINE`（绝对路径、无 `..`、存在、非 `/`、不与 `mounts` 重叠；
+     校验时只规范化挂点父目录，不穿透可能卡死的 FUSE 挂点）、已定义时的
+     `TOP_GUARD_MARKER`（禁止显式置空 `""` 关闭守卫）及 `GLUSTER_TOP_OVERRIDE`；
+  4. **存在 `recovery_pending.json`**：跳过手动 rebootstrap/restore，直接后台拉起
+     `run_glusterfs_campaign.py`（由 runner 执行 pending recovery；因禁止了
+     `recover_reset_ucov=never`，stale ucov pool 会自动回退 `--reset-ucov`）；
+  5. **不存在 `recovery_pending.json`**：执行 `setup_glusterfs.py --rebootstrap --reset-ucov`
+     （日志追加到 `<run_dir>/campaign/watchdog-setup.log`，避免后台子进程继承
+     SSH stderr；失败时回显尾部 50 行），若 `campaign_state.json` 已存在则原子
+     递增 `coverage_epoch`，确保 `<mount_0>/<top_marker>` 存在后带
+     `HORCRUX_RESTORE_DRY_RUN=0` 执行 `restore_glusterfs.sh` 恢复 baseline，
+     最后脱离后台启动 `run_glusterfs_campaign.py` 并经 3s 存活确认返回
+     `status=started` / `run_pid=<pid>`。

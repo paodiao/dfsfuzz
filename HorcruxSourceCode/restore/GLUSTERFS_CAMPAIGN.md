@@ -499,3 +499,10 @@ recovered.
   fuzzer failure, hard timeout with `--no-recover-on-timeout`, or recovery
   retry limit.
 - `130`: interrupted by SIGINT/SIGTERM/SIGHUP.
+
+## Host VM Watchdog
+
+For automatic host-side QEMU crash/hang detection, restart, and guest
+rebootstrap/resume, see [`../../docs/horcrux-vm-watchdog.md`](../../docs/horcrux-vm-watchdog.md)
+§15, [`../glusterfs_vm_watchdog.py`](../glusterfs_vm_watchdog.py), and
+[`../glusterfs_vm_watchdog.example.json`](../glusterfs_vm_watchdog.example.json).

@@ -32,7 +32,23 @@ horcrux-trace-gfs --fuse-so <fuse.so> --bpf <glusterfs_trace.bpf.o> \
 ```
 
 and attaches uprobes to `fuse_dispatch`, `fuse_fop_resume`, `send_fuse_iov`
-inside `fuse.so`.  GlusterFS `--stats` writes the existing userspace
+inside `fuse.so`.  OrangeFS uses:
+
+```text
+horcrux-trace-ofs --pvfs2fuse <pvfs2fuse> [--ucov-so <libucov.so>] \
+  [--libfuse-so <libfuse.so.2>] [--bpf <orangefs_trace.bpf.o>] \
+  --out <events.jsonl> [--trace-root <root>] [--ready <trace.ready>] \
+  [--stats <trace.stats.json>]
+```
+
+and attaches uprobes/uretprobes to OrangeFS's 19 internal `pvfs_fuse_*`
+handlers inside `pvfs2fuse` plus `__ucov_start`/`__ucov_stop` (caller PID)
+and optional `fuse_lib_lookup` (`LOOKUP`/`GETATTR` split).  OrangeFS `--stats`
+reports `raw_events`, `final_events`, `dropped`, `bpf_drop_count`,
+`out_of_root`, `path2_out_of_root`, `drop_lookup`, `missing_pid`,
+`kernel_release_zero_pid`, and `lookup_split`.
+
+GlusterFS `--stats` writes the existing userspace
 counters (minimal schema):
 
 ```json

@@ -18,13 +18,21 @@ from typing import List, Optional
 class TraceDaemon:
     def __init__(self, binary: str = "", dfs_type: str = "",
                  fuse_so: str = "", bpf_path: str = "",
-                 trace_root: str = "") -> None:
+                 trace_root: str = "",
+                 orangefs_fuse_bin: str = "",
+                 orangefs_ucov_so: str = "",
+                 orangefs_libfuse_so: str = "",
+                 orangefs_trace_root: str = "") -> None:
         self.binary = binary
         self.dfs_type = dfs_type
         self.fuse_so = fuse_so or (
             "/usr/local/lib/glusterfs/11dev/xlator/mount/fuse.so")
         self.bpf_path = bpf_path
         self.trace_root = trace_root
+        self.orangefs_fuse_bin = orangefs_fuse_bin or "/opt/orangefs/bin/pvfs2fuse"
+        self.orangefs_ucov_so = orangefs_ucov_so or "/usr/local/lib/libucov.so"
+        self.orangefs_libfuse_so = orangefs_libfuse_so or ""
+        self.orangefs_trace_root = orangefs_trace_root
         self.proc: Optional[subprocess.Popen] = None
         self.ready = True
         self.ready_detail = {}
@@ -46,7 +54,7 @@ class TraceDaemon:
         ready_path = os.path.join(round_dir, "trace.ready")
         self.stats_path = (
             os.path.join(round_dir, "trace.stats.json")
-            if self.dfs_type in ("nfs", "glusterfs") else None)
+            if self.dfs_type in ("nfs", "glusterfs", "orangefs") else None)
         try:
             if os.path.exists(ready_path):
                 os.unlink(ready_path)
@@ -64,6 +72,19 @@ class TraceDaemon:
                 args.extend(["--stats", self.stats_path])
             if self.trace_root:
                 args.extend(["--trace-root", self.trace_root])
+        elif self.dfs_type == "orangefs":
+            args = [self.binary, "--pvfs2fuse", self.orangefs_fuse_bin]
+            if self.orangefs_ucov_so:
+                args.extend(["--ucov-so", self.orangefs_ucov_so])
+            if self.orangefs_libfuse_so:
+                args.extend(["--libfuse-so", self.orangefs_libfuse_so])
+            if self.bpf_path:
+                args.extend(["--bpf", self.bpf_path])
+            args.extend(["--out", events, "--ready", ready_path])
+            if self.stats_path is not None:
+                args.extend(["--stats", self.stats_path])
+            if self.orangefs_trace_root:
+                args.extend(["--trace-root", self.orangefs_trace_root])
         else:
             args = [self.binary, "--out", events, "--dfs", self.dfs_type,
                     "--ready", ready_path]
@@ -196,6 +217,9 @@ class TraceDaemon:
         if self.dfs_type == "glusterfs":
             self._read_gfs_stats(detail)
             return
+        if self.dfs_type == "orangefs":
+            self._read_ofs_stats(detail)
+            return
         try:
             drops = int(detail.get("nfs_drop_count", 0))
         except (TypeError, ValueError):
@@ -216,3 +240,20 @@ class TraceDaemon:
             self.diag.append(
                 "glusterfs trace loss: dropped=%d missing_d/r/s=%d/%d/%d"
                 % (dropped, missing[0], missing[1], missing[2]))
+
+    def _read_ofs_stats(self, detail: dict) -> None:
+        try:
+            dropped = int(detail.get("dropped", 0) or 0)
+            bpf_drops = int(detail.get("bpf_drop_count", 0) or 0)
+            missing_pid = int(detail.get("missing_pid", 0) or 0)
+        except (TypeError, ValueError):
+            self.diag.append("orangefs trace stats invalid counters")
+            return
+        if dropped or bpf_drops or missing_pid:
+            self.diag.append(
+                "orangefs trace loss: dropped=%d bpf_drop_count=%d missing_pid=%d"
+                % (dropped, bpf_drops, missing_pid))
+        if detail.get("lookup_split") is False:
+            self.diag.append(
+                "orangefs trace degraded: fuse_lib_lookup unavailable "
+                "(LOOKUP/GETATTR not split)")

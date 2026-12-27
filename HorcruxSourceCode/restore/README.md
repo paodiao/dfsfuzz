@@ -9,6 +9,8 @@
 > [`NFS_CAMPAIGN.md`](NFS_CAMPAIGN.md).
 > HMDFS 72h segmented campaign, recovery, and state runbook:
 > [`HMDFS_CAMPAIGN.md`](HMDFS_CAMPAIGN.md).
+> OrangeFS 72h segmented campaign, recovery, and state runbook:
+> [`ORANGEFS_CAMPAIGN.md`](ORANGEFS_CAMPAIGN.md).
 > Documentation map: [`../../docs/README.md`](../../docs/README.md).
 
 This directory contains the per-DFS restore hooks used by
@@ -29,11 +31,14 @@ restore_common.sh      # shared helpers, sourced by the scripts
 restore_hmdfs.sh       # offline agent/unmount/rsync/remount
 restore_hmdfs_shared.sh # 3 mounts of one source, no agents
 restore_glusterfs.sh   # one client-side logical restore, no unmount
+restore_orangefs.sh    # OrangeFS client-side logical restore, no unmount
 restore_nfs.sh         # server-side export-directory restore, no unmount
 setup_glusterfs.py     # GlusterFS initial/remount/rebootstrap helper
+setup_orangefs.py      # OrangeFS single-host 3-server/3-client + ucov helper
 setup_nfs.py           # NFS three-client mount/remount/health helper
 setup_hmdfs.py         # HMDFS local3 mount/agent/peer health & remount helper
 hmdfs_campaign1.fuzzer.json # HMDFS campaign fuzzer config template
+ofs_campaign1.fuzzer.json   # OrangeFS campaign fuzzer config template
 start_nfs_server.sh    # idempotent NFS server startup/export refresh
 init_glusterfs_volume.sh # idempotent GlusterFS volume create/start
 ```

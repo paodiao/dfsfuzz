@@ -67,6 +67,8 @@ GLUSTERFS_XATTR_SUBSTRINGS = [
     "trusted.cloudsync.uuid",
     "system.nfs4_acl",
     "security.selinux",
+    "user.pvfs2.",
+    "system.pvfs2.",
 ]
 
 _listxattr = getattr(os, "listxattr", None)
@@ -166,7 +168,8 @@ def normalize_symlink(target: str, mount: str, rel: str,
     return resolved.replace(os.sep, "/")
 
 
-def _make_meta(path: str, mount: str, rel: str, all_mounts=None):
+def _make_meta(path: str, mount: str, rel: str, all_mounts=None,
+               dfs_type: str = ""):
     try:
         lst = os.lstat(path)
     except OSError as exc:
@@ -208,7 +211,7 @@ def _make_meta(path: str, mount: str, rel: str, all_mounts=None):
         mtime_sec=int(st.st_mtime),
         checksum=checksum,
         symlink=symlink,
-        xattr=read_xattrs(path),
+        xattr={} if dfs_type == "orangefs" else read_xattrs(path),
         ino=int(st.st_ino),
     )
 
@@ -219,7 +222,7 @@ def snapshot(mount: str, dfs_type: str, skip_root: bool = False,
     result: Dict[str, FileMeta] = {}
 
     if not skip_root:
-        meta = _make_meta(mount, mount, ".", all_mounts)
+        meta = _make_meta(mount, mount, ".", all_mounts, dfs_type=dfs_type)
         if meta is None:
             raise OracleError("cannot stat mount root %s" % mount)
         result["."] = meta
@@ -238,7 +241,8 @@ def snapshot(mount: str, dfs_type: str, skip_root: bool = False,
                     child_rel = entry.name if not rel else rel + "/" + entry.name
                     try:
                         meta = _make_meta(
-                            entry.path, mount, child_rel, all_mounts)
+                            entry.path, mount, child_rel, all_mounts,
+                            dfs_type=dfs_type)
                         if meta is not None:
                             result[child_rel] = meta
                         if entry.is_dir(follow_symlinks=False):
@@ -361,6 +365,8 @@ def xattr_cmp(xattr1: Dict[str, str], xattr2: Dict[str, str]) -> bool:
 def _is_user_xattr(name: str) -> bool:
     if not name.startswith("user."):
         return False
+    if name.startswith("user.pvfs2."):
+        return False
     return name not in ("user.ftest", "user.glusterfs")
 
 
@@ -401,7 +407,7 @@ def compare_meta(path: str, m1: FileMeta, m2: FileMeta,
     if m1.checksum != m2.checksum:
         diffs.append("%s: checksum %d vs %d" % (path, m1.checksum, m2.checksum))
 
-    if dfs_type == "glusterfs":
+    if dfs_type in ("glusterfs", "orangefs"):
         if (m1.mode & 0o777) != (m2.mode & 0o777):
             diffs.append("%s: mode %o vs %o" % (
                 path, m1.mode & 0o777, m2.mode & 0o777))
@@ -426,7 +432,7 @@ def compare_meta(path: str, m1: FileMeta, m2: FileMeta,
     if m1.symlink != m2.symlink:
         diffs.append("%s: symlink target %r vs %r" % (
             path, m1.symlink, m2.symlink))
-    if not xattr_cmp_user(m1.xattr, m2.xattr):
+    if dfs_type != "orangefs" and not xattr_cmp_user(m1.xattr, m2.xattr):
         diffs.append("%s: xattr differ" % path)
 
     return diffs, diags

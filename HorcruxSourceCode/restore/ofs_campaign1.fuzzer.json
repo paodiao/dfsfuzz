@@ -1,0 +1,18 @@
+{
+  "fuzzer": "/home/HorcruxSourceCode/dfsFuzzer.py",
+  "args": [
+    "--dfs-type", "orangefs",
+    "--initial-tree", "generated",
+    "--seed", "1",
+    "--restore-cmd", "bash /home/HorcruxSourceCode/restore/restore_orangefs.sh",
+    "--restore-conf", "/home/HorcruxSourceCode/restore/restore.conf",
+    "--collect-feedback",
+    "--feedback-keep", "summary",
+    "--dag-bin", "/home/HorcruxSourceCode/dag_baseline/cmd/horcrux-dag/horcrux-dag",
+    "--trace-bin", "/home/HorcruxSourceCode/native/trace/horcrux-trace-ofs",
+    "--trace-bpf", "/home/HorcruxSourceCode/native/bpf/orangefs/orangefs_trace.bpf.o",
+    "--orangefs-fuse-bin", "/opt/orangefs/bin/pvfs2fuse",
+    "--orangefs-ucov-so", "/usr/local/lib/libucov.so",
+    "--orangefs-libfuse-so", "/lib/x86_64-linux-gnu/libfuse.so.2"
+  ]
+}

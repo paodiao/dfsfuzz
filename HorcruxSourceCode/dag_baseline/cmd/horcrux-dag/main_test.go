@@ -79,3 +79,32 @@ func TestRunCountsPathEscapesAndKeepsSymlinkCall(t *testing.T) {
 		t.Fatalf("PathEscape=%d, want 4", out.Diag.PathEscape)
 	}
 }
+
+func TestRunOrangefsBuildsVerticesAndPairs(t *testing.T) {
+	const root0 = "/mnt/ofsA/test_dfs_fuzzer"
+	const root1 = "/mnt/ofsB/test_dfs_fuzzer"
+	in := input{
+		SchemaVersion: 1,
+		DFS:           "orangefs",
+		MountRoots:    map[string]string{"0": root0, "1": root1},
+		FsMd: map[string]map[string]fsEntry{
+			"0": {"./f1": {Ino: 4, Mode: 0100644, Size: 5}},
+			"1": {"./f1": {Ino: 7, Mode: 0100644, Size: 5}},
+		},
+		Calls: []callRecord{
+			{Client: 0, CallName: "creat", Path: root0 + "/f1", StartNS: 100, EndNS: 200},
+			{Client: 1, CallName: "stat", Path: root1 + "/f1", StartNS: 250, EndNS: 350},
+		},
+		Events: []traceEvent{
+			{ProgIdx: 0, FuncID: 1, EntryTS: 110, TSNS: 190, Ret: 0, Mode: 0100000, Path: "f1"},
+			{ProgIdx: 1, FuncID: 9, EntryTS: 260, TSNS: 340, Ret: 0, Mode: 0100000, Path: "f1"},
+		},
+	}
+	out, err := run(in)
+	if err != nil {
+		t.Fatalf("run(orangefs): %v", err)
+	}
+	if out.Vertices != 2 || out.HBPairs < 1 {
+		t.Fatalf("orangefs DAG output = %+v, want Vertices=2 and HBPairs>=1", out)
+	}
+}

@@ -4,9 +4,9 @@
 > Documentation map: [`../docs/README.md`](../docs/README.md).
 
 This directory is a port of the Horcrux command engine to a single host
-with one local mount per fuzzing client.  `dfs_type` only selects the
-metadata comparison rules; mount/process handling is identical for HMDFS,
-GlusterFS and NFS.
+with one local mount per fuzzing client.  `dfs_type` selects the
+metadata comparison rules and DFS-specific command pool; mount/process
+handling is shared across HMDFS, GlusterFS, NFS, and OrangeFS.
 
 Single-host multi-client/multi-peer setups for all three DFS types are
 documented in
@@ -24,9 +24,11 @@ documented in
   [`restore/NFS_CAMPAIGN.md`](restore/NFS_CAMPAIGN.md)
 - HMDFS 72h segmented campaign / recovery / state (single-host local3):
   [`restore/HMDFS_CAMPAIGN.md`](restore/HMDFS_CAMPAIGN.md)
-- Host-side VM watchdog (generic engine + NFS & HMDFS backends; guest recovery
+- OrangeFS 72h segmented campaign / recovery / state (single-host 3-server / 3-client):
+  [`restore/ORANGEFS_CAMPAIGN.md`](restore/ORANGEFS_CAMPAIGN.md)
+- Host-side VM watchdog (generic engine + NFS, HMDFS, OrangeFS & GlusterFS backends; guest recovery
   and startup helper scripts): [`../docs/horcrux-vm-watchdog.md`](../docs/horcrux-vm-watchdog.md)
-- HMDFS/GlusterFS/NFS restore scripts:
+- HMDFS/GlusterFS/NFS/OrangeFS restore scripts:
   [`restore/README.md`](restore/README.md)
 - Feedback design, output and resume semantics:
   [`../docs/horcrux-feedback-measurement.md`](../docs/horcrux-feedback-measurement.md)
@@ -135,6 +137,7 @@ per-DFS settle; each retry after that waits a fixed ten seconds:
 - HMDFS: 30 s first check, then 40/50/60/70 s.
 - NFS: 15 s first check, then 25/35/45/55 s.
 - GlusterFS: 10 s first check, then 20/30/40/50 s.
+- OrangeFS: 10 s first check, then 20/30/40/50 s.
 
 The times above are oracle waits; ``confirm_period`` also includes the
 2 s start delay and execution time, so CSV values are larger.
@@ -205,6 +208,7 @@ Recovery is DFS-specific; pass the matching script in `restore/`:
 | HMDFS | `restore/restore_hmdfs.sh` | stop agents, unmount, rsync 3 sources, remount, start agents |
 | HMDFS shared-local | `restore/restore_hmdfs_shared.sh` | unmount 3 views, rsync 1 source, remount 3 views, no agents |
 | GlusterFS | `restore/restore_glusterfs.sh` | one client-side `rm -rf + rsync`, no unmount/volume restart |
+| OrangeFS | `restore/restore_orangefs.sh` | one client-side `find -delete + rsync`, no unmount/server restart |
 | NFS | `restore/restore_nfs.sh` | server-side export-directory `rm -rf + rsync`, no client unmount/nfsd restart |
 
 The single-host three-client topologies behind these rows (GlusterFS
@@ -229,6 +233,10 @@ open, and passes the client shmids with `UCOV_SPEC_SHMS`.
 
 # GlusterFS
 --restore-cmd 'bash /opt/horcrux/restore/restore_glusterfs.sh' \
+--restore-conf /opt/horcrux/restore/restore.conf
+
+# OrangeFS
+--restore-cmd 'bash /opt/horcrux/restore/restore_orangefs.sh' \
 --restore-conf /opt/horcrux/restore/restore.conf
 
 # NFS
@@ -382,17 +390,17 @@ Its design and file layout are in
 
 Ported from ``src/checker/conc-fs.go``:
 
-| field | HMDFS | GlusterFS | NFS |
-|---|---|---|---|
-| type | directory bit only | full `S_IFMT` | full `S_IFMT` |
-| checksum | yes | yes | yes |
-| mode | no | `& 0777` | full mode |
-| size | no | regular files | non-directories |
-| nlink | no | diagnostic | yes |
-| mtime (sec) | no | diagnostic | yes |
-| uid/gid | no | no | no |
-| symlink target | no | normalized target | normalized target |
-| xattr | one-way subset | user.* bidirectional | user.* bidirectional |
+| field | HMDFS | GlusterFS | NFS | OrangeFS |
+|---|---|---|---|---|
+| type | directory bit only | full `S_IFMT` | full `S_IFMT` | full `S_IFMT` |
+| checksum | yes | yes | yes | yes |
+| mode | no | `& 0777` | full mode | `& 0777` |
+| size | no | regular files | non-directories | regular files |
+| nlink | no | diagnostic | yes | diagnostic |
+| mtime (sec) | no | diagnostic | yes | diagnostic |
+| uid/gid | no | no | no | no |
+| symlink target | no | normalized target | normalized target | normalized target |
+| xattr | one-way subset | user.* bidirectional | user.* bidirectional | ignored (unsupported on `pvfs2fuse`) |
 
 `FileMeta` stores the fields used by at least one consistency policy plus
 ``ino`` for the optional DAG collector; uid/gid are not collected (no policy

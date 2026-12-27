@@ -731,5 +731,144 @@ class TreeTest(unittest.TestCase):
         self.assertNotIn("a", state.files)
 
 
+class OrangefsOracleAndCommandsTest(unittest.TestCase):
+    def test_orangefs_compare_meta_class_a_and_b_fields(self):
+        from oracle_generic import compare_meta
+        # nlink (0 vs 1) and mtime are B-class diagnostics for orangefs.
+        m1 = meta(mode=stat.S_IFREG | 0o644, nlink=0, size=5, mtime=100,
+                  checksum=12345)
+        m2 = meta(mode=stat.S_IFREG | 0o644, nlink=1, size=5, mtime=200,
+                  checksum=12345)
+        diffs, diags = compare_meta("f1", m1, m2, "orangefs")
+        self.assertEqual(diffs, [])
+        self.assertEqual(len(diags), 2)
+
+        # Class-A: mode, size, checksum, symlink target, type must fail hard.
+        m_size = meta(mode=stat.S_IFREG | 0o644, nlink=0, size=9, checksum=12345)
+        diffs, _ = compare_meta("f1", m1, m_size, "orangefs")
+        self.assertTrue(any("size" in d for d in diffs))
+
+        s1 = meta(mode=stat.S_IFLNK | 0o777, nlink=0, size=2, symlink="a")
+        s2 = meta(mode=stat.S_IFLNK | 0o777, nlink=0, size=2, symlink="b")
+        diffs, _ = compare_meta("s1", s1, s2, "orangefs")
+        self.assertTrue(any("symlink target" in d for d in diffs))
+
+        # OrangeFS internal user.pvfs2.* xattrs are filtered.
+        mx1 = meta(mode=stat.S_IFREG | 0o644, xattr={"user.pvfs2.dist_name": "a"})
+        mx2 = meta(mode=stat.S_IFREG | 0o644, xattr={})
+        diffs, _ = compare_meta("f1", mx1, mx2, "orangefs")
+        self.assertEqual(diffs, [])
+
+    def test_orangefs_disables_hardlink_keeps_symlink(self):
+        from commands import configure_commands, get_commands
+        try:
+            configure_commands("orangefs")
+            names = {c["name"] for c in get_commands()}
+            self.assertNotIn("hardlink", names)
+            self.assertIn("symlink", names)
+        finally:
+            configure_commands(None)
+
+    def test_orangefs_config_cli_flags_and_defaults(self):
+        cfg = parse_args([
+            "--dfs-type", "orangefs",
+            "--mounts", "/mnt/ofsA/test_dfs_fuzzer",
+            "--run-dir", "/tmp/ofs_run",
+            "--orangefs-fuse-bin", "/opt/orangefs/bin/pvfs2fuse",
+            "--orangefs-ucov-so", "/usr/local/lib/libucov.so",
+            "--orangefs-libfuse-so", "/lib/x86_64-linux-gnu/libfuse.so.2",
+            "--orangefs-trace-root", "test_dfs_fuzzer",
+            "--dry-run",
+        ])
+        self.assertEqual(cfg.dfs_type, "orangefs")
+        self.assertEqual(cfg.oracle_settle_sec, 10.0)
+        self.assertEqual(cfg.orangefs_fuse_bin, "/opt/orangefs/bin/pvfs2fuse")
+        self.assertEqual(cfg.orangefs_trace_root, "test_dfs_fuzzer")
+        self.assertEqual(cfg.as_dict()["orangefs_ucov_so"], "/usr/local/lib/libucov.so")
+
+    def test_orangefs_trace_daemon_stats_and_argv(self):
+        from unittest import mock
+        from feedback.tracer import TraceDaemon
+        with tempfile.TemporaryDirectory() as tmp:
+            td = TraceDaemon(
+                binary="/usr/local/bin/horcrux-trace-ofs",
+                dfs_type="orangefs",
+                bpf_path="/tmp/orangefs_trace.bpf.o",
+                orangefs_fuse_bin="/opt/orangefs/bin/pvfs2fuse",
+                orangefs_ucov_so="/usr/local/lib/libucov.so",
+                orangefs_libfuse_so="/lib/x86_64-linux-gnu/libfuse.so.2",
+                orangefs_trace_root="test_dfs_fuzzer",
+            )
+            captured = []
+
+            class FakePopen:
+                def __init__(self, args, **_kw):
+                    captured.append(list(args))
+                    ready_path = args[args.index("--ready") + 1]
+                    with open(ready_path, "w", encoding="utf-8") as h:
+                        h.write('{"ready":true,"attached":42,"failed":0}\n')
+
+                def poll(self):
+                    return None
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with mock.patch("feedback.tracer.subprocess.Popen", FakePopen):
+                self.assertTrue(td.start(tmp))
+            self.assertEqual(len(captured), 1)
+            argv = captured[0]
+            self.assertEqual(argv[0], "/usr/local/bin/horcrux-trace-ofs")
+            self.assertEqual(argv[argv.index("--pvfs2fuse") + 1],
+                             "/opt/orangefs/bin/pvfs2fuse")
+            self.assertEqual(argv[argv.index("--ucov-so") + 1],
+                             "/usr/local/lib/libucov.so")
+            self.assertEqual(argv[argv.index("--libfuse-so") + 1],
+                             "/lib/x86_64-linux-gnu/libfuse.so.2")
+            self.assertEqual(argv[argv.index("--bpf") + 1],
+                             "/tmp/orangefs_trace.bpf.o")
+            self.assertEqual(argv[argv.index("--trace-root") + 1],
+                             "test_dfs_fuzzer")
+
+            stats_file = os.path.join(tmp, "trace.stats.json")
+            with open(stats_file, "w", encoding="utf-8") as handle:
+                handle.write(
+                    '{"available":true,"dropped":2,"bpf_drop_count":3,'
+                    '"missing_pid":4,"lookup_split":false}\n')
+            td.stats_path = stats_file
+            td._read_stats()
+            self.assertTrue(any(
+                "dropped=2 bpf_drop_count=3 missing_pid=4" in d
+                for d in td.diag))
+            self.assertTrue(any(
+                "fuse_lib_lookup unavailable" in d for d in td.diag))
+
+    def test_orangefs_snapshot_and_compare_skip_xattrs(self):
+        import oracle_generic
+        with tempfile.TemporaryDirectory() as tmp:
+            fpath = os.path.join(tmp, "f1")
+            with open(fpath, "wb") as handle:
+                handle.write(b"abc")
+            with mock.patch.object(oracle_generic, "read_xattrs",
+                                   side_effect=AssertionError("must not call listxattr")):
+                snap = oracle_generic.snapshot(tmp, "orangefs", skip_root=True)
+            self.assertIn("f1", snap)
+            self.assertEqual(snap["f1"].xattr, {})
+        m1 = oracle_generic.FileMeta(
+            mode=stat.S_IFREG | 0o644, nlink=0, size=3, mtime_sec=1,
+            checksum=123, xattr={"user.a": "1"})
+        m2 = oracle_generic.FileMeta(
+            mode=stat.S_IFREG | 0o644, nlink=0, size=3, mtime_sec=1,
+            checksum=123, xattr={"user.a": "2"})
+        diffs, _ = oracle_generic.compare_meta("f1", m1, m2, "orangefs")
+        self.assertEqual(diffs, [])
+
+
 if __name__ == "__main__":
     unittest.main()

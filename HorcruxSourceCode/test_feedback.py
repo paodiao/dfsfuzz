@@ -1248,6 +1248,23 @@ class TraceStatsTest(unittest.TestCase):
             self.assertTrue(any(
                 "glusterfs trace stats missing" in d for d in daemon.diag))
 
+    def test_ofs_stats_loss_and_missing_pid_become_diag(self):
+        with tempfile.TemporaryDirectory() as root:
+            stats_path = os.path.join(root, "trace.stats.json")
+            with open(stats_path, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "available": True,
+                    "dropped": 0,
+                    "bpf_drop_count": 0,
+                    "missing_pid": 5,
+                }, handle)
+            daemon = TraceDaemon("fake-trace", "orangefs")
+            daemon.stats_path = stats_path
+            daemon._read_stats()
+            self.assertTrue(any(
+                "orangefs trace loss" in d and "missing_pid=5" in d
+                for d in daemon.diag))
+
 
 class TraceDaemonStopTest(unittest.TestCase):
     def test_double_timeout_does_not_raise(self):
@@ -1476,6 +1493,70 @@ class FeedbackRoundLifecycleTest(unittest.TestCase):
                 "HORCRUX_FEEDBACK_ROUND_DIR": round_dir,
                 "HORCRUX_FEEDBACK_ROUND_ID": "9",
                 "HORCRUX_FEEDBACK_DFS": "glusterfs",
+            }
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch("dfsFuzzer.CallRecorder", FakeRecorder), \
+                    mock.patch("dfsFuzzer.UcovClient", FakeUcov), \
+                    mock.patch("dfsFuzzer.KcovSampler",
+                               side_effect=AssertionError("KCOV used")):
+                Execute_Program(
+                    FakeFuzzer(), "create", ["a"], Ano.NORMAL).run()
+            self.assertEqual(uc_calls, [("start", 0), ("stop", 0)])
+            self.assertTrue(os.path.exists(
+                os.path.join(round_dir, "client0.ucov.jsonl")))
+            self.assertFalse(os.path.exists(
+                os.path.join(round_dir, "client0.kcov.jsonl")))
+
+    def test_execute_program_orangefs_skips_kcov_uses_ucov(self):
+        with tempfile.TemporaryDirectory() as root:
+            round_dir = os.path.join(root, "round")
+            os.makedirs(round_dir)
+            uc_calls = []
+
+            class FakeUcov:
+                def __init__(self, client, rdir, round_id=0):
+                    self.client = client
+                    self.round_dir = rdir
+                    self.round_id = round_id
+                    self.diag = []
+
+                def start(self):
+                    uc_calls.append(("start", self.client))
+                    return True
+
+                def stop(self):
+                    uc_calls.append(("stop", self.client))
+                    with open(os.path.join(
+                            self.round_dir,
+                            "client%d.ucov.jsonl" % self.client),
+                            "w", encoding="utf-8") as handle:
+                        handle.write(json.dumps({
+                            "source": "ucov-client", "pcs": [19]}) + "\n")
+                    return True
+
+            class FakeRecorder:
+                failed = False
+                diag = []
+
+                def __init__(self, **kwargs):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class FakeFuzzer:
+                invok = SimpleNamespace(tid="client0", top_dirs=[root])
+
+                def runTest(self, command, params, ano):
+                    pass
+
+            env = {
+                "HORCRUX_FEEDBACK_ROUND_DIR": round_dir,
+                "HORCRUX_FEEDBACK_ROUND_ID": "11",
+                "HORCRUX_FEEDBACK_DFS": "orangefs",
             }
             with mock.patch.dict(os.environ, env), \
                     mock.patch("dfsFuzzer.CallRecorder", FakeRecorder), \

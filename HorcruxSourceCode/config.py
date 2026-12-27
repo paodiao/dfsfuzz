@@ -132,6 +132,10 @@ class Config:
     trace_bpf: str = ""
     glusterfs_fuse_so: str = ""
     glusterfs_trace_root: str = "test_dfs_fuzzer"
+    orangefs_fuse_bin: str = ""
+    orangefs_ucov_so: str = ""
+    orangefs_libfuse_so: str = ""
+    orangefs_trace_root: str = "test_dfs_fuzzer"
     trace_drain_ms: int = 100
 
     def __post_init__(self):
@@ -222,6 +226,10 @@ class Config:
             "trace_bpf": self.trace_bpf,
             "glusterfs_fuse_so": self.glusterfs_fuse_so,
             "glusterfs_trace_root": self.glusterfs_trace_root,
+            "orangefs_fuse_bin": self.orangefs_fuse_bin,
+            "orangefs_ucov_so": self.orangefs_ucov_so,
+            "orangefs_libfuse_so": self.orangefs_libfuse_so,
+            "orangefs_trace_root": self.orangefs_trace_root,
             "trace_drain_ms": self.trace_drain_ms,
         }
 
@@ -258,7 +266,8 @@ def _expand_mounts(values: List[str]) -> List[str]:
 def parse_args(argv=None) -> Config:
     parser = argparse.ArgumentParser(
         description="Horcrux DFS fuzzer (single-host, one process per mount)")
-    parser.add_argument("--dfs-type", choices=["hmdfs", "glusterfs", "nfs", "ceph"],
+    parser.add_argument("--dfs-type",
+                        choices=["hmdfs", "glusterfs", "nfs", "orangefs", "ceph"],
                         default="hmdfs")
     parser.add_argument("--mounts", nargs="+", required=True,
                         help="local mount paths; comma-separated or space-separated")
@@ -345,11 +354,20 @@ def parse_args(argv=None) -> Config:
                         help="Unix socket of a campaign-owned NFS remote "
                              "KCOV daemon")
     parser.add_argument("--trace-bpf", default="",
-                        help="BPF object path for horcrux-trace-gfs")
+                        help="BPF object path for horcrux-trace-gfs or "
+                             "horcrux-trace-ofs")
     parser.add_argument("--glusterfs-fuse-so", default="",
                         help="instrumented GlusterFS fuse.so uprobe target")
     parser.add_argument("--glusterfs-trace-root", default="test_dfs_fuzzer",
                         help="GlusterFS trace root stripped from FUSE paths")
+    parser.add_argument("--orangefs-fuse-bin", default="",
+                        help="instrumented OrangeFS pvfs2fuse uprobe target")
+    parser.add_argument("--orangefs-ucov-so", default="",
+                        help="libucov.so path for OrangeFS caller PID uprobe")
+    parser.add_argument("--orangefs-libfuse-so", default="",
+                        help="libfuse.so.2 path for optional OrangeFS LOOKUP split")
+    parser.add_argument("--orangefs-trace-root", default="test_dfs_fuzzer",
+                        help="OrangeFS trace root stripped from FUSE paths")
     parser.add_argument("--trace-drain-ms", type=int, default=100,
                         help="post-exec drain before stopping trace/server "
                              "collectors (default: 100ms)")
@@ -486,5 +504,9 @@ def parse_args(argv=None) -> Config:
         trace_bpf=args.trace_bpf,
         glusterfs_fuse_so=args.glusterfs_fuse_so,
         glusterfs_trace_root=args.glusterfs_trace_root,
+        orangefs_fuse_bin=args.orangefs_fuse_bin,
+        orangefs_ucov_so=args.orangefs_ucov_so,
+        orangefs_libfuse_so=args.orangefs_libfuse_so,
+        orangefs_trace_root=args.orangefs_trace_root,
         trace_drain_ms=args.trace_drain_ms,
     )

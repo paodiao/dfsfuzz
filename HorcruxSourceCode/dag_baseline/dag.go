@@ -243,7 +243,7 @@ func BuildVerticesFor(dfsName string, servNum int, testdirIno uint64,
 	tscoffs []int64) ([]DAGVertex, *DagDiag) {
 
 	diag := &DagDiag{Events: len(events)}
-	glusterfs := dfsName == "glusterfs"
+	glusterfs := dfsName == "glusterfs" || dfsName == "orangefs"
 	nfs := dfsName == "nfs"
 
 	// 1. per-node ino -> path (inos are node-local; cross-node the same file
@@ -778,7 +778,7 @@ func ExtractPairs(vertices []DAGVertex, diag *DagDiag) (hbPairs, ccPairs []DAGPa
 // ExtractPairsFor selects the DFS-specific pair extractor. HMDFS keeps the
 // legacy classifier; GlusterFS enumerates rename/link/symlink role paths.
 func ExtractPairsFor(dfsName string, vertices []DAGVertex, diag *DagDiag) (hbPairs, ccPairs []DAGPair) {
-	if dfsName == "glusterfs" || dfsName == "nfs" {
+	if dfsName == "glusterfs" || dfsName == "nfs" || dfsName == "orangefs" {
 		return extractPairsGlusterFS(vertices, diag)
 	}
 	return ExtractPairs(vertices, diag)

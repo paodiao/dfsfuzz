@@ -116,7 +116,7 @@ func main() {
 }
 
 func run(in input) (output, error) {
-	if in.DFS != "hmdfs" && in.DFS != "nfs" && in.DFS != "glusterfs" {
+	if in.DFS != "hmdfs" && in.DFS != "nfs" && in.DFS != "glusterfs" && in.DFS != "orangefs" {
 		return output{}, fmt.Errorf("unsupported dfs %q", in.DFS)
 	}
 	clientCount := len(in.MountRoots)
@@ -162,7 +162,7 @@ func run(in input) (output, error) {
 		}
 		c.CheckInfo.Stime = uint64(call.StartNS)
 		c.CheckInfo.Etime = uint64(call.EndNS)
-		if in.DFS == "glusterfs" || in.DFS == "nfs" {
+		if in.DFS == "glusterfs" || in.DFS == "nfs" || in.DFS == "orangefs" {
 			if call.CallName == "symlink" {
 				c.Target = normalizeSymlinkTarget(call.Path2, p, root)
 			}

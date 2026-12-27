@@ -106,7 +106,7 @@ require_realpath() {
 
 require_findmnt() {
   command -v findmnt >/dev/null 2>&1 || \
-    die "findmnt is required for GlusterFS mount checks (util-linux)"
+    die "findmnt is required for mount checks (util-linux)"
 }
 
 path_mount_fstype() {
