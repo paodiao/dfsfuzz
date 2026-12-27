@@ -7,11 +7,11 @@
 set -eux
 
 # Create a minimal Debian distribution in a directory.
-PREINSTALL_PKGS=openssh-server,curl,tar,rsync,gcc,libc6-dev,time,strace,sudo,less,psmisc,selinux-utils,policycoreutils,checkpolicy,selinux-policy-default,firmware-atheros,debian-ports-archive-keyring,libbpf1,iptables
+PREINSTALL_PKGS=openssh-server,curl,tar,rsync,gcc,libc6-dev,time,strace,sudo,less,psmisc,selinux-utils,policycoreutils,checkpolicy,selinux-policy-default,firmware-atheros,debian-ports-archive-keyring,libbpf1,iptables,python3,sshpass
 
 # If ADD_PACKAGE is not defined as an external environment variable, use our default packages
 if [ -z ${ADD_PACKAGE+x} ]; then
-    ADD_PACKAGE="make,sysbench,git,vim,tmux,usbutils,tcpdump"
+    ADD_PACKAGE="make,sysbench,git,vim,tmux,usbutils,tcpdump,g++,clang,libbpf-dev,libelf-dev,zlib1g-dev,attr"
 fi
 
 # Variables affected by options
@@ -19,6 +19,7 @@ ARCH=$(uname -m)
 RELEASE=trixie
 FEATURE=minimal
 SEEK=2047
+SEEK_SET=false
 PERF=false
 
 # Display help function
@@ -31,7 +32,7 @@ display_help() {
     echo "   -h, --help                 Display help message"
     echo "   -o, --output               Set output prefix (default: value of --distribution)"
     echo "   -p, --add-perf             Add perf support. Requires environment variable \$KERNEL pointing to kernel source tree"
-    echo "   -s, --seek                 Image size in MB (default: $(($SEEK + 1)))"
+    echo "   -s, --seek                 Image size in MB (default: $(($SEEK + 1)), or 4096 with -f full)"
     echo
     echo "The chroot will be created in ./<output>, the final image will be created in ./<output>.img, and SSH keys will be named"
     echo "./<output>.id_rsa[.pub]."
@@ -74,6 +75,7 @@ while true; do
             ;;
         -s | --seek)
             SEEK=$(($2 - 1))
+            SEEK_SET=true
             shift 2
             ;;
         -*)
@@ -134,9 +136,14 @@ if [ $PERF = "true" ] && [ -z ${KERNEL+x} ]; then
     exit 1
 fi
 
-# If full feature is chosen, install more packages
-if [ $FEATURE = "full" ]; then
-    PREINSTALL_PKGS=$PREINSTALL_PKGS","$ADD_PACKAGE
+# If full feature is chosen, install more packages and default to 4096 MB unless -s was set
+if [ "$FEATURE" = "full" ]; then
+    if [ -n "$ADD_PACKAGE" ]; then
+        PREINSTALL_PKGS=$PREINSTALL_PKGS","$ADD_PACKAGE
+    fi
+    if [ "$SEEK_SET" = "false" ]; then
+        SEEK=4095
+    fi
 fi
 
 DIR="${OUTPUT:-$RELEASE}"
