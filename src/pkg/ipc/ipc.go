@@ -1009,9 +1009,10 @@ func appendParseDiag(format string, args ...interface{}) {
 // Temporary diagnostic aid; remove after the DAG/coverage feedback issues
 // are resolved.
 type diagWriter struct {
-	mu  sync.Mutex
-	f   *os.File
-	buf []byte
+	mu   sync.Mutex
+	f    *os.File
+	buf  []byte
+	dump bool
 }
 
 type noopWriter struct{}
@@ -1045,7 +1046,16 @@ var diagKeywords = []string{
 	"tsc calibrate",
 	"hmdfs trace",
 	"hmdfs_trace",
+	"glusterfs trace",
+	"glusterfs_trace",
+	"nfs trace",
+	"nfs_trace",
+	"orangefs trace",
+	"orangefs_trace",
 	"timeout",
+	"libbpf:",
+	"BPF program load failed",
+	"failed to load",
 }
 
 func (w *diagWriter) Write(data []byte) (int, error) {
@@ -1065,9 +1075,19 @@ func (w *diagWriter) Write(data []byte) (int, error) {
 		}
 		line := w.buf[:nl]
 		w.buf = w.buf[nl+1:]
+		if w.dump {
+			w.f.Write(append(line, '\n'))
+			if bytes.Contains(line, []byte("-- END PROG LOAD LOG --")) {
+				w.dump = false
+			}
+			continue
+		}
 		for _, kw := range diagKeywords {
 			if bytes.Contains(line, []byte(kw)) {
 				w.f.Write(append(line, '\n'))
+				if bytes.Contains(line, []byte("-- BEGIN PROG LOAD LOG --")) {
+					w.dump = true
+				}
 				break
 			}
 		}
