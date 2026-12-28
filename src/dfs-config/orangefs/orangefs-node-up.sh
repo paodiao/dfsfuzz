@@ -62,6 +62,7 @@ if [ "$cur_idx" -lt "$srv_range" ]; then
     step=$((step + 1))
   done
   stop_proc pvfs2-server
+  ulimit -n 65536 2>/dev/null || true
   /opt/orangefs/sbin/pvfs2-server -a "$node_ip" /opt/orangefs/etc/orangefs-server.conf </dev/null >>/var/log/orangefs-start.log 2>&1
   if ! wait_tcp "$node_ip" 3334 75; then
     echo "orangefs server ${node_ip}:3334 did not become ready" >&2

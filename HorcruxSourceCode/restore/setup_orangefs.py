@@ -47,6 +47,11 @@ try:
 except ImportError:  # pragma: no cover - Windows unit tests
     fcntl = None
 
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows unit tests
+    resource = None
+
 
 DEFAULT_FS_NAME = "orangefs"
 DEFAULT_SERVERS = ["127.0.0.2", "127.0.0.3", "127.0.0.4"]
@@ -114,17 +119,46 @@ def require_command(command: str) -> None:
         die("required command not found in PATH: %s" % command)
 
 
+def _raise_nofile_limit(target: int = 65536) -> None:
+    """Best-effort raise RLIMIT_NOFILE for spawned pvfs2-server daemons."""
+    if resource is None:
+        return
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        new_hard = hard if hard == resource.RLIM_INFINITY else max(hard, target)
+        new_soft = max(soft, target)
+        if new_hard != resource.RLIM_INFINITY:
+            new_soft = min(new_soft, new_hard)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, new_hard))
+        except (OSError, ValueError):
+            if hard != resource.RLIM_INFINITY:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, min(target, hard)), hard))
+    except (OSError, ValueError):
+        pass
+
+
 def run(command: list[str], *, check: bool = True,
         env: dict[str, str] | None = None,
         stdin: int | None = None,
         stdout: object = None,
         stderr: object = None,
-        timeout: float | None = None) -> subprocess.CompletedProcess:
+        timeout: float | None = None,
+        preexec_fn: object = None) -> subprocess.CompletedProcess:
     rendered = " ".join(shlex.quote(part) for part in command)
     log("+ " + rendered)
+    kwargs: dict[str, object] = {
+        "check": check,
+        "env": env,
+        "stdin": stdin,
+        "stdout": stdout,
+        "stderr": stderr,
+        "timeout": timeout,
+    }
+    if preexec_fn is not None:
+        kwargs["preexec_fn"] = preexec_fn
     try:
-        return subprocess.run(command, check=check, env=env, stdin=stdin,
-                              stdout=stdout, stderr=stderr, timeout=timeout)
+        return subprocess.run(command, **kwargs)
     except subprocess.TimeoutExpired:
         if check:
             die("command timed out after %ss: %s" % (timeout, rendered))
@@ -1206,7 +1240,8 @@ def start_servers(servers: list[str], port: int, fs_name: str,
         with open(start_log, "ab") as log_handle:
             run([server_bin, "-a", ip, conf],
                 env=srv_env, stdin=subprocess.DEVNULL,
-                stdout=log_handle, stderr=subprocess.STDOUT, timeout=30)
+                stdout=log_handle, stderr=subprocess.STDOUT, timeout=30,
+                preexec_fn=_raise_nofile_limit if resource is not None else None)
     for ip in servers:
         if not _wait_tcp_port(ip, port, timeout_sec=15.0):
             die("pvfs2-server %s:%d did not start listening" % (ip, port))

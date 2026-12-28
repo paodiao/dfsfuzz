@@ -535,4 +535,4 @@ custom_compilers:
 	g++ ./instrument/kcov/dfs-gcc.cc -o ./bin/dfs-gcc
 	g++ -g -O0 ./instrument/ucov/dfs-usp-gcc.cc -o ./bin/dfs-usp-gcc
 	ln -sf $(PWD)/bin/dfs-usp-gcc ./bin/dfs-usp-g++
-	gcc ./instrument/ucov/userspace-kcov.c -Wno-implicit-function-declaration -fPIC -shared -o ./bin/libucov.so
+	gcc ./instrument/ucov/userspace-kcov.c -Wno-implicit-function-declaration -fPIC -shared -o ./bin/libucov.so -lpthread

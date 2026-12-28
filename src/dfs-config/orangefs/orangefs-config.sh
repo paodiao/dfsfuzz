@@ -63,7 +63,7 @@ cur_ip="$start_ip"
 i=0
 while [ "$i" -lt "$srv_cnt" ]; do
   srv_cmd1="/opt/orangefs/sbin/pvfs2-server -f -a $cur_ip /opt/orangefs/etc/orangefs-server.conf </dev/null >>/var/log/orangefs-start.log 2>&1"
-  srv_cmd2="/opt/orangefs/sbin/pvfs2-server -a $cur_ip /opt/orangefs/etc/orangefs-server.conf </dev/null >>/var/log/orangefs-start.log 2>&1"
+  srv_cmd2="{ ulimit -n 65536 2>/dev/null || true; /opt/orangefs/sbin/pvfs2-server -a $cur_ip /opt/orangefs/etc/orangefs-server.conf </dev/null >>/var/log/orangefs-start.log 2>&1; }"
   if [ "$i" -eq 0 ]; then
     mkdir -p /opt/orangefs/etc
     rm -f /opt/orangefs/etc/orangefs-server.conf
@@ -205,7 +205,7 @@ fi
 pids=""
 i=0
 for ip in "${srv_list[@]}"; do
-  start_cmd="$env_cmd; /opt/orangefs/sbin/pvfs2-server -a ${ip} /opt/orangefs/etc/orangefs-server.conf </dev/null >>/var/log/orangefs-start.log 2>&1"
+  start_cmd="$env_cmd; ulimit -n 65536 2>/dev/null || true; /opt/orangefs/sbin/pvfs2-server -a ${ip} /opt/orangefs/etc/orangefs-server.conf </dev/null >>/var/log/orangefs-start.log 2>&1"
   if [ "$i" -eq 0 ]; then
     bash -c "$start_cmd" &
   else

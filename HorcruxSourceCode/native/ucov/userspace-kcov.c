@@ -49,18 +49,21 @@ typedef struct {
 	int			  shmid;
 }shm_info;
 
-pthread_mutex_t cpy_mutex;
-pthread_mutex_t global_info_mutex;
+pthread_mutex_t cpy_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t global_info_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t spec_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #define shmInfoLen 300
 static shm_info shm_infos[shmInfoLen];
 static unsigned long *spec_areas[kMaxThreads] = {0};
 static uint8_t  spec_areas_init = 0;
+static int      spec_areas_cnt = 0;
+static int      spec_fifo_err_logged = 0;
 
 static __thread unsigned long *unspec_area = NULL, *dst_spec_area = NULL,
 							  *spec_area = NULL, *tls_spec_area = NULL; //[2] = {0}; //AREA_SIZE
 static __thread uint8_t unspec_init = 0;
-static __thread int shmid, cur_cnt;
+static __thread int shmid = -1, cur_cnt = -1;
 static __thread int program_id;
 static notrace unsigned long canonicalize_ip(unsigned long ip) {
 #ifdef CONFIG_RANDOMIZE_BASE
@@ -71,78 +74,160 @@ static notrace unsigned long canonicalize_ip(unsigned long ip) {
 }
 
 static pthread_key_t key1, key2;
+static pthread_once_t key1_once = PTHREAD_ONCE_INIT;
+static pthread_once_t key2_once = PTHREAD_ONCE_INIT;
+static int key1_ok = 0, key2_ok = 0;
 static int value = 1, value2 = 2;
+static int atexit_registered = 0;
+
+static void notrace destr_fn(void *argv);
+static void notrace free_tls_area(void *argv);
+
+static int notrace ucov_debug_enabled(void) {
+    static int cached = -1;
+    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (val < 0) {
+        const char *v = getenv("UCOV_DEBUG");
+        val = (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
+        __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
+    }
+    return val;
+}
+
+static void notrace init_key1(void) {
+    int err = pthread_key_create(&key1, destr_fn);
+    if (err != 0) {
+        fprintf(stderr, "pthread_key_create key1 error %s\n", strerror(err));
+        return;
+    }
+    key1_ok = 1;
+}
+
+static void notrace init_key2(void) {
+    int err = pthread_key_create(&key2, free_tls_area);
+    if (err != 0) {
+        fprintf(stderr, "pthread_key_create key2 error %s\n", strerror(err));
+        return;
+    }
+    key2_ok = 1;
+}
+
+static void notrace send_back_shmid(int id) {
+    int fd2 = open(FIFONAME2, O_RDWR | O_NONBLOCK);
+    if (fd2 < 0)
+        return;
+    (void)write(fd2, &id, sizeof(id));
+    close(fd2);
+}
 
 void write_log(const char *out){
     int fd = open("/root/log", O_RDWR | O_CREAT | O_APPEND, 0600);
-    write(fd, out, strlen(out));
+    if (fd < 0)
+        return;
+    (void)write(fd, out, strlen(out));
     close(fd);
 }
 
 int hashProgramName() {
 	char commfname[100];
 	char progName[100];
-	snprintf(commfname, 99, "/proc/%d/comm", getpid());
+	snprintf(commfname, sizeof(commfname), "/proc/%d/comm", getpid());
 	int fd = open(commfname, O_RDONLY);
-	int n = read(fd, progName, 99);
+	if (fd < 0)
+		return 0;
+	ssize_t n = read(fd, progName, sizeof(progName) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
     long long p = 31, m = 1e9 + 7;
     long long hash = 0;
     long long p_pow = 1;
-    for(int i = 0; i < n; i++) {
+    for(ssize_t i = 0; i < n; i++) {
         hash = (hash + (progName[i] - 'a' + 1) * p_pow) % m;
         p_pow = (p_pow * p) % m;
     }
-    return hash;
+    return (int)hash;
 }
 
 static void notrace destr_fn(void* argv){
-
-	extern int errno;
+	int saved_errno = errno;
 	void *tmp = unspec_area;
-	fprintf(stderr, "destr_fn: before unspec_area == NULL, shmid %d, thread %d, pid %d\n", shmid, gettid(), getpid());
+	if (ucov_debug_enabled()) {
+		fprintf(stderr, "destr_fn: before unspec_area == NULL, shmid %d, thread %d, pid %d\n", shmid, gettid(), getpid());
+	}
 
 	if (*(int *)argv == 1) {
 		if (unspec_area){
-	        shmdt(unspec_area);
 	        unspec_area = NULL;
-        
+	        shmdt(tmp);
+
+	        int should_return = 1;
 	        pthread_mutex_lock(&global_info_mutex);
-			if (cur_cnt >= 0 && cur_cnt <= shmInfoLen) {
-	        	shm_infos[cur_cnt].area = NULL;
+			if (cur_cnt >= 0 && cur_cnt < shmInfoLen) {
+				if (shm_infos[cur_cnt].area == tmp &&
+					shm_infos[cur_cnt].shmid == shmid) {
+					shm_infos[cur_cnt].area = NULL;
+				} else {
+					should_return = 0;
+				}
 			}
 	        pthread_mutex_unlock(&global_info_mutex);
-        
-	        fprintf(stderr, "destr_fn: executor send back shm %p shmid %d\n", tmp, shmid);
-	        int fd2 = open(FIFONAME2, O_RDWR);
-	        write(fd2, &shmid, sizeof(shmid));
-	        //close(fd2);
+			cur_cnt = -1;
+
+	        if (should_return) {
+	        	if (ucov_debug_enabled()) {
+	        		fprintf(stderr, "destr_fn: executor send back shm %p shmid %d\n", tmp, shmid);
+	        	}
+	        	send_back_shmid(shmid);
+	        }
     	}
 	} else if (*(int *)argv == 2) {
+		int to_return[shmInfoLen];
+		int nret = 0;
+		pthread_mutex_lock(&global_info_mutex);
 		for(int i=0; i< shmInfoLen; i++) {
 			if (shm_infos[i].area) {
-				int fd2 = open(FIFONAME2, O_RDWR);
-        		write(fd2, &(shm_infos[i].shmid), sizeof(shm_infos[i].shmid));
+				to_return[nret++] = shm_infos[i].shmid;
 				shm_infos[i].area = NULL;
 			}
 		}
+		pthread_mutex_unlock(&global_info_mutex);
+		if (nret > 0) {
+			int fd2 = open(FIFONAME2, O_RDWR | O_NONBLOCK);
+			if (fd2 >= 0) {
+				for (int i = 0; i < nret; i++) {
+					(void)write(fd2, &to_return[i], sizeof(to_return[i]));
+				}
+				close(fd2);
+			}
+		}
 	}
+	errno = saved_errno;
 }
 
-static void notrace free_tls_area(){
-	free(tls_spec_area);
+static void notrace free_tls_area(void *argv){
+	(void)argv;
+	unsigned long *p = tls_spec_area;
+	if (spec_area == p)
+		spec_area = NULL;
+	dst_spec_area = NULL;
+	tls_spec_area = NULL;
+	free(p);
 }
 
 static void notrace proc_exit(){
-	fprintf(stderr, "proc_exit destr_fn\n");
+	if (ucov_debug_enabled())
+		fprintf(stderr, "proc_exit destr_fn\n");
     destr_fn((void *)&value2);
 }
 
 unsigned long* search_area(unsigned long req_pid) {
 	for (int i=0; i < kMaxThreads; i++) {
-		if (!spec_areas[i]) continue;
-		volatile long int cur_pid = spec_areas[i][2];
+		unsigned long *area = __atomic_load_n(&spec_areas[i], __ATOMIC_ACQUIRE);
+		if (!area) continue;
+		volatile long int cur_pid = area[2];
 		if (cur_pid == req_pid) {
-			return spec_areas[i];
+			return area;
 		}
 	}
 	return NULL;
@@ -269,7 +354,8 @@ static notrace int ucov_attach_spec_shms(void)
 	}
 
 	for (int i = 0; i < kMaxThreads; i++)
-		spec_areas[i] = areas[i];
+		__atomic_store_n(&spec_areas[i], areas[i], __ATOMIC_RELEASE);
+	spec_areas_cnt = kMaxThreads;
 	ok = 1;
 
 out:
@@ -293,50 +379,66 @@ void notrace __ucov_start(unsigned int req_pid) {
 		return;
 	}
 
-	//retrieve shared memory
-	uint8_t init = 1, non_init = 0, cnt = 0;
-	if (!spec_areas_init && atomic_compare_exchange_strong(&spec_areas_init, &non_init, init)) {
-		if (!ucov_attach_spec_shms()) {
-			int tmp_shmid, ret, read_any = 0;
-			const char *fifo = ucov_spec_fifo();
-			int fd = open(fifo, O_RDONLY | O_NONBLOCK);
-			if (fd == -1) {
-				fprintf(stderr, "ucov: open spec fifo %s failed: %s\n",
-					fifo, strerror(errno));
-				spec_areas_init = 0;
-				return;
-			}
-			while (cnt < kMaxThreads) {
-				ret = read(fd, &tmp_shmid, sizeof(tmp_shmid));
-				if (ret != sizeof(tmp_shmid))
-					break;
-				read_any = 1;
-				unsigned long *tmp_area = shmat(tmp_shmid, NULL, 0);
-				if (tmp_area == (unsigned long *)-1) {
-					fprintf(stderr, "ucov: shmat %d failed: %s\n",
-						tmp_shmid, strerror(errno));
-					continue;
+	int saved_errno = errno;
+
+	//retrieve shared memory (guarded by spec_init_mutex; publish only once ready)
+	if (!__atomic_load_n(&spec_areas_init, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_lock(&spec_init_mutex);
+		if (!__atomic_load_n(&spec_areas_init, __ATOMIC_ACQUIRE)) {
+			if (ucov_attach_spec_shms()) {
+				__atomic_store_n(&spec_areas_init, 1, __ATOMIC_RELEASE);
+			} else {
+				const char *fifo = ucov_spec_fifo();
+				int fd = open(fifo, O_RDONLY | O_NONBLOCK);
+				if (fd == -1) {
+					if (!spec_fifo_err_logged || ucov_debug_enabled()) {
+						fprintf(stderr, "ucov: open spec fifo %s failed: %s\n",
+							fifo, strerror(errno));
+						spec_fifo_err_logged = 1;
+					}
+				} else {
+					int tmp_shmid, bad_shmat = 0;
+					while (spec_areas_cnt < kMaxThreads) {
+						ssize_t ret = read(fd, &tmp_shmid, sizeof(tmp_shmid));
+						if (ret != (ssize_t)sizeof(tmp_shmid)) {
+							if (ret < 0 && errno == EINTR)
+								continue;
+							break;
+						}
+						unsigned long *tmp_area = shmat(tmp_shmid, NULL, 0);
+						if (tmp_area == (unsigned long *)-1) {
+							fprintf(stderr, "ucov: shmat %d failed: %s\n",
+								tmp_shmid, strerror(errno));
+							bad_shmat = 1;
+							continue;
+						}
+						__atomic_store_n(&spec_areas[spec_areas_cnt], tmp_area, __ATOMIC_RELEASE);
+						spec_areas_cnt++;
+					}
+					close(fd);
+					if (spec_areas_cnt >= kMaxThreads || bad_shmat)
+						__atomic_store_n(&spec_areas_init, 1, __ATOMIC_RELEASE);
 				}
-				spec_areas[cnt++] = tmp_area;
 			}
-			close(fd);
-			/* A transiently empty FIFO should be retried on the next
-			 * request; a non-empty FIFO with invalid entries stays
-			 * latched to avoid logging on every request. */
-			if (!read_any)
-				spec_areas_init = 0;
 		}
+		pthread_mutex_unlock(&spec_init_mutex);
 	}
     dst_spec_area = search_area(req_pid);
-	if (!dst_spec_area) return;
+	if (!dst_spec_area) {
+		errno = saved_errno;
+		return;
+	}
 
 	if (!tls_spec_area) {
         tls_spec_area = (unsigned long*)malloc(sizeof(unsigned long)*AREA_SIZE);
-		//TODO
-		if (pthread_key_create(&key2, free_tls_area) < 0) {
-        	fprintf(stderr, "pthread_key_create error %s\n", strerror(errno));
-    	}
-	    pthread_setspecific(key2, (void *)&value);
+		if (!tls_spec_area) {
+			dst_spec_area = NULL;
+			errno = saved_errno;
+			return;
+		}
+		pthread_once(&key2_once, init_key2);
+		if (key2_ok)
+			pthread_setspecific(key2, (void *)&value);
 	}
 
 	//reset cnt
@@ -345,6 +447,7 @@ void notrace __ucov_start(unsigned int req_pid) {
 	tls_spec_area[1] = dst_spec_area[1];
 	//set spec_area
 	spec_area = tls_spec_area;
+	errno = saved_errno;
 }
 
 void notrace __ucov_stop(void) {
@@ -373,51 +476,77 @@ void notrace __setup_unspec_area(void) {
 	if (ucov_role_is_client())
 		return;
 
+	int saved_errno = errno;
+
 	//testcase level coverage
 	if(access(FIFONAME, F_OK)){
-		fprintf(stderr, "executor __sanitizer_cov_trace_pc: no pipe file\n");
+		if (ucov_debug_enabled())
+			fprintf(stderr, "executor __sanitizer_cov_trace_pc: no pipe file\n");
+		errno = saved_errno;
 	    return;
 	}
 	int fd = open(FIFONAME, O_RDWR | O_NONBLOCK);
 	if (fd == -1) {
-		fprintf(stderr, "executor __sanitizer_cov_trace_pc: no pipe file\n");
+		if (ucov_debug_enabled())
+			fprintf(stderr, "executor __sanitizer_cov_trace_pc: no pipe file\n");
+		errno = saved_errno;
 		return;
 	}
-	if (read(fd, &shmid, sizeof(shmid)) != sizeof(shmid)){
-		fprintf(stderr, "executor __sanitizer_cov_trace_pc: no shmid remained\n");
+	ssize_t rd;
+	do {
+		rd = read(fd, &shmid, sizeof(shmid));
+	} while (rd < 0 && errno == EINTR);
+	if (rd != (ssize_t)sizeof(shmid)){
+		if (ucov_debug_enabled())
+			fprintf(stderr, "executor __sanitizer_cov_trace_pc: no shmid remained\n");
+		shmid = -1;
 		close(fd);
+		errno = saved_errno;
 		return;
 	}
 	close(fd);
 
-	extern int errno;
-    errno = 0;
-	//Send finished shmids back through callbacks
-	if (getpid() == gettid()) {
-		fprintf(stderr, "call atexit in pid %d tid %d\n", getpid(), gettid());
+	//Send finished shmids back through callbacks (register process-wide atexit once)
+	pthread_mutex_lock(&global_info_mutex);
+	int need_atexit = !atexit_registered;
+	if (need_atexit)
+		atexit_registered = 1;
+	pthread_mutex_unlock(&global_info_mutex);
+	if (need_atexit) {
+		if (ucov_debug_enabled())
+			fprintf(stderr, "call atexit in pid %d tid %d\n", getpid(), gettid());
 		atexit(proc_exit);
 	}
-	if (pthread_key_create(&key1, destr_fn) != 0) {
-		fprintf(stderr, "pthread_key_create error %s\n", strerror(errno));
+	pthread_once(&key1_once, init_key1);
+	if (key1_ok) {
+		pthread_setspecific(key1, (void *)&value);
 	}
-	pthread_setspecific(key1, (void *)&value);
 
-	fprintf(stderr, "executor __sanitizer_cov_trace_pc: retrieve shmid %d, thread %d, pid %d, value %d\n",
-				shmid, gettid(), getpid(), *(int *)pthread_getspecific(key1));	
+	if (ucov_debug_enabled()) {
+		fprintf(stderr, "executor __sanitizer_cov_trace_pc: retrieve shmid %d, thread %d, pid %d\n",
+					shmid, gettid(), getpid());
+	}
 
 	//shmat
 	errno = 0;
     unspec_area = (unsigned long *)shmat(shmid, NULL, 0);
     if (unspec_area == (unsigned long *)-1){
+		int shmat_err = errno;
 		unspec_area = NULL;
-		fprintf(stderr, "Executor shmat error %s, shmid %d shmem -1 pthread_key_create\n",
- 				strerror(errno), shmid);
+		fprintf(stderr, "Executor shmat error %s, shmid %d shmem -1\n",
+ 				strerror(shmat_err), shmid);
+		if (shmat_err != EINVAL && shmat_err != EIDRM)
+			send_back_shmid(shmid);
+		shmid = -1;
+		errno = saved_errno;
+		return;
     }
 
 	//assign a unique id to different programs
 	program_id = hashProgramName();
 
 	pthread_mutex_lock(&global_info_mutex);
+	cur_cnt = -1;
 	shm_info cur_info = {unspec_area, shmid};
 	//cur_cnt = shm_cnt;
 	for(int i=0; i < shmInfoLen; i++) {
@@ -427,16 +556,10 @@ void notrace __setup_unspec_area(void) {
 			break;
 		}
 	}
-	if (shmInfoLen == 0) cur_cnt = -1;
 	//shm_cnt ++;
 	pthread_mutex_unlock(&global_info_mutex);
 
-	/*
-	char buf[100];
-	sprintf(buf, "Executor Process %d %d shmid %d shmem %p pthread_key_create\n", getpid(), gettid(), shmid, unspec_area);
-	write_log(buf);
-	*/
-    //unspec_area[0] = 1;
+	errno = saved_errno;
 }
 
 void notrace __sanitizer_cov_trace_pc(void) {
@@ -582,12 +705,35 @@ void notrace __sanitizer_cov_trace_switch(uint64_t val, uint64_t *cases) {
 #include <sys/types.h>
 #include <unistd.h>
 pid_t notrace fork(void){
-	fprintf(stderr, "fork hook\n");
+	int saved_errno = errno;
+	if (ucov_debug_enabled())
+		fprintf(stderr, "fork hook\n");
     pid_t pid = __libc_fork();
+	int fork_errno = errno;
     if (pid == 0) {
+        unsigned long *old_unspec = unspec_area;
         unspec_area = NULL;
         unspec_init = 0;
+		shmid = -1;
+		cur_cnt = -1;
+		int detached_unspec = 0;
+		for (int i = 0; i < shmInfoLen; i++) {
+			unsigned long *a = shm_infos[i].area;
+			if (a) {
+				if (a == old_unspec)
+					detached_unspec = 1;
+				shmdt(a);
+				shm_infos[i].area = NULL;
+			}
+			shm_infos[i].shmid = 0;
+		}
+		if (old_unspec && !detached_unspec)
+			shmdt(old_unspec);
+		pthread_mutex_init(&global_info_mutex, NULL);
+		pthread_mutex_init(&cpy_mutex, NULL);
+		pthread_mutex_init(&spec_init_mutex, NULL);
     }
+	errno = (pid < 0) ? fork_errno : saved_errno;
     return pid;
 }
 /*
@@ -603,7 +749,8 @@ pid_t notrace vfork(void){
 */
 int execvp (const char *file, char *const argv[]) {
 	int op = 2;
-	fprintf(stderr, "execvp hook\n");
+	if (ucov_debug_enabled())
+		fprintf(stderr, "execvp hook\n");
 	destr_fn(&op);
-	execvpe(file, argv, __environ);
+	return execvpe(file, argv, __environ);
 }

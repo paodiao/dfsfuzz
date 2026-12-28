@@ -228,9 +228,9 @@ void reinit_cov_shms() {
 
   int shmid;
   // Drain FIFONAME2 immediately so collect_and_resend_shms cannot continue
-  // forwarding queued shmids at 1/ms, then wait 50ms for at most one
-  // in-flight write(send_fd) already read by that thread to settle before
-  // draining both pipes and writing the exact unique pool.
+  // forwarding queued shmids, then wait 50ms for at most one in-flight
+  // write(send_fd) already read by that thread to settle before draining both
+  // pipes and writing the exact unique pool.
   while (read(clt_fd, &shmid, sizeof(shmid)) > 0) {
   }
   usleep(50 * 1000);
@@ -257,19 +257,36 @@ void *collect_and_resend_shms(void *argv) {
 
   int shmid;
   std::vector<int> using_shms;
+  auto is_known_shmid = [](int id) {
+    for (int i = 0; i < SHMCNT; i++) {
+      if (shmids[i] == id)
+        return true;
+    }
+    return false;
+  };
   while (1) {
-    if (read(clt_fd, &shmid, sizeof(shmid)) == sizeof(shmid)) {
+    ssize_t r;
+    do {
+      r = read(clt_fd, &shmid, sizeof(shmid));
+    } while (r < 0 && errno == EINTR);
+    if (r == (ssize_t)sizeof(shmid)) {
+      if (!is_known_shmid(shmid))
+        continue;
 #if MDEBUG
       // fprintf(stderr, "-----executor %lld collect shmids %d\n",
       // executor_index,
       //         shmid);
 #endif
-      write(send_fd, &shmid, sizeof(shmid));
+      ssize_t w;
+      do {
+        w = write(send_fd, &shmid, sizeof(shmid));
+      } while (w < 0 && errno == EINTR);
 #if MDEBUG
       // fprintf(stderr, "----- directly resend shmid %d\n", shmid);
 #endif
+    } else {
+      usleep(1000);
     }
-    usleep(1000);
   }
   /*
 int nattach = shm_nattach(shmid);
