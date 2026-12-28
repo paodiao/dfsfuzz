@@ -1256,7 +1256,7 @@ static void wait_hmdfs_peers_ready(void) {
 #define RESTORE_BASELINE_HMDFS "/home/baseline/non_account/"
 #define RESTORE_TARGET_HMDFS "/data/service/el2/100/non_account/"
 #define RESTORE_START_BARRIER_TIMEOUT_MS 30000
-#define RESTORE_FINISH_BARRIER_TIMEOUT_MS 90000
+#define RESTORE_FINISH_BARRIER_TIMEOUT_MS 120000
 
 static int run_restore_cmd(const char *cmd) {
   FILE *f = popen(cmd, "r");

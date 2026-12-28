@@ -20,6 +20,17 @@ def get_random_string(length):
     return result_str
 
 
+def get_random_base36(length):
+    alphabet = string.ascii_lowercase + string.digits
+    return ''.join(random.choice(alphabet) for _ in range(length))
+
+
+def dir_depth(rel_dir):
+    if not rel_dir or rel_dir == ".":
+        return 0
+    return len(os.path.normpath(rel_dir).split(os.sep))
+
+
 def get_random_file_size_kb():
     sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
     weights = [20, 20, 15, 15, 10, 5, 5, 5, 3, 2]
@@ -30,17 +41,26 @@ def generate_random_content(size_bytes):
     return os.urandom(size_bytes)
 
 
-def generate_file_name(base_dir):
+def generate_file_name(base_dir, short_names=False):
     prefix = "Eris_"
+    file_type = get_random_string(3)
+    if short_names:
+        # 36^7 (~7.8e10) unique tokens, 16 chars total (vs 32 chars legacy)
+        # so deep paths stay far below OrangeFS pvfs2fuse's 255-byte limit.
+        token = get_random_base36(7)
+        return os.path.join(base_dir, f"{prefix}{token}.{file_type}")
     middle = get_random_string(10)
     suffix = random.randint(0, 10 ** 12)
-    file_type = get_random_string(3)
     file_name = os.path.join(base_dir, f"{prefix}{middle}_{suffix}.{file_type}")
     return file_name
 
 
-def generate_dir_name(base_dir):
+def generate_dir_name(base_dir, short_names=False):
     prefix = "Eris_"
+    if short_names:
+        # 36^7 (~7.8e10) unique tokens, 14 chars total (vs 30 chars legacy).
+        token = get_random_base36(7)
+        return os.path.join(base_dir, f"{prefix}{token}.d")
     middle = get_random_string(10)
     suffix = random.randint(0, 10 ** 12)
     dir_name = os.path.join(base_dir, f"{prefix}{middle}_{suffix}.d")
@@ -65,7 +85,7 @@ def create_intermediate_dirs(base_path, target_path):
 
 def main():
     parser = argparse.ArgumentParser(description='Generate test files and directories for multiple nodes')
-    parser.add_argument('node_ids', nargs='+', help='Node ID strings')
+    parser.add_argument('node_ids', nargs='*', help='Node ID strings (optional when --shared is set)')
     parser.add_argument('--num-files', type=int, default=50, help='Number of files to generate per node')
     parser.add_argument('--num-dirs', type=int, default=50, help='Number of directories to generate per node')
     parser.add_argument('--max-depth', type=int, default=8, help='Maximum directory depth')
@@ -74,15 +94,27 @@ def main():
     parser.add_argument('--seed', type=int, default=None, help='Random seed for reproducible generation')
     parser.add_argument('--shared', action='store_true',
                         help='Generate only the shared manifest and skip the large directory')
+    parser.add_argument('--short-names', action='store_true',
+                        help='Use compact base36 names (14B dirs / 16B files, 36^7 space) to stay well under 255B path limits')
+    parser.add_argument('--out-dir', default=None,
+                        help='Output directory for generated tree and manifests (default: script directory)')
     args = parser.parse_args()
     
+    if not args.shared and not args.node_ids:
+        parser.error("node_ids is required unless --shared is set")
+
     if args.seed is not None:
         random.seed(args.seed)
     
     node_ids = args.node_ids
     num_files = args.num_files
     num_dirs = args.num_dirs
-    max_depth = args.max_depth
+    max_depth = max(1, args.max_depth)
+    short_names = args.short_names
+    # Container dirs (which may hold files/empty dirs) cap at depth max_depth-1
+    # so every generated file and empty dir strictly has depth <= max_depth.
+    max_container_depth = max(0, max_depth - 1)
+    max_container_parent_depth = max(0, max_container_depth - 1)
     num_large_files = args.num_large_files
     if args.shared:
         if args.num_large_files > 0:
@@ -91,7 +123,8 @@ def main():
         num_large_files = 0
     num_empty_dirs = args.num_empty_dirs
     
-    script_dir = os.path.dirname(os.path.abspath(__file__))
+    script_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(script_dir, exist_ok=True)
     
     global_target_files = set()
     global_target_dirs = set()
@@ -127,37 +160,35 @@ def main():
             force_deep = i < int(num_dirs * 0.15)
             
             while attempts < max_attempts:
+                eligible_parents = [d for d in current_dirs
+                                    if dir_depth(d) <= max_container_parent_depth]
+                if not eligible_parents:
+                    eligible_parents = ["."]
                 if force_deep:
-                    # 从"深度 ≥4 且可深入"的目录池选父——深层目录分散在不同
-                    # 深度层，形成多分支深层树（而非单链）；深度 4 的父 → 新
-                    # 目录深度 5（merge_view 后 5 个组件 → '/' 数 ≥5 → bucket 3）
-                    deep_pool = [d for d in current_dirs
-                                 if 4 <= d.count(os.sep) < max_depth]
+                    # Prefer deep parents so the tree populates deep depth buckets
+                    # (bucket 3 = 4+ slashes) while strictly staying <= max_depth.
+                    deep_floor = min(4, max_container_parent_depth)
+                    deep_pool = [d for d in eligible_parents
+                                 if dir_depth(d) >= deep_floor]
                     if not deep_pool:
-                        # 还没有深度 ≥4 的目录（前期）→ 从最深的可深入池选，先建到深层
-                        max_d = max(d.count(os.sep) for d in current_dirs)
-                        deep_pool = [d for d in current_dirs
-                                     if d.count(os.sep) == max_d and max_d < max_depth]
-                    if deep_pool:
-                        parent_dir = random.choice(deep_pool)
-                    else:
-                        parent_dir = random.choice(current_dirs)
+                        max_d = max(dir_depth(d) for d in eligible_parents)
+                        deep_pool = [d for d in eligible_parents
+                                     if dir_depth(d) == max_d]
+                    parent_dir = random.choice(deep_pool)
                 elif random.random() < 0.3:
-                    # 强制深入：从还能深入的目录池选父
-                    can_deepen = [d for d in current_dirs if d.count(os.sep) < max_depth]
-                    if can_deepen:
-                        parent_dir = random.choice(can_deepen)
-                    else:
-                        parent_dir = random.choice(current_dirs)
+                    max_d = max(dir_depth(d) for d in eligible_parents)
+                    deep_pool = [d for d in eligible_parents
+                                 if dir_depth(d) >= max(0, max_d - 1)]
+                    parent_dir = random.choice(deep_pool)
                 else:
-                    parent_dir = random.choice(current_dirs)
+                    parent_dir = random.choice(eligible_parents)
                 
                 if parent_dir == ".":
                     parent_path = node_dir
                 else:
                     parent_path = os.path.join(node_dir, parent_dir)
                 
-                new_dir_rel = generate_dir_name(parent_dir) if parent_dir != "." else generate_dir_name(".")
+                new_dir_rel = generate_dir_name(parent_dir, short_names=short_names) if parent_dir != "." else generate_dir_name(".", short_names=short_names)
                 new_dir_rel = os.path.relpath(new_dir_rel, ".")
                 
                 if new_dir_rel not in global_target_dirs:
@@ -187,14 +218,15 @@ def main():
             max_attempts = 100
             
             while attempts < max_attempts:
-                parent_dir = random.choice(current_dirs)
+                empty_parents = [d for d in current_dirs if dir_depth(d) <= max_container_depth]
+                parent_dir = random.choice(empty_parents or ["."])
                 
                 if parent_dir == ".":
                     parent_path = node_dir
                 else:
                     parent_path = os.path.join(node_dir, parent_dir)
                 
-                empty_dir_rel = generate_dir_name(parent_dir) if parent_dir != "." else generate_dir_name(".")
+                empty_dir_rel = generate_dir_name(parent_dir, short_names=short_names) if parent_dir != "." else generate_dir_name(".", short_names=short_names)
                 empty_dir_rel = os.path.relpath(empty_dir_rel, ".")
                 
                 if empty_dir_rel not in global_target_dirs:
@@ -231,14 +263,15 @@ def main():
             large_dir_rel = None
             
             while attempts < max_attempts:
-                parent_dir = random.choice(current_dirs)
+                large_parents = [d for d in current_dirs if dir_depth(d) <= max_container_parent_depth]
+                parent_dir = random.choice(large_parents or ["."])
                 
                 if parent_dir == ".":
                     parent_path = node_dir
                 else:
                     parent_path = os.path.join(node_dir, parent_dir)
                 
-                large_dir_rel = generate_dir_name(parent_dir) if parent_dir != "." else generate_dir_name(".")
+                large_dir_rel = generate_dir_name(parent_dir, short_names=short_names) if parent_dir != "." else generate_dir_name(".", short_names=short_names)
                 large_dir_rel = os.path.relpath(large_dir_rel, ".")
                 
                 if large_dir_rel not in global_target_dirs:
@@ -263,7 +296,7 @@ def main():
                 large_dir_full = os.path.join(node_dir, large_dir_rel)
                 
                 for i in range(num_large_files):
-                    new_file_rel = generate_file_name(large_dir_rel)
+                    new_file_rel = generate_file_name(large_dir_rel, short_names=short_names)
                     new_file_rel = os.path.relpath(new_file_rel, ".")
                     
                     if new_file_rel not in global_target_files:
@@ -302,7 +335,7 @@ def main():
         shallow_dirs = []
         for _ in range(NUM_SHALLOW_DIRS):
             for _attempt in range(100):
-                shallow_rel = os.path.relpath(generate_dir_name("."), ".")
+                shallow_rel = os.path.relpath(generate_dir_name(".", short_names=short_names), ".")
                 if shallow_rel not in global_target_dirs:
                     global_target_dirs.add(shallow_rel)
                     os.makedirs(os.path.join(node_dir, shallow_rel), exist_ok=True)
@@ -313,7 +346,7 @@ def main():
 
         for _ in range(NUM_SHALLOW_FILES):
             for _attempt in range(100):
-                shallow_rel = os.path.relpath(generate_file_name("."), ".")
+                shallow_rel = os.path.relpath(generate_file_name(".", short_names=short_names), ".")
                 if shallow_rel not in global_target_files:
                     global_target_files.add(shallow_rel)
                     size_bytes = get_random_file_size_kb() * 1024
@@ -323,12 +356,12 @@ def main():
                     target_file_sizes.append(size_bytes)
                     break
 
-        for _ in range(NUM_SHALLOW_NESTED_FILES):
+        for _ in range(NUM_SHALLOW_NESTED_FILES if max_depth >= 2 else 0):
             if not shallow_dirs:
                 break
             parent_dir = random.choice(shallow_dirs)
             for _attempt in range(100):
-                nested_rel = os.path.relpath(generate_file_name(parent_dir), ".")
+                nested_rel = os.path.relpath(generate_file_name(parent_dir, short_names=short_names), ".")
                 if nested_rel not in global_target_files:
                     global_target_files.add(nested_rel)
                     size_bytes = get_random_file_size_kb() * 1024
@@ -343,14 +376,15 @@ def main():
             max_attempts = 100
             
             while attempts < max_attempts:
-                parent_dir = random.choice(current_dirs)
+                file_parents = [d for d in current_dirs if dir_depth(d) <= max_container_depth]
+                parent_dir = random.choice(file_parents or ["."])
                 
                 if parent_dir == ".":
                     parent_path = node_dir
                 else:
                     parent_path = os.path.join(node_dir, parent_dir)
                 
-                new_file_rel = generate_file_name(parent_dir) if parent_dir != "." else generate_file_name(".")
+                new_file_rel = generate_file_name(parent_dir, short_names=short_names) if parent_dir != "." else generate_file_name(".", short_names=short_names)
                 new_file_rel = os.path.relpath(new_file_rel, ".")
                 
                 if new_file_rel not in global_target_files:
@@ -420,9 +454,13 @@ def main():
                     f.write(f"  {dir_path}\n")
         print(f"Empty directories info written to: empty_dirs.info")
     
+    all_paths = list(global_target_files) + list(global_target_dirs)
+    max_rel_len = max((len(p) for p in all_paths), default=0)
+    max_rel_depth = max((dir_depth(p) for p in all_paths), default=0)
     print("\nGeneration complete!")
     print(f"Total unique target files: {len(global_target_files)}")
     print(f"Total unique target directories: {len(global_target_dirs)}")
+    print(f"Max relative path length: {max_rel_len} bytes (max depth: {max_rel_depth})")
     if large_dir_info:
         print(f"Large directory for dcache persistence: {large_dir_info['dir_path']} ({len(large_dir_info['files'])} files) on node {large_dir_info['node_id']}")
     if empty_dirs_info:

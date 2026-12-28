@@ -132,7 +132,7 @@ static bool glusterfs_restore_initial(bool is_restarting, bool is_client,
 		return false;
 	}
 	snprintf(cmd, sizeof(cmd),
-		 "timeout 60s rsync -a --numeric-ids --delete "
+		 "timeout 75s rsync -a --numeric-ids --delete "
 		 "--one-file-system --checksum %s %s",
 		 GLUSTERFS_RESTORE_BASELINE, GLUSTERFS_RESTORE_TARGET);
 	if (system(cmd) != 0) {
@@ -344,7 +344,7 @@ static bool orangefs_restore_initial(bool is_restarting, bool is_client,
 		return false;
 	}
 	snprintf(cmd, sizeof(cmd),
-		 "timeout 60s rsync -a --numeric-ids --delete "
+		 "timeout 75s rsync -a --numeric-ids --delete "
 		 "--one-file-system --checksum %s %s",
 		 ORANGEFS_RESTORE_BASELINE, ORANGEFS_RESTORE_TARGET);
 	if (system(cmd) != 0) {
