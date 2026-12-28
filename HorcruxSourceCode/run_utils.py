@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -132,6 +133,32 @@ def record_bug(run_dir: str, bug_id: str, iteration: int, cur_program,
     return bug_id
 
 
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def run_restore(config, run_dir: str) -> None:
     if not config.restore_cmd:
         raise RuntimeError("no --restore-cmd configured")
@@ -142,14 +169,21 @@ def run_restore(config, run_dir: str) -> None:
     env["HORCRUX_TOP_MARKER"] = config.top_marker
     if config.restore_conf:
         env["HORCRUX_RESTORE_CONF"] = config.restore_conf
-    subprocess.run(
-        config.restore_cmd,
-        shell=True,
-        cwd=run_dir,
-        env=env,
-        timeout=config.restore_timeout_sec,
-        check=True,
-    )
+    popen_kwargs = {
+        "shell": True,
+        "cwd": run_dir,
+        "env": env,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(config.restore_cmd, **popen_kwargs)
+    try:
+        rc = proc.wait(timeout=config.restore_timeout_sec)
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, config.restore_cmd)
 
 
 def print_dry_run(config) -> None:

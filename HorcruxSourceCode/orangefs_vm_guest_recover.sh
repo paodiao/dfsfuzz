@@ -344,7 +344,7 @@ mount_0="$4"
 mount_1="$5"
 mount_2="$6"
 server_root="$7"
-unset ORANGEFS_BASELINE ORANGEFS_TOP_OVERRIDE TOP_GUARD_MARKER
+unset ORANGEFS_BASELINE ORANGEFS_TOP_OVERRIDE ORANGEFS_RESTORE_MODE ORANGEFS_SERVER_ROOT ORANGEFS_STORAGE_SNAPSHOT TOP_GUARD_MARKER
 # shellcheck source=/dev/null
 source "$conf" >&2
 
@@ -422,6 +422,54 @@ if check_scalar ORANGEFS_TOP_OVERRIDE && [[ -n "${ORANGEFS_TOP_OVERRIDE:-}" ]]; 
       "$lex_override" "$lex_expected" "$conf" >&2
     exit 1
   fi
+fi
+
+if check_scalar ORANGEFS_RESTORE_MODE && [[ -n "${ORANGEFS_RESTORE_MODE:-}" ]]; then
+  case "$ORANGEFS_RESTORE_MODE" in
+    storage|client) ;;
+    *)
+      printf "invalid ORANGEFS_RESTORE_MODE (%s) in %s\n" "$ORANGEFS_RESTORE_MODE" "$conf" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if check_scalar ORANGEFS_SERVER_ROOT && [[ -n "${ORANGEFS_SERVER_ROOT:-}" ]]; then
+  [[ "${ORANGEFS_SERVER_ROOT}" != *"<FILL_"* ]] || {
+    printf "ORANGEFS_SERVER_ROOT contains placeholder in %s\n" "$conf" >&2
+    exit 1
+  }
+  [[ "${ORANGEFS_SERVER_ROOT}" == /* && "/${ORANGEFS_SERVER_ROOT}/" != *"/../"* ]] || {
+    printf "ORANGEFS_SERVER_ROOT must be an absolute path without ..: %s\n" \
+      "$ORANGEFS_SERVER_ROOT" >&2
+    exit 1
+  }
+  lex_cfg_srv="$(realpath -s -m -- "$ORANGEFS_SERVER_ROOT")"
+  canon_cfg_srv="$(realpath -m -- "$ORANGEFS_SERVER_ROOT")"
+  lex_arg_srv="$(realpath -s -m -- "$server_root")"
+  canon_arg_srv="$(realpath -m -- "$server_root")"
+  if [[ "$lex_cfg_srv" != "$lex_arg_srv" && "$canon_cfg_srv" != "$canon_arg_srv" ]]; then
+    printf "ORANGEFS_SERVER_ROOT (%s) does not match server_root (%s) in %s\n" \
+      "$ORANGEFS_SERVER_ROOT" "$server_root" "$conf" >&2
+    exit 1
+  fi
+fi
+
+if check_scalar ORANGEFS_STORAGE_SNAPSHOT && [[ -n "${ORANGEFS_STORAGE_SNAPSHOT:-}" ]]; then
+  [[ "${ORANGEFS_STORAGE_SNAPSHOT}" != *"<FILL_"* ]] || {
+    printf "ORANGEFS_STORAGE_SNAPSHOT contains placeholder in %s\n" "$conf" >&2
+    exit 1
+  }
+  [[ "${ORANGEFS_STORAGE_SNAPSHOT}" == /* && "/${ORANGEFS_STORAGE_SNAPSHOT}/" != *"/../"* ]] || {
+    printf "ORANGEFS_STORAGE_SNAPSHOT must be an absolute path without ..: %s\n" \
+      "$ORANGEFS_STORAGE_SNAPSHOT" >&2
+    exit 1
+  }
+  canon_snap="$(realpath -m -- "$ORANGEFS_STORAGE_SNAPSHOT")"
+  [[ "$canon_snap" != "/" ]] || {
+    printf "ORANGEFS_STORAGE_SNAPSHOT must not be / in %s\n" "$conf" >&2
+    exit 1
+  }
 fi
 
 canon_baseline="$(realpath -e -- "$ORANGEFS_BASELINE")"
@@ -522,6 +570,7 @@ PY
   HORCRUX_RUN_DIR="$run_dir" \
   HORCRUX_DFS_TYPE="orangefs" \
   HORCRUX_TOP_MARKER="$top_marker" \
+  HORCRUX_ORANGEFS_SERVER_ROOT="$server_root" \
   HORCRUX_RESTORE_CONF="$restore_conf" \
   HORCRUX_RESTORE_DRY_RUN="0" \
   HORCRUX_MOUNTS="$(printf '%s\n%s\n%s' "$top_0" "$top_1" "$top_2")" \

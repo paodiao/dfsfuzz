@@ -103,14 +103,22 @@ GLUSTER_DELETE_TIMEOUT_SEC=60
 GLUSTER_RSYNC_TIMEOUT_SEC=60
 
 # ============================================================
-# OrangeFS: one client-side logical restore, no unmount
+# OrangeFS: fast offline Trove storage snapshot restore (default)
 #
-# ORANGEFS_BASELINE contains the same content as the fuzzer TOP.
-# By default TOP is the first path in HORCRUX_MOUNTS.
+# ORANGEFS_RESTORE_MODE="storage" unmounts pvfs2fuse, stops pvfs2-server,
+# locally restores s0/s1/s2 via `cp -a --sparse=always` from
+# ${ORANGEFS_SERVER_ROOT}/storage-baseline (auto-built once from
+# ORANGEFS_BASELINE), refills /root/areas, restarts servers, and remounts
+# clients (~2s/round). Leave ORANGEFS_SERVER_ROOT="" to inherit
+# HORCRUX_ORANGEFS_SERVER_ROOT (or default /var/lib/horcrux-orangefs).
+# Set ORANGEFS_RESTORE_MODE="client" for legacy client-side find + rsync.
 # ============================================================
 
 ORANGEFS_BASELINE="<FILL_ORANGEFS_BASELINE>"
 ORANGEFS_TOP_OVERRIDE=""
+ORANGEFS_RESTORE_MODE="storage"
+ORANGEFS_SERVER_ROOT=""
+ORANGEFS_STORAGE_SNAPSHOT=""
 ORANGEFS_DELETE_TIMEOUT_SEC=60
 ORANGEFS_RSYNC_TIMEOUT_SEC=60
 

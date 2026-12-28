@@ -13,6 +13,17 @@
 #include <cstdint>
 #include <string>
 
+struct DfsRestoreContext {
+	bool is_restarting;
+	bool is_client;
+	bool is_reset_client;
+	const char *init_ip;
+	const char *setup_params;
+	uint64_t index;
+	void (*reinit_srv_cov)();
+	bool (*reinit_clt_cov)();
+};
+
 struct DfsRuntimeOps {
 	const char *name;
 
@@ -25,15 +36,17 @@ struct DfsRuntimeOps {
 	void (*start_trace)();
 	void (*stop_trace)();
 
-	bool (*restore_initial)(bool is_restarting, bool is_client,
-				bool is_reset_client);
+	/* Optional pre-restore phase synchronized by a mid-restore barrier
+	 * before restore_initial() runs.  OrangeFS uses it so all clients
+	 * unmount pvfs2fuse before servers stop and restore Trove storage. */
+	bool (*prepare_restore)(const DfsRestoreContext *ctx);
+	bool (*restore_initial)(const DfsRestoreContext *ctx);
 	bool (*needs_startup_barrier)();
 	bool (*needs_restore_barrier)();
 	/* Runs after restore_finish_barrier(), before the per-round chdir into
-	 * the client test root.  NFS uses it to remount clients; the server and
-	 * other DFSes are no-ops. */
-	bool (*post_restore)(bool is_client, const char *init_ip,
-			     const char *setup_params, uint64_t index);
+	 * the client test root.  NFS and OrangeFS use it to remount clients;
+	 * servers and other DFSes are no-ops. */
+	bool (*post_restore)(const DfsRestoreContext *ctx);
 
 	const char *(*client_cwd)();
 	const char *(*server_cwd)();

@@ -647,6 +647,74 @@ class OrangefsCampaignLoopTests(unittest.TestCase):
             parsed = runner._parse_args(argv)
             self.assertEqual(parsed.fs_name, "orangefs")
 
+    def test_cluster_healthy_tolerates_active_storage_restore_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _write_fuzzer_cfg(tmp)
+            parsed = runner._parse_args([
+                "--fuzzer-config", cfg,
+                "--run-dir", os.path.join(tmp, "run"),
+                "--server-root", "/var/lib/horcrux-orangefs",
+            ])
+            # Default allow_restoring=False (pre-check & post-recovery) must NOT
+            # treat a held restore.lock as healthy.
+            with mock.patch.object(runner.ofs_setup, "broker_pid_alive", return_value=True), \
+                 mock.patch.object(runner.ofs_setup, "is_restore_in_progress", return_value=True), \
+                 mock.patch.object(runner.ofs_setup, "server_processes_by_alias", return_value={}):
+                ok, why = runner._cluster_healthy(parsed)
+                self.assertFalse(ok)
+                self.assertIn("pvfs2-server", why)
+
+            # Active restore lock allows missing servers/clients transiently
+            # ONLY when allow_restoring=True (in-segment monitor).
+            with mock.patch.object(runner.ofs_setup, "broker_pid_alive", return_value=True), \
+                 mock.patch.object(runner.ofs_setup, "is_restore_in_progress", return_value=True), \
+                 mock.patch.object(runner.ofs_setup, "server_processes_by_alias", return_value={}):
+                ok, why = runner._cluster_healthy(parsed, allow_restoring=True)
+                self.assertTrue(ok)
+                self.assertEqual(why, "restoring")
+
+            # Dead broker still fails immediately even during restore.
+            with mock.patch.object(runner.ofs_setup, "broker_pid_alive", return_value=False), \
+                 mock.patch.object(runner.ofs_setup, "is_restore_in_progress", return_value=True):
+                ok, why = runner._cluster_healthy(parsed, allow_restoring=True)
+                self.assertFalse(ok)
+                self.assertIn("broker", why)
+
+            # Without restore lock, missing server is caught as unhealthy.
+            with mock.patch.object(runner.ofs_setup, "broker_pid_alive", return_value=True), \
+                 mock.patch.object(runner.ofs_setup, "is_restore_in_progress", return_value=False), \
+                 mock.patch.object(runner.ofs_setup, "server_processes_by_alias", return_value={}):
+                ok, why = runner._cluster_healthy(parsed, allow_restoring=True)
+                self.assertFalse(ok)
+                self.assertIn("pvfs2-server", why)
+
+            # Race window: restore lock acquired mid-probe is still treated as restoring.
+            with mock.patch.object(runner.ofs_setup, "broker_pid_alive", return_value=True), \
+                 mock.patch.object(runner.ofs_setup, "is_restore_in_progress", side_effect=[False, True]), \
+                 mock.patch.object(runner.ofs_setup, "server_processes_by_alias", return_value={}):
+                ok, why = runner._cluster_healthy(parsed, allow_restoring=True)
+                self.assertTrue(ok)
+                self.assertEqual(why, "restoring")
+
+    def test_validate_restore_conf_rejects_mismatched_server_root_and_bad_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = os.path.join(tmp, "restore.conf")
+            with open(conf, "w", encoding="utf-8") as handle:
+                handle.write(
+                    'ORANGEFS_RESTORE_MODE="storage" # inline comment\n'
+                    'ORANGEFS_SERVER_ROOT="" # inherit\n')
+            runner._validate_restore_conf(conf, "/custom/srv")
+
+            with open(conf, "w", encoding="utf-8") as handle:
+                handle.write('ORANGEFS_RESTORE_MODE="storage"\nORANGEFS_SERVER_ROOT="/other/srv"\n')
+            with self.assertRaises(runner.CampaignError):
+                runner._validate_restore_conf(conf, "/custom/srv")
+
+            with open(conf, "w", encoding="utf-8") as handle:
+                handle.write('ORANGEFS_RESTORE_MODE="bogus"\n')
+            with self.assertRaises(runner.CampaignError):
+                runner._validate_restore_conf(conf, "/custom/srv")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -365,12 +365,307 @@ class OrangefsSetupValidationTests(unittest.TestCase):
                 good_env)
 
     def test_cli_dry_run_and_flag_gates(self):
-        rc = ofs.main(["--dry-run"])
-        self.assertEqual(rc, 0)
-        with self.assertRaises(SystemExit):
-            ofs.main(["--reset-ucov"])
-        with self.assertRaises(SystemExit):
-            ofs.main(["--seed-source", "/home/baseline/orangefs"])
+        with tempfile.TemporaryDirectory() as tmp:
+            srv_root = "/var/lib/horcrux-orangefs-test-isolated"
+            rc = ofs.main(["--server-root", srv_root, "--dry-run"])
+            self.assertEqual(rc, 0)
+            rc2 = ofs.main([
+                "--restore-storage", "--server-root", srv_root,
+                "--baseline", "/home/baseline/orangefs", "--dry-run",
+            ])
+            self.assertEqual(rc2, 0)
+            with self.assertRaises(SystemExit):
+                ofs.main(["--reset-ucov"])
+            with self.assertRaises(SystemExit):
+                ofs.main(["--seed-source", "/home/baseline/orangefs"])
+            with self.assertRaises(SystemExit):
+                ofs.main(["--restore-storage"])
+            with self.assertRaises(SystemExit):
+                ofs.main(["--baseline", "/home/baseline/orangefs"])
+            for bad_snap in (
+                srv_root,
+                srv_root + "/s0",
+                srv_root + "/logs",
+                srv_root + "/seed-mnt",
+                srv_root + "/orangefs-server.conf",
+                srv_root + "/cluster_meta.json",
+                srv_root + "/restore.lock",
+                srv_root + "/pvfs2tab-c0",
+                "/home/baseline/orangefs",
+            ):
+                with self.assertRaises(SystemExit, msg=bad_snap):
+                    ofs.main([
+                        "--restore-storage", "--server-root", srv_root,
+                        "--baseline", "/home/baseline/orangefs",
+                        "--snapshot-dir", bad_snap, "--dry-run",
+                    ])
+
+    def test_cluster_meta_and_snapshot_stamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv_root = os.path.join(tmp, "srv")
+            base_dir = os.path.join(tmp, "base")
+            os.makedirs(os.path.join(base_dir, "d1"))
+            f1 = os.path.join(base_dir, "d1", "a.txt")
+            with open(f1, "wb") as handle:
+                handle.write(b"hello")
+
+            ofs.write_cluster_meta(
+                srv_root,
+                mounts=["/mnt/xA", "/mnt/xB", "/mnt/xC"],
+                fifos=["/root/fA", "/root/fB", "/root/fC"],
+                servers=["127.0.0.12", "127.0.0.13", "127.0.0.14"],
+                port=3344,
+                fs_name="ofs2",
+                server_bin="/opt/orangefs/sbin/pvfs2-server",
+                fuse_bin="/opt/orangefs/bin/pvfs2fuse",
+                top_name="custom_top",
+                asan_options="detect_leaks=0",
+            )
+            args = ofs._parse_args([
+                "--restore-storage", "--server-root", srv_root,
+                "--baseline", base_dir,
+            ])
+            with mock.patch.object(ofs, "path_is_absolute", side_effect=lambda _l, v: v):
+                cfg = ofs._resolve_cluster_args(args)
+            self.assertEqual(cfg["mounts"], ["/mnt/xA", "/mnt/xB", "/mnt/xC"])
+            self.assertEqual(cfg["port"], 3344)
+            self.assertEqual(cfg["fs_name"], "ofs2")
+            self.assertEqual(cfg["top_name"], "custom_top")
+
+            # Malformed cluster_meta.json types must die cleanly, never coerce bool/null.
+            meta_path = ofs.cluster_meta_path(srv_root)
+            for bad_meta in (
+                '{"port": true}\n',
+                '{"fs_name": null}\n',
+                '{"mounts": "not-a-list"}\n',
+            ):
+                with open(meta_path, "w", encoding="utf-8") as handle:
+                    handle.write(bad_meta)
+                with mock.patch.object(ofs, "path_is_absolute", side_effect=lambda _l, v: v):
+                    with self.assertRaises(SystemExit):
+                        ofs._resolve_cluster_args(args)
+
+            conf = ofs.render_server_conf(
+                ["127.0.0.2", "127.0.0.3", "127.0.0.4"], 3334, "orangefs", "/var/lib/horcrux-orangefs")
+            s1 = ofs.compute_snapshot_stamp(conf, "test_dfs_fuzzer", base_dir)
+            s2 = ofs.compute_snapshot_stamp(conf, "test_dfs_fuzzer", base_dir)
+            self.assertEqual(s1, s2)
+            s_top = ofs.compute_snapshot_stamp(conf, "other_top", base_dir)
+            self.assertNotEqual(s1, s_top)
+
+            # Directory symlinks must affect the stamp (not silently ignored by os.walk).
+            dir_link = os.path.join(base_dir, "link_to_d1")
+            try:
+                os.symlink(os.path.join(base_dir, "d1"), dir_link, target_is_directory=True)
+            except OSError:
+                pass
+            else:
+                s_link = ofs.compute_snapshot_stamp(conf, "test_dfs_fuzzer", base_dir)
+                self.assertNotEqual(s1, s_link)
+                os.unlink(dir_link)
+
+            with open(f1, "wb") as handle:
+                handle.write(b"hello-changed")
+            s3 = ofs.compute_snapshot_stamp(conf, "test_dfs_fuzzer", base_dir)
+            self.assertNotEqual(s1, s3)
+
+    def test_stop_servers_strict_fails_without_sigkill(self):
+        with mock.patch.object(ofs, "server_processes_by_alias",
+                               return_value={"127.0.0.2": [101]}), \
+             mock.patch.object(ofs, "_stop_pids", return_value=False) as m_stop:
+            with self.assertRaises(SystemExit):
+                ofs.stop_servers("/tmp/conf", servers=["127.0.0.2"], strict=True)
+            self.assertFalse(m_stop.call_args.kwargs["allow_sigkill"])
+
+    def test_build_storage_snapshot_stops_servers_on_seed_error_and_rolls_back_swap(self):
+        servers = ["127.0.0.2", "127.0.0.3", "127.0.0.4"]
+        pool = {"server": list(range(210)), "client": list(range(210, 226))}
+        with tempfile.TemporaryDirectory() as tmp:
+            srv_root = os.path.join(tmp, "srv")
+            base_dir = os.path.join(tmp, "base")
+            snap_dir = os.path.join(srv_root, "storage-baseline")
+            os.makedirs(srv_root)
+            os.makedirs(base_dir)
+            with open(os.path.join(base_dir, "f.txt"), "wb") as handle:
+                handle.write(b"abc")
+
+            # 1) Seed rsync failure raises SystemExit -> must stop half-seeded servers.
+            seen_enable_ucov = []
+            stopped_calls = []
+
+            def fake_format(*a, **kw):
+                seen_enable_ucov.append(kw.get("enable_ucov"))
+                return ofs.server_conf_path(srv_root)
+
+            def fake_run(cmd, **kw):
+                if cmd[0] == "rsync":
+                    raise SystemExit(1)
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(ofs, "require_command"), \
+                 mock.patch.object(ofs, "format_and_start_servers", side_effect=fake_format), \
+                 mock.patch.object(ofs, "is_mounted", return_value=False), \
+                 mock.patch.object(ofs, "mountinfo_exact", return_value={
+                     "target": os.path.join(srv_root, "seed-mnt"),
+                     "fstype": "fuse",
+                     "source": "pvfs2fuse#tcp://127.0.0.2:3334/orangefs"}), \
+                 mock.patch.object(ofs, "fuse_processes_by_mount", return_value={}), \
+                 mock.patch.object(ofs, "run", side_effect=fake_run), \
+                 mock.patch.object(ofs, "stop_servers", side_effect=lambda *a, **k: stopped_calls.append(k)):
+                with self.assertRaises(SystemExit):
+                    ofs.build_storage_snapshot(
+                        servers, 3334, "orangefs", srv_root,
+                        "/opt/orangefs/sbin/pvfs2-server",
+                        "/opt/orangefs/bin/pvfs2fuse",
+                        "test_dfs_fuzzer", base_dir, pool,
+                        asan_options=ofs.DEFAULT_ASAN_OPTIONS,
+                        snapshot_dir=snap_dir)
+            self.assertEqual(seen_enable_ucov, [False])
+            self.assertEqual(stopped_calls, [{"servers": servers, "strict": False}])
+
+            # 2) Interruption between moving old snap and moving tmp snap restores old snap.
+            os.makedirs(snap_dir, exist_ok=True)
+            marker = os.path.join(snap_dir, "keep.txt")
+            with open(marker, "w", encoding="utf-8") as handle:
+                handle.write("old-valid")
+            for idx in range(3):
+                os.makedirs(os.path.join(srv_root, "s%d" % idx, "meta"), exist_ok=True)
+                os.makedirs(os.path.join(srv_root, "s%d" % idx, "data"), exist_ok=True)
+
+            real_rename = os.rename
+            rename_calls = [0]
+
+            def flaky_rename(src, dst):
+                rename_calls[0] += 1
+                if rename_calls[0] == 2:
+                    raise KeyboardInterrupt()
+                return real_rename(src, dst)
+
+            cp_cmds = []
+
+            def fake_run_cp(cmd, **kw):
+                if cmd[0] == "cp":
+                    cp_cmds.append(cmd)
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(ofs, "require_command"), \
+                 mock.patch.object(ofs, "format_and_start_servers",
+                                   return_value=ofs.server_conf_path(srv_root)), \
+                 mock.patch.object(ofs, "is_mounted", return_value=False), \
+                 mock.patch.object(ofs, "mountinfo_exact", return_value={
+                     "target": os.path.join(srv_root, "seed-mnt"),
+                     "fstype": "fuse",
+                     "source": "pvfs2fuse#tcp://127.0.0.2:3334/orangefs"}), \
+                 mock.patch.object(ofs, "fuse_processes_by_mount", return_value={}), \
+                 mock.patch.object(ofs, "run", side_effect=fake_run_cp), \
+                 mock.patch.object(ofs, "stop_servers"), \
+                 mock.patch.object(ofs.os, "rename", side_effect=flaky_rename):
+                with self.assertRaises(KeyboardInterrupt):
+                    ofs.build_storage_snapshot(
+                        servers, 3334, "orangefs", srv_root,
+                        "/opt/orangefs/sbin/pvfs2-server",
+                        "/opt/orangefs/bin/pvfs2fuse",
+                        "test_dfs_fuzzer", base_dir, pool,
+                        asan_options=ofs.DEFAULT_ASAN_OPTIONS,
+                        snapshot_dir=snap_dir)
+            self.assertTrue(os.path.isfile(marker))
+            self.assertEqual(len(cp_cmds), 3)
+            for cmd in cp_cmds:
+                self.assertIn("--sparse=always", cmd)
+
+    def test_restore_storage_from_snapshot_uses_sparse_cp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv_root = os.path.join(tmp, "srv")
+            snap_dir = os.path.join(tmp, "snap")
+            for idx in range(3):
+                os.makedirs(os.path.join(snap_dir, "s%d" % idx, "meta"))
+                os.makedirs(os.path.join(snap_dir, "s%d" % idx, "data"))
+            seen = []
+            with mock.patch.object(ofs, "require_command"), \
+                 mock.patch.object(ofs, "run", side_effect=lambda cmd, **kw: seen.append((cmd, kw))):
+                ofs.restore_storage_from_snapshot(srv_root, snap_dir, copy_timeout=None)
+            cp_only = [(c, k) for c, k in seen if c[0] == "cp"]
+            self.assertEqual(len(cp_only), 3)
+            for cmd, kw in cp_only:
+                self.assertIn("--sparse=always", cmd)
+                self.assertIsNone(kw["timeout"])
+
+    def test_restore_storage_cluster_fast_path_rewrites_conf_and_autobuild(self):
+        mounts = ["/mnt/ofsA", "/mnt/ofsB", "/mnt/ofsC"]
+        fifos = ["/root/shm-A", "/root/shm-B", "/root/shm-C"]
+        servers = ["127.0.0.2", "127.0.0.3", "127.0.0.4"]
+        pool = {"server": list(range(210)), "client": list(range(210, 226))}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv_root = os.path.join(tmp, "srv")
+            base_dir = os.path.join(tmp, "base")
+            snap_dir = os.path.join(srv_root, "storage-baseline")
+            os.makedirs(srv_root)
+            os.makedirs(base_dir)
+            with open(os.path.join(base_dir, "f.txt"), "wb") as handle:
+                handle.write(b"abc")
+
+            # 1) Missing snapshot -> auto-build path
+            events = []
+            with mock.patch.object(ofs, "load_pool", return_value=pool), \
+                 mock.patch.object(ofs, "broker_pid_alive", return_value=True), \
+                 mock.patch.object(ofs, "unmount_clients", side_effect=lambda *a, **k: events.append("unmount")), \
+                 mock.patch.object(ofs, "stop_servers", side_effect=lambda *a, **k: events.append("stop")), \
+                 mock.patch.object(ofs, "build_storage_snapshot", side_effect=lambda *a, **k: events.append("build")), \
+                 mock.patch.object(ofs, "restore_storage_from_snapshot", side_effect=lambda *a, **k: events.append("restore")), \
+                 mock.patch.object(ofs, "refill_server_ucov_areas", side_effect=lambda *a, **k: events.append("refill")), \
+                 mock.patch.object(ofs, "start_servers", side_effect=lambda *a, **k: events.append("start")), \
+                 mock.patch.object(ofs, "mount_clients", side_effect=lambda *a, **k: events.append("mount")), \
+                 mock.patch.object(ofs, "verify_cluster", side_effect=lambda *a, **k: events.append("verify")):
+                mode = ofs.restore_storage_cluster(
+                    mounts, fifos, servers, 3334, "orangefs", srv_root,
+                    "/opt/orangefs/sbin/pvfs2-server",
+                    "/opt/orangefs/bin/pvfs2fuse",
+                    "test_dfs_fuzzer", base_dir,
+                    asan_options=ofs.DEFAULT_ASAN_OPTIONS,
+                    snapshot_dir=snap_dir)
+            self.assertEqual(mode, "built")
+            self.assertEqual(
+                events,
+                ["unmount", "stop", "build", "refill", "start", "mount", "verify"])
+
+            # 2) Valid snapshot + corrupt/stale on-disk conf -> fast path repairs conf
+            conf_text = ofs.render_server_conf(servers, 3334, "orangefs", srv_root)
+            conf_file = ofs.server_conf_path(srv_root)
+            with open(conf_file, "w", encoding="utf-8") as handle:
+                handle.write("CORRUPT")
+            for idx in range(3):
+                os.makedirs(os.path.join(snap_dir, "s%d" % idx, "meta"), exist_ok=True)
+                os.makedirs(os.path.join(snap_dir, "s%d" % idx, "data"), exist_ok=True)
+            stamp = ofs.compute_snapshot_stamp(conf_text, "test_dfs_fuzzer", base_dir)
+            with open(ofs.storage_stamp_path(snap_dir), "w", encoding="utf-8") as handle:
+                handle.write(stamp + "\n")
+
+            events2 = []
+            with mock.patch.object(ofs, "load_pool", return_value=pool), \
+                 mock.patch.object(ofs, "broker_pid_alive", return_value=True), \
+                 mock.patch.object(ofs, "unmount_clients", side_effect=lambda *a, **k: events2.append("unmount")), \
+                 mock.patch.object(ofs, "stop_servers", side_effect=lambda *a, **k: events2.append("stop")), \
+                 mock.patch.object(ofs, "build_storage_snapshot", side_effect=lambda *a, **k: events2.append("build")), \
+                 mock.patch.object(ofs, "restore_storage_from_snapshot", side_effect=lambda *a, **k: events2.append("restore")), \
+                 mock.patch.object(ofs, "refill_server_ucov_areas", side_effect=lambda *a, **k: events2.append("refill")), \
+                 mock.patch.object(ofs, "start_servers", side_effect=lambda *a, **k: events2.append("start")), \
+                 mock.patch.object(ofs, "mount_clients", side_effect=lambda *a, **k: events2.append("mount")), \
+                 mock.patch.object(ofs, "verify_cluster", side_effect=lambda *a, **k: events2.append("verify")):
+                mode2 = ofs.restore_storage_cluster(
+                    mounts, fifos, servers, 3334, "orangefs", srv_root,
+                    "/opt/orangefs/sbin/pvfs2-server",
+                    "/opt/orangefs/bin/pvfs2fuse",
+                    "test_dfs_fuzzer", base_dir,
+                    asan_options=ofs.DEFAULT_ASAN_OPTIONS,
+                    snapshot_dir=snap_dir,
+                    rsync_timeout=0)
+            self.assertEqual(mode2, "snapshot")
+            self.assertEqual(
+                events2,
+                ["unmount", "stop", "restore", "refill", "start", "mount", "verify"])
+            with open(conf_file, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), conf_text)
 
 
 if __name__ == "__main__":

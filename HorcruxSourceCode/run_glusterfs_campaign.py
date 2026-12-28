@@ -1075,6 +1075,8 @@ def _run_fuzzer_restore(args: argparse.Namespace, fuzzer_config: dict) -> None:
     env["HORCRUX_MOUNTS"] = "\n".join(tops)
     env["HORCRUX_DFS_TYPE"] = str(fuzzer_config.get("dfs_type") or "glusterfs")
     env["HORCRUX_TOP_MARKER"] = args.top_marker
+    if getattr(args, "server_root", ""):
+        env["HORCRUX_ORANGEFS_SERVER_ROOT"] = str(args.server_root)
     restore_conf = str(fuzzer_config.get("restore_conf") or "")
     if restore_conf:
         env["HORCRUX_RESTORE_CONF"] = restore_conf
@@ -1083,21 +1085,57 @@ def _run_fuzzer_restore(args: argparse.Namespace, fuzzer_config: dict) -> None:
     with open(log_path, "a", encoding="utf-8") as handle:
         handle.write("\n+ %s\n" % command)
         handle.flush()
+        popen_kwargs: dict = {
+            "shell": True,
+            "cwd": args.run_dir,
+            "env": env,
+            "stdout": handle,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
         try:
-            result = subprocess.run(
-                command, shell=True, cwd=args.run_dir, env=env,
-                stdout=handle, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            raise CampaignError(
-                "recovery restore timed out after %.0fs" % timeout) from exc
+            proc = subprocess.Popen(command, **popen_kwargs)
         except OSError as exc:
             raise CampaignError(
                 "cannot run recovery restore: %s" % exc) from exc
-    if result.returncode != 0:
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except BaseException as exc:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise CampaignError(
+                    "recovery restore timed out after %.0fs" % timeout) from exc
+            raise
+    if returncode != 0:
         raise CampaignError(
             "recovery restore failed with status %d; see %s" %
-            (result.returncode, log_path))
+            (returncode, log_path))
 
 
 def _run_recovery_restore(args: argparse.Namespace, fuzzer_config: dict,

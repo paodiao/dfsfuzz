@@ -37,6 +37,13 @@ wait_tcp() {
 env_cmd='export ASAN_OPTIONS="detect_leaks=0:verify_asan_link_order=0:log_path=/root/daemon-log"'
 export ASAN_OPTIONS="detect_leaks=0:verify_asan_link_order=0:log_path=/root/daemon-log"
 
+BASELINE_SRC="/home/baseline/orangefs"
+STORAGE_SNAP="/var/lib/orangefs-storage-baseline"
+if [ ! -d "$BASELINE_SRC" ]; then
+  echo "orangefs baseline directory missing: $BASELINE_SRC" >&2
+  exit 1
+fi
+
 # Build comma-separated server IP list and array.
 srv_ips="$start_ip"
 srv_ip="$start_ip"
@@ -50,7 +57,7 @@ while [ "$i" -lt $((srv_cnt - 1)) ]; do
 done
 
 # Configure and start servers (nodes 0..srv_cnt-1).
-srv_prep='pkill -x pvfs2-server 2>/dev/null || true; for _w in $(seq 1 50); do pgrep -x pvfs2-server >/dev/null 2>&1 || break; sleep 0.2; done; pkill -9 -x pvfs2-server 2>/dev/null || true; rm -rf /opt/orangefs/storage/data /opt/orangefs/storage/meta; mkdir -p /opt/orangefs/storage/data /opt/orangefs/storage/meta'
+srv_prep="pkill -x pvfs2-server 2>/dev/null || true; for _w in \$(seq 1 50); do pgrep -x pvfs2-server >/dev/null 2>&1 || break; sleep 0.2; done; pkill -9 -x pvfs2-server 2>/dev/null || true; rm -rf /opt/orangefs/storage/data /opt/orangefs/storage/meta ${STORAGE_SNAP} ${STORAGE_SNAP}.tmp.*; mkdir -p /opt/orangefs/storage/data /opt/orangefs/storage/meta"
 
 cur_ip="$start_ip"
 i=0
@@ -78,10 +85,150 @@ while [ "$i" -lt "$srv_cnt" ]; do
   i=$((i + 1))
 done
 
-# Verify all pvfs2-server ports are listening before mounting clients.
+# Verify all pvfs2-server ports are listening before seeding.
 for ip in "${srv_list[@]}"; do
   if ! wait_tcp "$ip" 3334 75; then
     echo "orangefs server ${ip}:3334 did not become ready" >&2
+    exit 1
+  fi
+done
+
+# Seed /eifuzz_root once via a temporary local mount on node 0, then cleanly
+# stop all servers and snapshot each server's Trove storage locally so every
+# fuzzing round restores in ~2-4s via local sparse cp instead of slow
+# client-side FUSE deletes/copies.
+seed_mnt="/mnt/ofs_seed"
+seed_active=0
+cleanup_seed() {
+  if [ "$seed_active" -eq 1 ]; then
+    timeout 5s umount "$seed_mnt" 2>/dev/null \
+      || timeout 5s umount -f "$seed_mnt" 2>/dev/null \
+      || umount -l "$seed_mnt" 2>/dev/null || true
+    pkill -x pvfs2fuse 2>/dev/null || true
+    for _w in $(seq 1 25); do
+      pgrep -x pvfs2fuse >/dev/null 2>&1 || break
+      sleep 0.2
+    done
+    pkill -9 -x pvfs2fuse 2>/dev/null || true
+    for _w in $(seq 1 10); do
+      pgrep -x pvfs2fuse >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+    umount -l "$seed_mnt" 2>/dev/null || true
+    rmdir "$seed_mnt" 2>/dev/null || true
+  fi
+}
+trap cleanup_seed EXIT
+
+timeout 5s umount "$seed_mnt" 2>/dev/null \
+  || timeout 5s umount -f "$seed_mnt" 2>/dev/null \
+  || umount -l "$seed_mnt" 2>/dev/null || true
+pkill -x pvfs2fuse 2>/dev/null || true
+for _w in $(seq 1 25); do
+  pgrep -x pvfs2fuse >/dev/null 2>&1 || break
+  sleep 0.2
+done
+pkill -9 -x pvfs2fuse 2>/dev/null || true
+for _w in $(seq 1 10); do
+  pgrep -x pvfs2fuse >/dev/null 2>&1 || break
+  sleep 0.1
+done
+umount -l "$seed_mnt" 2>/dev/null || true
+mkdir -p "$seed_mnt"
+seed_active=1
+# One-time single-client seed: -o fs_spec=... keeps ncache enabled to speed up
+# initial population. Fuzzing clients below mount via PVFS2TAB_FILE (0ms cache).
+/opt/orangefs/bin/pvfs2fuse "$seed_mnt" \
+  -o "fs_spec=tcp://${start_ip}:3334/orangefs" \
+  </dev/null >>/var/log/orangefs-start.log 2>&1
+ok=0
+for _w in $(seq 1 75); do
+  if mountpoint -q "$seed_mnt" && timeout 5s stat "$seed_mnt" >/dev/null 2>&1; then
+    ok=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$ok" -ne 1 ]; then
+  echo "orangefs seed mount failed at $seed_mnt" >&2
+  exit 1
+fi
+mkdir -p "${seed_mnt}/eifuzz_root"
+timeout 120s rsync -a --numeric-ids --delete --one-file-system \
+  "${BASELINE_SRC}/" "${seed_mnt}/eifuzz_root/"
+sync
+timeout 10s umount "$seed_mnt" || timeout 10s umount -f "$seed_mnt"
+ok=0
+for _w in $(seq 1 50); do
+  if ! pgrep -x pvfs2fuse >/dev/null 2>&1 && ! mountpoint -q "$seed_mnt"; then
+    ok=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$ok" -ne 1 ]; then
+  echo "orangefs seed pvfs2fuse did not exit cleanly" >&2
+  exit 1
+fi
+rmdir "$seed_mnt" 2>/dev/null || true
+seed_active=0
+
+# Cleanly stop all servers via SIGTERM (no SIGKILL fallback!) so LMDB/BDB
+# flushes and closes before snapshotting /opt/orangefs/storage/ with
+# --sparse=always (LMDB data.mdb files are 512 MiB sparse files).
+snap_cmd="pkill -x pvfs2-server 2>/dev/null || true; ok=0; for _w in \$(seq 1 75); do if ! pgrep -x pvfs2-server >/dev/null 2>&1; then ok=1; break; fi; sleep 0.2; done; if [ \"\$ok\" -ne 1 ]; then echo 'pvfs2-server did not exit cleanly before snapshot' >&2; exit 1; fi; sync && tmp_snap=\"${STORAGE_SNAP}.tmp.\$\$\" && rm -rf \"\$tmp_snap\" && mkdir -p \"\$tmp_snap\" && cp -a --sparse=always /opt/orangefs/storage/. \"\$tmp_snap/\" && test -d \"\$tmp_snap/meta\" && test -d \"\$tmp_snap/data\" && sync && rm -rf ${STORAGE_SNAP} && mv \"\$tmp_snap\" ${STORAGE_SNAP} && sync"
+
+pids=""
+i=0
+for ip in "${srv_list[@]}"; do
+  if [ "$i" -eq 0 ]; then
+    bash -c "$snap_cmd" &
+  else
+    sshpass -p "123456" ssh -n -o StrictHostKeyChecking=no "root@${ip}" \
+      "$snap_cmd" &
+  fi
+  pids="$pids $!"
+  i=$((i + 1))
+done
+snap_fail=0
+for pid in $pids; do
+  if ! wait "$pid"; then
+    snap_fail=1
+  fi
+done
+if [ "$snap_fail" -ne 0 ]; then
+  echo "orangefs server storage snapshot failed" >&2
+  exit 1
+fi
+
+# Restart all servers from the freshly snapshotted storage (no -f format).
+pids=""
+i=0
+for ip in "${srv_list[@]}"; do
+  start_cmd="$env_cmd; /opt/orangefs/sbin/pvfs2-server -a ${ip} /opt/orangefs/etc/orangefs-server.conf </dev/null >>/var/log/orangefs-start.log 2>&1"
+  if [ "$i" -eq 0 ]; then
+    bash -c "$start_cmd" &
+  else
+    sshpass -p "123456" ssh -n -o StrictHostKeyChecking=no "root@${ip}" \
+      "$start_cmd" &
+  fi
+  pids="$pids $!"
+  i=$((i + 1))
+done
+start_fail=0
+for pid in $pids; do
+  if ! wait "$pid"; then
+    start_fail=1
+  fi
+done
+if [ "$start_fail" -ne 0 ]; then
+  echo "orangefs server restart after snapshot failed" >&2
+  exit 1
+fi
+
+for ip in "${srv_list[@]}"; do
+  if ! wait_tcp "$ip" 3334 75; then
+    echo "orangefs server ${ip}:3334 did not become ready after snapshot" >&2
     exit 1
   fi
 done
@@ -93,7 +240,7 @@ done
 i=0
 pids=""
 while [ "$i" -lt "$client_cnt" ]; do
-  clt_cmd="timeout 5s umount /root/orangefs-client 2>/dev/null || timeout 5s umount -f /root/orangefs-client 2>/dev/null || umount -l /root/orangefs-client 2>/dev/null || true; pkill -x pvfs2fuse 2>/dev/null || true; for _w in \$(seq 1 25); do pgrep -x pvfs2fuse >/dev/null 2>&1 || break; sleep 0.2; done; pkill -9 -x pvfs2fuse 2>/dev/null || true; umount -l /root/orangefs-client 2>/dev/null || true; mkdir -p /opt/orangefs/etc /root/orangefs-client && printf 'tcp://%s:3334/orangefs /root/orangefs-client pvfs2 defaults,noauto 0 0\n' '${start_ip}' > /opt/orangefs/etc/pvfs2tab && PVFS2TAB_FILE=/opt/orangefs/etc/pvfs2tab /opt/orangefs/bin/pvfs2fuse /root/orangefs-client -o entry_timeout=0,negative_timeout=0,attr_timeout=0 </dev/null >>/var/log/orangefs-start.log 2>&1 && { ok=0; for _w in \$(seq 1 75); do if mountpoint -q /root/orangefs-client && stat /root/orangefs-client >/dev/null 2>&1; then ok=1; break; fi; sleep 0.2; done; [ \"\$ok\" -eq 1 ] && sync; }"
+  clt_cmd="timeout 5s umount /root/orangefs-client 2>/dev/null || timeout 5s umount -f /root/orangefs-client 2>/dev/null || umount -l /root/orangefs-client 2>/dev/null || true; pkill -x pvfs2fuse 2>/dev/null || true; for _w in \$(seq 1 25); do pgrep -x pvfs2fuse >/dev/null 2>&1 || break; sleep 0.2; done; pkill -9 -x pvfs2fuse 2>/dev/null || true; umount -l /root/orangefs-client 2>/dev/null || true; mkdir -p /opt/orangefs/etc /root/orangefs-client && printf 'tcp://%s:3334/orangefs /root/orangefs-client pvfs2 defaults,noauto 0 0\n' '${start_ip}' > /opt/orangefs/etc/pvfs2tab && PVFS2TAB_FILE=/opt/orangefs/etc/pvfs2tab /opt/orangefs/bin/pvfs2fuse /root/orangefs-client -o entry_timeout=0,negative_timeout=0,attr_timeout=0 </dev/null >>/var/log/orangefs-start.log 2>&1 && { ok=0; for _w in \$(seq 1 75); do if mountpoint -q /root/orangefs-client && timeout 5s test -d /root/orangefs-client/eifuzz_root; then ok=1; break; fi; sleep 0.2; done; [ \"\$ok\" -eq 1 ] && sync; }"
   sshpass -p "123456" ssh -n -o StrictHostKeyChecking=no "root@${cur_ip}" \
     "$env_cmd; $clt_cmd" &
   pids="$pids $!"
@@ -101,12 +248,16 @@ while [ "$i" -lt "$client_cnt" ]; do
   i=$((i + 1))
 done
 
+clt_fail=0
 for pid in $pids; do
   if ! wait "$pid"; then
-    echo "orangefs client mount failed" >&2
-    exit 1
+    clt_fail=1
   fi
 done
+if [ "$clt_fail" -ne 0 ]; then
+  echo "orangefs client mount failed" >&2
+  exit 1
+fi
 
 sync
 echo "orangefs mount finished"

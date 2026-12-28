@@ -248,10 +248,7 @@ def _run_setup(args: argparse.Namespace, *, remount: bool = False,
             return 127
 
 
-def _cluster_healthy(args: argparse.Namespace) -> tuple[bool, str]:
-    """Fast non-blocking liveness check for servers, broker, clients, mounts."""
-    if not ofs_setup.broker_pid_alive():
-        return False, "ucov broker not running"
+def _probe_cluster_live(args: argparse.Namespace) -> tuple[bool, str]:
     conf = ofs_setup.server_conf_path(args.server_root)
     srv_map = ofs_setup.server_processes_by_alias(conf)
     for ip in args.servers:
@@ -265,6 +262,20 @@ def _cluster_healthy(args: argparse.Namespace) -> tuple[bool, str]:
         if not ofs_setup.is_orangefs_mount_info(info, args.fs_name):
             return False, "mount %s inactive (%r)" % (mount, info)
     return True, "ok"
+
+
+def _cluster_healthy(args: argparse.Namespace, *,
+                     allow_restoring: bool = False) -> tuple[bool, str]:
+    """Fast non-blocking liveness check for servers, broker, clients, mounts."""
+    if not ofs_setup.broker_pid_alive():
+        return False, "ucov broker not running"
+    if allow_restoring and ofs_setup.is_restore_in_progress(args.server_root):
+        return True, "restoring"
+    ok, why = _probe_cluster_live(args)
+    if not ok and allow_restoring and \
+            ofs_setup.is_restore_in_progress(args.server_root):
+        return True, "restoring"
+    return ok, why
 
 
 def _asan_logs_since(wall_start: float) -> list[str]:
@@ -545,7 +556,7 @@ def _monitor_orangefs_fuzzer(proc: subprocess.Popen,
                     (now_mono - last_progress_mono) >= args.stall_timeout_sec:
                 return "stalled"
 
-        healthy, why = _cluster_healthy(args)
+        healthy, why = _cluster_healthy(args, allow_restoring=True)
         if proc.poll() is not None:
             return "exited"
         now_mono = time.monotonic()
@@ -750,6 +761,49 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _validate_restore_conf(restore_conf: str, server_root: str) -> None:
+    """Validate optional OrangeFS storage-restore settings in restore.conf."""
+    if not restore_conf or not os.path.isfile(restore_conf):
+        return
+    try:
+        with open(restore_conf, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError as exc:
+        raise CampaignError("cannot read restore.conf %s: %s" %
+                            (restore_conf, exc))
+    parsed: dict[str, str] = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if key not in ("ORANGEFS_RESTORE_MODE", "ORANGEFS_SERVER_ROOT"):
+            continue
+        val = val.strip()
+        try:
+            tokens = shlex.split(val, comments=True)
+            val = tokens[0] if tokens else ""
+        except ValueError:
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+        parsed[key] = val
+    mode = parsed.get("ORANGEFS_RESTORE_MODE", "")
+    if mode and mode not in ("storage", "client"):
+        raise CampaignError(
+            "invalid ORANGEFS_RESTORE_MODE=%r in %s" % (mode, restore_conf))
+    cfg_root = parsed.get("ORANGEFS_SERVER_ROOT", "")
+    if cfg_root and "$" not in cfg_root:
+        if posixpath.normpath(cfg_root) != posixpath.normpath(server_root):
+            raise CampaignError(
+                "restore.conf ORANGEFS_SERVER_ROOT (%s) != campaign "
+                "--server-root (%s)" % (cfg_root, server_root))
+
+
 def _has_collector_failure(summary: dict) -> str:
     for key in ("trace_ready_failures", "collector_failures"):
         try:
@@ -782,6 +836,13 @@ def main(argv: list[str] | None = None) -> int:
     if config_top is not None and config_top != args.top_marker:
         log("ERROR: fuzzer config --top-marker (%r) != campaign "
             "--top-marker (%r)" % (config_top, args.top_marker))
+        return 2
+
+    try:
+        _validate_restore_conf(
+            str(fuzzer_config.get("restore_conf") or ""), args.server_root)
+    except CampaignError as exc:
+        log("ERROR: %s" % exc)
         return 2
 
     config_fuse_bin = fuzzer_config.get("orangefs_fuse_bin")
@@ -973,10 +1034,13 @@ def main(argv: list[str] | None = None) -> int:
                 with open(segment_log, "ab", buffering=0) as log_handle:
                     log_handle.write(("\n+ %s\n" % " ".join(
                         shlex.quote(part) for part in cmd)).encode("utf-8"))
+                    fuzzer_env = os.environ.copy()
+                    fuzzer_env["HORCRUX_ORANGEFS_SERVER_ROOT"] = args.server_root
                     popen_kwargs: dict = {
                         "stdout": log_handle,
                         "stderr": subprocess.STDOUT,
                         "stdin": subprocess.DEVNULL,
+                        "env": fuzzer_env,
                     }
                     if os.name == "posix":
                         popen_kwargs["start_new_session"] = True

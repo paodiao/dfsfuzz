@@ -189,6 +189,9 @@ static void cover_open(cover_t *cov, bool extra) {
 }
 
 int shmids[SHMCNT];
+static bool usrv_cov_initialized = false;
+static int client_shmids[kMaxThreads];
+static int client_shm_cnt = 0;
 
 void remove_shms() {
   for (int i = 0; i < SHMCNT; i++)
@@ -211,14 +214,26 @@ int shm_nattach(int shmid) {
 using namespace std;
 
 void reinit_cov_shms() {
+  if (!usrv_cov_initialized)
+    return;
   int clt_fd = open(FIFONAME2, O_RDWR | O_NONBLOCK);
   int send_fd = open(FIFONAME, O_RDWR | O_NONBLOCK);
   if (clt_fd == -1 || send_fd == -1) {
+    if (clt_fd >= 0)
+      close(clt_fd);
+    if (send_fd >= 0)
+      close(send_fd);
     fail("collect and resend open pipe errors\n");
   }
 
   int shmid;
-  // clear two pipes
+  // Drain FIFONAME2 immediately so collect_and_resend_shms cannot continue
+  // forwarding queued shmids at 1/ms, then wait 50ms for at most one
+  // in-flight write(send_fd) already read by that thread to settle before
+  // draining both pipes and writing the exact unique pool.
+  while (read(clt_fd, &shmid, sizeof(shmid)) > 0) {
+  }
+  usleep(50 * 1000);
   while (read(clt_fd, &shmid, sizeof(shmid)) > 0) {
   }
   while (read(send_fd, &shmid, sizeof(shmid)) > 0) {
@@ -228,6 +243,8 @@ void reinit_cov_shms() {
   for (int i = 0; i < SHMCNT; i++) {
     write(send_fd, &(shmids[i]), sizeof(shmid));
   }
+  close(clt_fd);
+  close(send_fd);
 }
 
 void *collect_and_resend_shms(void *argv) {
@@ -282,6 +299,7 @@ if (shm_nattach(*it) == 2) {
 }
 
 void uclient_cover_pipe_create() {
+  client_shm_cnt = 0;
   unlink(FIFONAME3);
   if ((mkfifo(FIFONAME3, S_IRWXU)) != 0) {
     fail("mkfifo FIFONAME3 error\n");
@@ -293,6 +311,8 @@ void uclient_cover_open(cover_t *cov) {
   if (fd == -1)
     fail("uclient_cover_open open FIFONAME3 failed\n");
   int shmid = shmget(IPC_PRIVATE, AREA_BYTESIZE, IPC_CREAT | IPC_EXCL | 0600);
+  if (client_shm_cnt < kMaxThreads)
+    client_shmids[client_shm_cnt++] = shmid;
   int ret = write(fd, &shmid, sizeof(shmid));
   fprintf(stderr, "----- uclient_cover_open write to pipe %d\n", ret);
   cov->data = (char *)shmat(shmid, NULL, 0);
@@ -301,6 +321,35 @@ void uclient_cover_open(cover_t *cov) {
       is_kernel_64_bit ? sizeof(uint64_t) * 3 : sizeof(uint32_t) * 3;
   cov->pc_offset = 0;
   // close(fd);
+}
+
+bool reinit_uclient_cov_shms() {
+  if (client_shm_cnt <= 0) {
+    // Coverage disabled: ensure no stale empty FIFO remains on disk to
+    // deadlock libucov's __ucov_start() busy loop.
+    unlink(FIFONAME3);
+    return true;
+  }
+  int fd = open(FIFONAME3, O_RDWR | O_NONBLOCK);
+  if (fd == -1) {
+    fprintf(stderr, "reinit_uclient_cov_shms open %s failed: %s\n", FIFONAME3,
+            strerror(errno));
+    return false;
+  }
+  int shmid;
+  while (read(fd, &shmid, sizeof(shmid)) > 0) {
+  }
+  for (int i = 0; i < client_shm_cnt; i++) {
+    if (write(fd, &client_shmids[i], sizeof(shmid)) != (ssize_t)sizeof(shmid)) {
+      fprintf(stderr, "reinit_uclient_cov_shms write failed: %s\n",
+              strerror(errno));
+      close(fd);
+      unlink(FIFONAME3);
+      return false;
+    }
+  }
+  close(fd);
+  return true;
 }
 
 void usrv_cover_open(cover_t *usp_covers) {
@@ -333,6 +382,7 @@ void usrv_cover_open(cover_t *usp_covers) {
   }
   // close(fd);
 
+  usrv_cov_initialized = true;
   pthread_t cltThrdId;
   pthread_create(&cltThrdId, NULL, &collect_and_resend_shms, NULL);
   fprintf(stderr, "executor %lld finishes userspace_cover_open\n",

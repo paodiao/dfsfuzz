@@ -2347,21 +2347,78 @@ exit 1
         self.assertNotEqual(res2.returncode, 0)
         self.assertIn("cannot determine OrangeFS filesystem name", res2.stderr)
 
-    def test_succeeds_on_valid_pvfs2fuse_mount(self):
+    def test_succeeds_on_valid_pvfs2fuse_mount_client_and_storage_modes(self):
         self._write_findmnt("fuse", "pvfs2fuse#tcp://127.0.0.2:3334/orangefs")
         leftover = os.path.join(self.top_a, "old.txt")
         with open(leftover, "w", encoding="utf-8") as h:
             h.write("stale")
-        res = self.run_script(
+        # Legacy client mode still deletes TOP and runs rsync.
+        res_client = self.run_script(
             RESTORE_ORANGEFS,
             env_extra={
                 "HORCRUX_DFS_TYPE": "orangefs",
                 "HORCRUX_RESTORE_CONF": self.conf,
                 "HORCRUX_MOUNTS": "%s\n%s" % (self.top_a, self.top_b),
+                "ORANGEFS_RESTORE_MODE": "client",
             })
-        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res_client.returncode, 0, res_client.stderr)
         self.assertFalse(os.path.exists(leftover))
         self.assertIn("--numeric-ids", self.read_state("rsync.log"))
+
+        # Default storage mode delegates cleanly to setup_orangefs.py --restore-storage,
+        # forwards --mounts for 3 mounts, and inherits HORCRUX_ORANGEFS_SERVER_ROOT.
+        mount_c = os.path.join(self.root, "mntC")
+        top_c = os.path.join(mount_c, "test_dfs_fuzzer")
+        fake_setup = os.path.join(self.root, "fake_setup_orangefs.py")
+        with open(fake_setup, "w", encoding="utf-8", newline="\n") as h:
+            h.write("import os, sys\n"
+                    "open(os.path.join(os.environ['STATE'], 'setup.log'), 'w')"
+                    ".write(' '.join(sys.argv[1:]) + '\\n')\n")
+        custom_srv = os.path.join(self.root, "custom_srv")
+        res_storage = self.run_script(
+            RESTORE_ORANGEFS,
+            env_extra={
+                "HORCRUX_DFS_TYPE": "orangefs",
+                "HORCRUX_RESTORE_CONF": self.conf,
+                "HORCRUX_MOUNTS": "%s\n%s\n%s" % (self.top_a, self.top_b, top_c),
+                "ORANGEFS_SETUP_SCRIPT": fake_setup,
+                "HORCRUX_ORANGEFS_SERVER_ROOT": custom_srv,
+            })
+        self.assertEqual(res_storage.returncode, 0, res_storage.stderr)
+        setup_args = self.read_state("setup.log")
+        self.assertIn("--restore-storage", setup_args)
+        self.assertIn("--server-root %s" % custom_srv, setup_args)
+        self.assertIn("--baseline %s" % self.baseline, setup_args)
+        self.assertIn("--top-name test_dfs_fuzzer", setup_args)
+        self.assertIn("--mounts %s %s %s" % (self.mount_a, self.mount_b, mount_c), setup_args)
+
+        # Unmounted / dead FUSE mount in storage mode still recovers and passes --dry-run.
+        self.write_exec("findmnt", "#!/bin/sh\nexit 1\n")
+        unmounted_top = os.path.join(self.root, "missingA", "test_dfs_fuzzer")
+        res_dry = self.run_script(
+            RESTORE_ORANGEFS,
+            args=["--dry-run"],
+            env_extra={
+                "HORCRUX_DFS_TYPE": "orangefs",
+                "HORCRUX_RESTORE_CONF": self.conf,
+                "HORCRUX_MOUNTS": "%s\n%s\n%s" % (unmounted_top, self.top_b, top_c),
+                "ORANGEFS_SETUP_SCRIPT": fake_setup,
+                "HORCRUX_ORANGEFS_SERVER_ROOT": custom_srv,
+            })
+        self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+        self.assertIn("--dry-run", self.read_state("setup.log"))
+
+        # Invalid mode is rejected.
+        res_bad = self.run_script(
+            RESTORE_ORANGEFS,
+            env_extra={
+                "HORCRUX_DFS_TYPE": "orangefs",
+                "HORCRUX_RESTORE_CONF": self.conf,
+                "HORCRUX_MOUNTS": "%s\n%s" % (self.top_a, self.top_b),
+                "ORANGEFS_RESTORE_MODE": "bogus",
+            })
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("invalid ORANGEFS_RESTORE_MODE", res_bad.stderr)
 
 
 if __name__ == "__main__":

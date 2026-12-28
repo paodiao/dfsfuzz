@@ -842,6 +842,15 @@ int main(int argc, char **argv) {
     } else
       usrv_cover_open(usp_covers);
   }
+#if GOOS_linux
+  else if (!in_kernel(CLIENT)) {
+    // Drop any stale /root/shmid-tid left on disk by an earlier executor or
+    // reboot before reconfigure_dfs() or orangefs-config.sh mounts a FUSE
+    // client; otherwise libucov's __ucov_start() spins forever on an empty
+    // FIFO. uclient_cover_pipe_create() recreates it when coverage is enabled.
+    unlink(FIFONAME3);
+  }
+#endif
 
 #if SYZ_EXECUTOR_USES_FORK_SERVER
   if (!is_restarting)
@@ -1256,7 +1265,9 @@ static void wait_hmdfs_peers_ready(void) {
 #define RESTORE_BASELINE_HMDFS "/home/baseline/non_account/"
 #define RESTORE_TARGET_HMDFS "/data/service/el2/100/non_account/"
 #define RESTORE_START_BARRIER_TIMEOUT_MS 30000
+#define RESTORE_PREP_BARRIER_TIMEOUT_MS 45000
 #define RESTORE_FINISH_BARRIER_TIMEOUT_MS 120000
+#define RESTORE_POST_BARRIER_TIMEOUT_MS 60000
 
 static int run_restore_cmd(const char *cmd) {
   FILE *f = popen(cmd, "r");
@@ -1320,8 +1331,12 @@ static bool wait_hmdfs_agent_exit() {
 }
 
 #define RESTORE_READY 1
+#define RESTORE_PREP_DONE 2
+#define RESTORE_PREP_FAILED 3
 #define RESTORE_DONE 2
 #define RESTORE_FAILED 3
+#define RESTORE_POST_DONE 4
+#define RESTORE_POST_FAILED 5
 
 static void restore_start_barrier() {
   if (vm_count > SUPPORT_VMS)
@@ -1338,7 +1353,7 @@ static void restore_start_barrier() {
   for (;;) {
     bool all_ready = true;
     for (uint64 i = 0; i < vm_count; i++) {
-      if (execCtl->restoreStart[i] != RESTORE_READY) {
+      if (execCtl->restoreStart[i] < RESTORE_READY) {
         all_ready = false;
         break;
       }
@@ -1350,6 +1365,94 @@ static void restore_start_barrier() {
       fprintf(stderr, "executor %lld restore: start barrier timeout\n",
               executor_index);
       fail("restore start barrier timeout");
+    }
+  }
+}
+
+static bool restore_phase_barrier(bool prep_ok) {
+  if (vm_count > SUPPORT_VMS)
+    fail("restore barrier: too many VMs");
+  if (vm_count <= 1)
+    return prep_ok;
+
+  sync_lock();
+  execCtl->restoreStart[executor_index] =
+      prep_ok ? RESTORE_PREP_DONE : RESTORE_PREP_FAILED;
+  sync_unlock();
+  __sync_synchronize();
+
+  if (!prep_ok)
+    fprintf(stderr,
+            "executor %lld restore: prepare failure, waiting for peers\n",
+            executor_index);
+
+  int64_t waited = 0;
+  for (;;) {
+    bool all_done = true;
+    bool failed = false;
+    for (uint64 i = 0; i < vm_count; i++) {
+      unsigned char state = execCtl->restoreStart[i];
+      if (state < RESTORE_PREP_DONE) {
+        all_done = false;
+        break;
+      }
+      if (state == RESTORE_PREP_FAILED)
+        failed = true;
+    }
+    if (all_done)
+      return !failed && prep_ok;
+    usleep(1000);
+    if (++waited >= RESTORE_PREP_BARRIER_TIMEOUT_MS) {
+      fprintf(stderr, "executor %lld restore: prepare barrier timeout\n",
+              executor_index);
+      fail("restore prepare barrier timeout");
+    }
+  }
+}
+
+static void restore_post_barrier(bool post_ok) {
+  if (vm_count > SUPPORT_VMS)
+    fail("restore barrier: too many VMs");
+  if (vm_count <= 1) {
+    if (!post_ok)
+      fail("post restore failed");
+    return;
+  }
+
+  sync_lock();
+  execCtl->restoreState[executor_index] =
+      post_ok ? RESTORE_POST_DONE : RESTORE_POST_FAILED;
+  sync_unlock();
+  __sync_synchronize();
+
+  if (!post_ok)
+    fprintf(stderr,
+            "executor %lld restore: post-restore failure, waiting for peers\n",
+            executor_index);
+
+  int64_t waited = 0;
+  for (;;) {
+    bool all_done = true;
+    bool failed = false;
+    for (uint64 i = 0; i < vm_count; i++) {
+      unsigned char state = execCtl->restoreState[i];
+      if (state < RESTORE_POST_DONE) {
+        all_done = false;
+        break;
+      }
+      if (state == RESTORE_POST_FAILED)
+        failed = true;
+    }
+    if (all_done) {
+      if (failed || !post_ok)
+        fail("post restore failed");
+      return;
+    }
+    usleep(1000);
+    if (++waited >= RESTORE_POST_BARRIER_TIMEOUT_MS) {
+      fprintf(stderr, "executor %lld restore: post barrier timeout\n",
+              executor_index);
+      fail("restore post barrier timeout");
     }
   }
 }
@@ -1455,21 +1558,39 @@ static bool restore_initial_file_tree() {
     return true;
 
   if (dfs_rt && dfs_rt->restore_initial) {
+    DfsRestoreContext ctx = {};
+    ctx.is_restarting = is_restarting != 0;
+    ctx.is_client = is_dfs_client != 0;
+    ctx.is_reset_client = executor_index == server_num;
+    ctx.init_ip = init_ip;
+    ctx.setup_params = dfs_setup_params;
+    ctx.index = executor_index;
+#if GOOS_linux
+    ctx.reinit_srv_cov = reinit_cov_shms;
+    ctx.reinit_clt_cov = reinit_uclient_cov_shms;
+#endif
     bool barrier = !dfs_rt->needs_restore_barrier ||
                    dfs_rt->needs_restore_barrier();
     if (barrier)
       restore_start_barrier();
-    bool restore_ok =
-        dfs_rt->restore_initial(is_restarting, is_dfs_client != 0,
-                                executor_index == server_num);
+    bool prep_ok = true;
+    if (dfs_rt->prepare_restore) {
+      prep_ok = dfs_rt->prepare_restore(&ctx);
+      if (barrier)
+        prep_ok = restore_phase_barrier(prep_ok);
+    }
+    bool restore_ok = prep_ok && dfs_rt->restore_initial(&ctx);
     if (barrier)
       restore_finish_barrier(restore_ok);
     else if (!restore_ok)
       fail("initial file tree restore failed");
-    if (dfs_rt->post_restore &&
-        !dfs_rt->post_restore(is_dfs_client != 0, init_ip, dfs_setup_params,
-                              executor_index))
-      fail("post restore failed");
+    if (dfs_rt->post_restore) {
+      bool post_ok = dfs_rt->post_restore(&ctx);
+      if (barrier)
+        restore_post_barrier(post_ok);
+      else if (!post_ok)
+        fail("post restore failed");
+    }
     return true;
   }
 
